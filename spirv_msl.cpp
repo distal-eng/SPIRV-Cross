@@ -1756,6 +1756,10 @@ string CompilerMSL::compile()
 {
 	replace_illegal_entry_point_names();
 	ir.fixup_reserved_names();
+	stage_io_leaf_paths.clear();
+	next_stage_io_leaf_uid = 1;
+	synthesized_struct_member_names.clear();
+	hoisted_argbuf_ptr_names.clear();
 
 	// Do not deal with GLES-isms like precision, older extensions and such.
 	options.vulkan_semantics = true;
@@ -3045,8 +3049,8 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 		ib_type.member_types.push_back(type_id);
 
 	// Give the member a name
-	string mbr_name = ensure_valid_name(to_expression(var.self), "m");
-	set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+	string mbr_name = allocate_synthesized_struct_member_name(ib_type.self, ib_mbr_idx, to_expression(var.self),
+	                                                          is_builtin, true);
 
 	// Update the original variable reference to include the structure reference
 	string qual_var_name = ib_var_ref + "." + mbr_name;
@@ -4747,6 +4751,25 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 	set_name(ib_type_id, to_name(ir.default_entry_point) + "_" + ib_var_ref);
 	set_name(ib_var_id, ib_var_ref);
 
+	// Pre-seed reserved builtin names, packed m_location_<L> names (whose fixup hooks hardcode
+	// ".m_location_<L>"), and TESE patch "gl_in" BEFORE inserting user variables so a user
+	// varying named "m_location_0" or "gl_in" disambiguates at insertion time instead of
+	// colliding after MemberSorter::sort().
+	{
+		auto &used = synthesized_struct_member_names[ib_type.self];
+		static const char *const kReservedBuiltins[] = {
+			"gl_Position", "gl_PointSize", "gl_ClipDistance", "gl_CullDistance",
+			"gl_PrimitiveID", "gl_Layer", "gl_ViewportIndex", "gl_CullPrimitiveEXT"
+		};
+		for (const char *b : kReservedBuiltins)
+			used.insert(b);
+		for (const auto &loc : meta.location_meta)
+			used.insert(join("m_location_", loc.first));
+		if (is_tese_shader() && !msl_options.raw_buffer_tese_input && storage == StorageClassInput && patch &&
+		    stage_in_var_id)
+			used.insert("gl_in");
+	}
+
 	for (auto *p_var : vars)
 	{
 		bool strip_array = (is_tesc_shader() || (is_tese_shader() && storage == StorageClassInput)) && !patch;
@@ -4914,7 +4937,7 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_meta.num_components);
 		ib_type.member_types.push_back(type_id);
 
-		set_member_name(ib_type.self, ib_mbr_idx, join("m_location_", location));
+		allocate_synthesized_struct_member_name(ib_type.self, ib_mbr_idx, join("m_location_", location), true, true);
 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, location);
 		mark_location_as_used_by_shader(location, get<SPIRType>(type_id), storage);
 
@@ -4948,7 +4971,7 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		ir.meta[pcp_type_id] = ir.meta[ib_type.self];
 		uint32_t mbr_idx = uint32_t(ib_type.member_types.size());
 		ib_type.member_types.push_back(pcp_type_id);
-		set_member_name(ib_type.self, mbr_idx, "gl_in");
+		allocate_synthesized_struct_member_name(ib_type.self, mbr_idx, "gl_in", true, true);
 	}
 
 	if (storage == StorageClassInput)
@@ -21930,6 +21953,21 @@ bool CompilerMSL::is_aliased_binding_buffer_var(uint32_t var_id) const
 	return aliased_binding_buffer_vars.count(var_id) != 0;
 }
 
+uint32_t CompilerMSL::resolve_pointer_type_id(uint32_t id) const
+{
+	if (!id || id >= ir.ids.size())
+		return 0;
+	if (const auto *var = maybe_get<SPIRVariable>(id))
+		return var->basetype;
+	auto it = func_ssa_type_ids.find(id);
+	if (it != end(func_ssa_type_ids))
+		return it->second;
+	auto t = ir.ids[id].get_type();
+	if (t == TypeExpression || t == TypeAccessChain || t == TypeUndef || t == TypeConstant || t == TypeConstantOp)
+		return expression_type_id(id);
+	return 0;
+}
+
 bool CompilerMSL::try_emit_unaligned_raw_psb_load(const Instruction &instruction)
 {
 	if (static_cast<Op>(instruction.op) != OpLoad || instruction.length < 5)
@@ -23516,6 +23554,33 @@ string CompilerMSL::convert_row_major_matrix(string exp_str, const SPIRType &exp
 }
 
 // Called automatically at the end of the entry point function
+
+void CompilerMSL::emit_position_transform_statements(const std::string &pos_expr,
+                                                     const std::string &viewport_idx_expr)
+{
+
+	if (msl_options.emulate_reversed_depth_viewport && is_vertex_like_shader() && stage_out_var_id != 0)
+	{
+		if (viewport_idx_expr.empty())
+			// If ViewportIndex is not written, the primitive uses viewport 0.
+			statement("if ((spvEmulatedReversedDepthViewportMask & 1u) != 0u)");
+		else
+			statement("if (((spvEmulatedReversedDepthViewportMask >> uint(", viewport_idx_expr,
+			          ")) & 1u) != 0u)");
+		begin_scope();
+		statement(pos_expr, ".z = ", pos_expr, ".w - ", pos_expr,
+		          ".z;    // Emulate reversed-depth viewport");
+		end_scope();
+	}
+
+	if (options.vertex.fixup_clipspace)
+		statement(pos_expr, ".z = (", pos_expr, ".z + ", pos_expr,
+		          ".w) * 0.5;       // Adjust clip-space for Metal");
+
+	if (options.vertex.flip_vert_y)
+		statement(pos_expr, ".y = -(", pos_expr, ".y);", "    // Invert Y-axis for Metal");
+}
+
 void CompilerMSL::emit_fixup()
 {
 	if (stage_out_var_id && !capture_output_to_buffer)
@@ -23524,7 +23589,7 @@ void CompilerMSL::emit_fixup()
 			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = ", format_float(msl_options.default_point_size), ";");
 
 		if (is_vertex_like_shader() && !qual_pos_var_name.empty())
-			(void)0;
+			emit_position_transform_statements(qual_pos_var_name, qual_viewport_idx_var_name);
 	}
 }
 
@@ -23782,9 +23847,11 @@ string CompilerMSL::to_struct_member(const SPIRType &type, uint32_t member_type_
 
 			is_using_builtin_array = true;
 			std::string result;
-			if (has_member_decoration(type.self, orig_id, DecorationBuiltIn))
+			if (has_member_decoration(type.self, index, DecorationBuiltIn) &&
+			    !has_member_decoration(type.self, index, DecorationIndex))
 			{
-				// avoid '_RESERVED_IDENTIFIER_FIXUP_' in variable name
+				// avoid '_RESERVED_IDENTIFIER_FIXUP_' in variable name (skip per-element clip/cull
+				// user varyings which carry DecorationIndex)
 				result = join(type_to_glsl(metallic_type, orig_id, false), " ", qualifier,
 				              builtin_to_glsl(builtin, StorageClassOutput), member_attribute_qualifier(type, index),
 				              array_type, ";");
@@ -26872,7 +26939,7 @@ string CompilerMSL::append_member_name(const string &qualifier, const SPIRType &
 	// Strip any underscore prefix from member name
 	string mbr_name = to_member_name(type, index);
 	size_t startPos = mbr_name.find_first_not_of("_");
-	mbr_name = (startPos != string::npos) ? mbr_name.substr(startPos) : "";
+	mbr_name = (startPos != string::npos) ? mbr_name.substr(startPos) : join("m", index);
 	return join(qualifier, "_", mbr_name);
 }
 
@@ -26881,6 +26948,64 @@ string CompilerMSL::append_member_name(const string &qualifier, const SPIRType &
 string CompilerMSL::ensure_valid_name(string name, string pfx)
 {
 	return (name.size() >= 2 && name[0] == '_' && isdigit(name[1])) ? (pfx + name) : name;
+}
+
+string CompilerMSL::allocate_synthesized_struct_member_name(uint32_t struct_type_id, uint32_t mbr_idx,
+                                                            const string &raw_candidate, bool is_builtin,
+                                                            bool is_interface_struct)
+{
+	auto &used = synthesized_struct_member_names[struct_type_id];
+	if (is_interface_struct && used.empty())
+	{
+		// Pre-reserve canonical MSL builtin member names so a user varying
+		// inserted before a builtin member can never claim its identifier.
+		static const char *const kReservedBuiltins[] = {
+			"gl_Position", "gl_PointSize", "gl_ClipDistance", "gl_CullDistance",
+			"gl_PrimitiveID", "gl_Layer", "gl_ViewportIndex", "gl_CullPrimitiveEXT"
+		};
+		for (const char *b : kReservedBuiltins)
+			used.insert(b);
+	}
+
+	if (is_builtin)
+	{
+		string final_name = ensure_valid_name(raw_candidate, "m");
+		used.insert(final_name);
+		set_member_name(struct_type_id, mbr_idx, final_name);
+		return final_name;
+	}
+
+	string candidate = ensure_valid_name(raw_candidate, "m");
+	const auto &keywords = get_reserved_keyword_set();
+	if (keywords.count(candidate) != 0)
+		candidate = "m_" + candidate;
+
+	if (candidate.empty())
+		candidate = join("m", mbr_idx);
+	// Run the exact member sanitizer CompilerGLSL::add_member_name() runs at emit_struct()
+	// time (notably ^_m[0-9]+$ -> _RESERVED_IDENTIFIER_FIXUP_m<N> and adjacent __ compaction)
+	// BEFORE returning final_name to callers and BEFORE collision checks, so emit_struct()
+	// never mutates a member name after callers already captured it by value.
+	ParsedIR::sanitize_identifier(candidate, true, true);
+	if (candidate.empty() || candidate == "_")
+		candidate = join("m", mbr_idx);
+
+	string final_name = candidate;
+	if (used.count(final_name) != 0)
+	{
+		final_name = join(candidate, "_m", mbr_idx);
+		ParsedIR::sanitize_identifier(final_name, true, true);
+		uint32_t suffix = 1;
+		while (used.count(final_name) != 0)
+		{
+			final_name = join(candidate, "_m", mbr_idx, "_", suffix++);
+			ParsedIR::sanitize_identifier(final_name, true, true);
+		}
+	}
+
+	used.insert(final_name);
+	set_member_name(struct_type_id, mbr_idx, final_name);
+	return final_name;
 }
 
 const std::unordered_set<std::string> &CompilerMSL::get_reserved_keyword_set()
@@ -26892,6 +27017,9 @@ const std::unordered_set<std::string> &CompilerMSL::get_reserved_keyword_set()
 		"compute",
 		"constant",
 		"device",
+		"object_data",
+		"ray_data",
+		"threadgroup_imageblock",
 		"bias",
 		"level",
 		"gradient2d",
@@ -34899,6 +35027,109 @@ void CompilerMSL::analyze_argument_buffers()
 			}
 		}
 
+		// Pre-allocate argument-buffer member name families per variable BEFORE member emission
+		// so that ^_m[0-9]+$ sanitization, keyword escaping, adjacent-underscore
+		// compaction, and collision disambiguation apply atomically across a variable and all of its
+		// derived sibling members (Smplr, _planeN, _atomic) before any caller captures mbr_name.
+		{
+			auto &used = synthesized_struct_member_names[buffer_type.self];
+			SmallVector<uint32_t> ordered_vars;
+			std::unordered_map<uint32_t, SmallVector<std::string>> var_suffixes;
+			for (const auto &resource : resources)
+			{
+				const auto &var = *resource.var;
+				const auto &type = get_variable_data_type(var);
+				if (!var_suffixes.count(var.self))
+					ordered_vars.push_back(var.self);
+				string suf;
+				if (resource.basetype == SPIRType::Sampler && type.basetype != SPIRType::Sampler)
+					suf = sampler_name_suffix;
+				else if (resource.plane > 0)
+					suf = join(plane_name_suffix, resource.plane);
+				else if (resource.basetype == SPIRType::Struct && atomic_image_vars_emulated.count(var.self))
+					suf = "_atomic";
+				var_suffixes[var.self].push_back(std::move(suf));
+			}
+
+			const auto &keywords = get_reserved_keyword_set();
+			uint32_t fam_idx = 0;
+			for (uint32_t vid : ordered_vars)
+			{
+				const auto &suffixes = var_suffixes[vid];
+				bool has_underscore_suffix = false;
+				for (const auto &s : suffixes)
+					if (!s.empty() && s[0] == '_')
+						has_underscore_suffix = true;
+
+				auto canonicalize_base = [&](string cand) -> string {
+					cand = ensure_valid_name(std::move(cand), "m");
+					if (keywords.count(cand) != 0)
+						cand = "m_" + cand;
+					if (cand.empty())
+						cand = join("m", fam_idx);
+					ParsedIR::sanitize_identifier(cand, true, true);
+					if (cand.empty() || cand == "_")
+						cand = join("m", fam_idx);
+					if (has_underscore_suffix && cand.back() == '_')
+						cand.push_back('m');
+					return cand;
+				};
+
+				auto family_valid_and_free = [&](const string &base) -> bool {
+					std::unordered_set<string> seen_local;
+					for (const auto &s : suffixes)
+					{
+						string full = base + s;
+						string sanitized = full;
+						ParsedIR::sanitize_identifier(sanitized, true, true);
+						if (sanitized != full || keywords.count(full) != 0)
+							return false;
+						if (used.count(full) != 0 || !seen_local.insert(full).second)
+							return false;
+					}
+					return true;
+				};
+
+				// Verify the variable's suffix family is individually valid and pairwise distinct
+				// before searching for a collision-free base name so a malformed or colliding
+				// caller-supplied set_sampler_name_suffix() cannot loop unboundedly.
+				{
+					std::unordered_set<string> probe_seen;
+					for (const auto &s : suffixes)
+					{
+						string probe = "m0" + s;
+						string sanitized = probe;
+						ParsedIR::sanitize_identifier(sanitized, true, true);
+						if (sanitized != probe || !probe_seen.insert(probe).second)
+							SPIRV_CROSS_THROW("Invalid or colliding MSL argument buffer sampler name suffix.");
+					}
+				}
+
+				string base = canonicalize_base(to_name(vid));
+				if (!family_valid_and_free(base))
+				{
+					string root = base;
+					const uint32_t max_tries = uint32_t(used.size() + resources.size() + 32);
+					uint32_t suffix = 0;
+					do
+					{
+						if (suffix >= max_tries)
+							SPIRV_CROSS_THROW("Failed to allocate unique MSL argument buffer member name.");
+						if (suffix == 0)
+							base = canonicalize_base(join(root, "_m", fam_idx));
+						else
+							base = canonicalize_base(join(root, "_m", fam_idx, "_", suffix));
+						suffix++;
+					} while (!family_valid_and_free(base));
+				}
+
+				for (const auto &s : suffixes)
+					used.insert(base + s);
+				argbuf_var_base_name[vid] = base;
+				fam_idx++;
+			}
+		}
+
 		uint32_t member_index = 0;
 		uint32_t next_arg_buff_index = 0;
 		uint32_t prev_was_scalar_on_array_offset = 0;
@@ -34977,9 +35208,13 @@ void CompilerMSL::analyze_argument_buffers()
 
 			// Here we're locking down the member name early before compilation loops, so ensure that
 			// the resource name is not reused, even through a reset().
-			string mbr_name = ensure_valid_name(resource.name, "m");
-			if (resource.plane > 0)
+			string mbr_name = argbuf_var_base_name[var.self];
+			if (resource.basetype == SPIRType::Sampler && type.basetype != SPIRType::Sampler)
+				mbr_name += sampler_name_suffix;
+			else if (resource.plane > 0)
 				mbr_name += join(plane_name_suffix, resource.plane);
+			else if (resource.basetype == SPIRType::Struct && atomic_image_vars_emulated.count(var.self))
+				mbr_name += "_atomic";
 			set_member_name(buffer_type.self, member_index, mbr_name);
 
 			if (resource.basetype == SPIRType::Sampler && type.basetype != SPIRType::Sampler)
@@ -35227,7 +35462,7 @@ void CompilerMSL::add_argument_buffer_padding_type(uint32_t mbr_type_id, SPIRTyp
 		type_id = ary_type_id;
 	}
 
-	set_member_name(struct_type.self, mbr_idx, join("_m", arg_buff_index, "_pad"));
+	allocate_synthesized_struct_member_name(struct_type.self, mbr_idx, join("_m", arg_buff_index, "_pad"), false, false);
 	set_extended_member_decoration(struct_type.self, mbr_idx, SPIRVCrossDecorationResourceIndexPrimary, arg_buff_index);
 	struct_type.member_types.push_back(type_id);
 

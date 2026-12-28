@@ -934,6 +934,10 @@ protected:
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
+	void emit_position_transform_statements(const std::string &pos_expr, const std::string &viewport_idx_expr = "");
+	std::string allocate_synthesized_struct_member_name(uint32_t struct_type_id, uint32_t mbr_idx,
+	                                                    const std::string &raw_candidate, bool is_builtin = false,
+	                                                    bool is_interface_struct = false);
 	void emit_prologue_pointer_ref(const std::string &addr_space, const SPIRType &type, uint32_t var_id,
 	                               const std::string &ptr_expr);
 	std::string to_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
@@ -949,6 +953,19 @@ protected:
 	void emit_mesh_tasks(SPIRBlock &block) override;
 	void emit_workgroup_initialization(const SPIRVariable &var) override;
 
+	struct StageIOLeafStep
+	{
+		enum Kind : uint8_t
+		{
+			Member = 0,
+			ArrayElem = 1,
+			MatrixCol = 2,
+			Split64Half = 3
+		};
+		Kind kind = Member;
+		uint32_t index = 0;
+		uint32_t type_id = 0;
+	};
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id) override;
 	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true) override;
@@ -1418,6 +1435,10 @@ protected:
 	VariableID tess_level_outer_var_id = 0;
 	VariableID mesh_out_per_vertex = 0;
 	VariableID mesh_out_per_primitive = 0;
+	std::unordered_map<uint32_t, SmallVector<StageIOLeafStep>> stage_io_leaf_paths;
+	uint32_t next_stage_io_leaf_uid = 1;
+	std::unordered_map<uint32_t, std::unordered_set<std::string>> synthesized_struct_member_names;
+	std::unordered_set<std::string> hoisted_argbuf_ptr_names;
 	VariableID stage_out_masked_builtin_type_id = 0;
 
 	// Handle HLSL-style 0-based vertex/instance index.
@@ -1503,6 +1524,7 @@ protected:
 	const Instruction *current_load_instruction = nullptr;
 	std::unordered_map<uint32_t, uint32_t> psb_load_alignment;
 	std::unordered_set<uint32_t> psb_volatile_loads;
+	std::unordered_map<uint32_t, uint32_t> func_ssa_type_ids;
 	std::unordered_map<uint32_t, const Instruction *> func_ptr_load_defs;
 	mutable bool aliased_binding_buffers_computed = false;
 	mutable std::unordered_set<uint32_t> aliased_binding_buffer_vars;
@@ -1599,6 +1621,7 @@ protected:
 	uint32_t argument_buffer_ids[kMaxArgumentBuffers];
 	uint32_t argument_buffer_discrete_mask = 0;
 	uint32_t argument_buffer_device_storage_mask = 0;
+	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
 
 	void emit_argument_buffer_aliased_descriptor(const SPIRVariable &aliased_var,
 	                                             const SPIRVariable &base_var);

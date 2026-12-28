@@ -1795,6 +1795,7 @@ enum ExtendedDecorations
 	SPIRVCrossDecorationPaddingTarget,
 
 	SPIRVCrossDecorationInterfaceMemberIndex,
+	SPIRVCrossDecorationInterfaceLeafUID,
 	SPIRVCrossDecorationInterfaceOrigID,
 	SPIRVCrossDecorationResourceIndexPrimary,
 	// Used for decorations like resource indices for samplers when part of combined image samplers.
