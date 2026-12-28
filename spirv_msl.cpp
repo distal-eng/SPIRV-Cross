@@ -7374,6 +7374,41 @@ void CompilerMSL::emit_custom_templates()
 			statement("");
 			break;
 
+		case SPVFuncImplUnsafeArrayGet:
+			statement("template<typename T, size_t N>");
+			statement("inline __attribute__((always_inline)) T spvArrayGet(const thread spvUnsafeArray<T, N>& a, size_t p)");
+			begin_scope();
+			statement("T r = a.elements[0];");
+			for (uint32_t k = 1; k <= 8; k++)
+				statement("if (N > ", k, ") r = (p == ", k, ") ? a.elements[", k, " % N] : r;");
+			statement("return r;");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplUnsafeArraySet:
+			statement("template<typename T, size_t N, typename V>");
+			statement("inline __attribute__((always_inline)) void spvArraySet(thread spvUnsafeArray<T, N>& a, size_t p, V v0)");
+			begin_scope();
+			statement("const T v = T(v0);");
+			statement("a.elements[0] = (p == 0) ? v : a.elements[0];");
+			for (uint32_t k = 1; k <= 8; k++)
+				statement("if (N > ", k, ") a.elements[", k, " % N] = (p == ", k, ") ? v : a.elements[", k, " % N];");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplUnsafeArraySetComp:
+			statement("template<typename T, int M, size_t N, typename S>");
+			statement("inline __attribute__((always_inline)) void spvArraySetComp(thread spvUnsafeArray<vec<T, M>, N>& a, size_t p, uint c, S v0)");
+			begin_scope();
+			statement("vec<T, M> cur = spvArrayGet(a, p);");
+			statement("cur[c] = T(v0);");
+			statement("spvArraySet(a, p, cur);");
+			end_scope();
+			statement("");
+			break;
+
 		case SPVFuncImplStorageMatrix:
 			statement("template<typename T, int Cols, int Rows=Cols>");
 			statement("struct spvStorageMatrix");
@@ -9997,6 +10032,7 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplRayQueryIntersectionParams:
+			statement("static inline __attribute__((always_inline))");
 			statement("intersection_params spvMakeIntersectionParams(uint flags)");
 			begin_scope();
 			statement("intersection_params ip;");
@@ -10020,6 +10056,23 @@ void CompilerMSL::emit_custom_functions()
 			statement("if ((flags & ", RayFlagsSkipAABBsKHRMask, ") != 0)");
 			statement("    ip.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
 			statement("return ip;");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplRayQueryAdjustTMax:
+			// Metal yields no AABB candidate for a degenerate ray interval
+			// (tmax == tmin), but Vulkan requires one when the closed interval
+			// intersects the box. Bump only the intersector's tmax by one ULP
+			// (floored at FLT_MIN — AGX flushes denormals): no triangle hit can
+			// exist in the empty open interval (tmin, nextafter(tmin)), so
+			// triangle semantics are unchanged. Proven on device
+			//
+			statement("static inline __attribute__((always_inline))");
+			statement("float spvAdjustRayTMax(float tmin, float tmax)");
+			begin_scope();
+			statement("return (tmax != tmin) ? tmax :");
+			statement("       ((tmax < 0x1p-126f) ? 0x1p-126f : as_type<float>(as_type<uint>(tmax) + 1u));");
 			end_scope();
 			statement("");
 			break;
@@ -17958,6 +18011,88 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		else
 			CompilerGLSL::emit_instruction(instruction);
 		fix_up_interpolant_access_chain(ops, instruction.length);
+		if ((opcode == OpAccessChain || opcode == OpInBoundsAccessChain) && instruction.length >= 4 &&
+		    (!func_sroa_dyn_array_vars.empty() || !func_sroa_dyn_struct_ro_members.empty()))
+		{
+			uint32_t cur_base = ops[2];
+			for (uint32_t step = 0; step < 32; step++)
+			{
+				auto cit = func_chain_defs.find(cur_base);
+				if (cit == end(func_chain_defs) || static_cast<Op>(cit->second->op) != OpCopyObject ||
+				    cit->second->length < 3)
+					break;
+				cur_base = stream(*cit->second)[2];
+			}
+			auto *base_var = maybe_get<SPIRVariable>(cur_base);
+			if (base_var && base_var->storage == StorageClassFunction)
+			{
+				auto is_dyn_idx = [&](uint32_t id) -> bool {
+					auto *c = maybe_get<SPIRConstant>(id);
+					return !(c && !c->specialization);
+				};
+				auto build_sub_suffix = [&](uint32_t sub_id) -> string {
+					auto *c = maybe_get<SPIRConstant>(sub_id);
+					if (c && !c->specialization)
+						return join(".", index_to_swizzle(c->scalar()));
+					return join("[", to_unpacked_expression(sub_id, false), "]");
+				};
+				auto var_it = func_sroa_dyn_array_vars.find(base_var->self);
+				if (var_it != end(func_sroa_dyn_array_vars) &&
+				    (instruction.length == 4 || instruction.length == 5) && is_dyn_idx(ops[3]))
+				{
+					const auto &vt = get_variable_data_type(*base_var);
+					const auto &elem_t = get<SPIRType>(vt.parent_type);
+					SROADynArrayChainInfo info;
+					info.base_var_id = base_var->self;
+					info.idx_id = ops[3];
+					info.base_expr = to_expression(base_var->self, false);
+					info.idx_expr = to_unpacked_expression(ops[3], false);
+					if (instruction.length == 4)
+					{
+						info.allow_store = var_it->second.allow_store;
+						info.is_comp_store = false;
+					}
+					else
+					{
+						info.sub_suffix = build_sub_suffix(ops[4]);
+						info.comp_id = ops[4];
+						auto *cc = maybe_get<SPIRConstant>(ops[4]);
+						if (cc && !cc->specialization)
+							info.comp_expr = join(cc->scalar(), "u");
+						else
+							info.comp_expr = join("uint(", to_unpacked_expression(ops[4], false), ")");
+						const auto &pt = get_pointee_type(get<SPIRType>(ops[0]));
+						info.is_comp_store = var_it->second.allow_store && elem_t.vecsize >= 2 &&
+						                     !pt.pointer && pt.array.empty() && pt.columns == 1 && pt.vecsize == 1 &&
+						                     pt.basetype != SPIRType::Boolean;
+						info.allow_store = info.is_comp_store;
+					}
+					func_sroa_dyn_array_chains[ops[1]] = std::move(info);
+				}
+				else if (var_it == end(func_sroa_dyn_array_vars) &&
+				         (instruction.length == 5 || instruction.length == 6))
+				{
+					auto *mc = maybe_get<SPIRConstant>(ops[3]);
+					if (mc && !mc->specialization && is_dyn_idx(ops[4]))
+					{
+						uint32_t m_idx = mc->scalar();
+						if (func_sroa_dyn_struct_ro_members.count({ base_var->self, m_idx }))
+						{
+							const auto &st = get_variable_data_type(*base_var);
+							SROADynArrayChainInfo info;
+							info.base_var_id = base_var->self;
+							info.idx_id = ops[4];
+							info.allow_store = false;
+							info.base_expr = join(to_expression(base_var->self, false), ".", to_member_name(st, m_idx));
+							info.idx_expr = to_unpacked_expression(ops[4], false);
+							if (instruction.length == 6)
+								info.sub_suffix = build_sub_suffix(ops[5]);
+							func_sroa_dyn_array_chains[ops[1]] = std::move(info);
+						}
+					}
+				}
+			}
+		}
 		break;
 
 	case OpStore:
@@ -17969,6 +18104,37 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 		if (is_out_of_bounds_tessellation_level(ops[0]))
 			break;
+
+		auto sroa_it = func_sroa_dyn_array_chains.find(ops[0]);
+		if (sroa_it != end(func_sroa_dyn_array_chains) && sroa_it->second.allow_store)
+		{
+			const SROADynArrayChainInfo info = sroa_it->second;
+			auto rhs = to_pointer_expression(ops[1]);
+			if (!rhs.empty())
+			{
+				handle_store_to_invariant_variable(ops[0], ops[1]);
+				flush_variable_declaration(info.base_var_id);
+				flush_variable_declaration(ops[0]);
+				(void)to_expression(ops[0], true);
+				cast_to_variable_store(ops[0], rhs, expression_type(ops[1]));
+				add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+				add_spv_func_and_recompile(SPVFuncImplUnsafeArraySet);
+				if (info.is_comp_store)
+				{
+					add_spv_func_and_recompile(SPVFuncImplUnsafeArrayGet);
+					add_spv_func_and_recompile(SPVFuncImplUnsafeArraySetComp);
+					statement("spvArraySetComp(", info.base_expr, ", size_t(", info.idx_expr, "), ", info.comp_expr, ", ", rhs, ");");
+				}
+				else
+				{
+					statement("spvArraySet(", info.base_expr, ", size_t(", info.idx_expr, "), ", rhs, ");");
+				}
+				register_write(ops[0]);
+			}
+			if (expression_type(ops[1]).pointer)
+				register_write(ops[1]);
+			break;
+		}
 
 		if (needs_frag_discard_checks() &&
 		    (type.storage == StorageClassStorageBuffer || type.storage == StorageClassUniform))
@@ -18342,21 +18508,29 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	{
 		flush_variable_declaration(ops[0]);
 		register_write(ops[2]);
-		emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".next()"), false);
+		if (stateless_ray_query_vars.count(ops[2]) != 0)
+			emit_op(ops[0], ops[1], "false", false);
+		else
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".next()"), false);
 		break;
 	}
 #define MSL_RAY_QUERY_IS_CANDIDATE get<SPIRConstant>(ops[3]).scalar_i32() == 0
 
-#define MSL_RAY_QUERY_GET_OP(op, msl_op)                                                   \
-	case OpRayQueryGet##op##KHR:                                                           \
-		flush_variable_declaration(ops[2]);                                                \
-		emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_" #msl_op "()"), false); \
+#define MSL_RAY_QUERY_GET_OP(op, msl_op, shadow_suffix)                                              \
+	case OpRayQueryGet##op##KHR:                                                                     \
+		flush_variable_declaration(ops[2]);                                                          \
+		if (stateless_ray_query_vars.count(ops[2]) != 0)                                             \
+			emit_op(ops[0], ops[1], join(to_name(ops[2]), shadow_suffix), false);                    \
+		else                                                                                         \
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_" #msl_op "()"), false);       \
 		break
 
 #define MSL_RAY_QUERY_OP_INNER2(op, msl_prefix, msl_op)                                                          \
 	case OpRayQueryGet##op##KHR:                                                                                 \
 		flush_variable_declaration(ops[2]);                                                                      \
-		if (MSL_RAY_QUERY_IS_CANDIDATE)                                                                          \
+		if (stateless_ray_query_vars.count(ops[2]) != 0)                                                         \
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), "." #msl_op), false);                            \
+		else if (MSL_RAY_QUERY_IS_CANDIDATE)                                                                     \
 			emit_op(ops[0], ops[1], join(to_expression(ops[2]), #msl_prefix "_candidate_" #msl_op "()"), false); \
 		else                                                                                                     \
 			emit_op(ops[0], ops[1], join(to_expression(ops[2]), #msl_prefix "_committed_" #msl_op "()"), false); \
@@ -18365,23 +18539,54 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 #define MSL_RAY_QUERY_GET_OP2(op, msl_op) MSL_RAY_QUERY_OP_INNER2(op, .get, msl_op)
 #define MSL_RAY_QUERY_IS_OP2(op, msl_op) MSL_RAY_QUERY_OP_INNER2(op, .is, msl_op)
 
-		MSL_RAY_QUERY_GET_OP(RayTMin, ray_min_distance);
-		MSL_RAY_QUERY_GET_OP(WorldRayOrigin, world_space_ray_origin);
-		MSL_RAY_QUERY_GET_OP(WorldRayDirection, world_space_ray_direction);
+		MSL_RAY_QUERY_GET_OP(RayTMin, ray_min_distance, "_spv_tmin");
+		MSL_RAY_QUERY_GET_OP(WorldRayOrigin, world_space_ray_origin, "_spv_wro");
+		MSL_RAY_QUERY_GET_OP(WorldRayDirection, world_space_ray_direction, "_spv_wrd");
 		MSL_RAY_QUERY_GET_OP2(IntersectionInstanceId, instance_id);
 		MSL_RAY_QUERY_GET_OP2(IntersectionInstanceCustomIndex, user_instance_id);
 		MSL_RAY_QUERY_GET_OP2(IntersectionBarycentrics, triangle_barycentric_coord);
 		MSL_RAY_QUERY_GET_OP2(IntersectionPrimitiveIndex, primitive_id);
 		MSL_RAY_QUERY_GET_OP2(IntersectionGeometryIndex, geometry_id);
-		MSL_RAY_QUERY_GET_OP2(IntersectionObjectRayOrigin, ray_origin);
-		MSL_RAY_QUERY_GET_OP2(IntersectionObjectRayDirection, ray_direction);
 		MSL_RAY_QUERY_GET_OP2(IntersectionObjectToWorld, object_to_world_transform);
 		MSL_RAY_QUERY_GET_OP2(IntersectionWorldToObject, world_to_object_transform);
 		MSL_RAY_QUERY_IS_OP2(IntersectionFrontFace, triangle_front_facing);
 
+	case OpRayQueryGetIntersectionObjectRayOriginKHR:
+		flush_variable_declaration(ops[2]);
+		if (stateless_ray_query_vars.count(ops[2]) != 0)
+			emit_op(ops[0], ops[1],
+			        join("(", to_expression(ops[2]), ".world_to_object_transform * float4(", to_name(ops[2]),
+			             "_spv_wro, 1.0))"),
+			        false);
+		else if (MSL_RAY_QUERY_IS_CANDIDATE)
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_candidate_ray_origin()"), false);
+		else
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_committed_ray_origin()"), false);
+		break;
+
+	case OpRayQueryGetIntersectionObjectRayDirectionKHR:
+		flush_variable_declaration(ops[2]);
+		if (stateless_ray_query_vars.count(ops[2]) != 0)
+			emit_op(ops[0], ops[1],
+			        join("(", to_expression(ops[2]), ".world_to_object_transform * float4(", to_name(ops[2]),
+			             "_spv_wrd, 0.0))"),
+			        false);
+		else if (MSL_RAY_QUERY_IS_CANDIDATE)
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_candidate_ray_direction()"), false);
+		else
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_committed_ray_direction()"), false);
+		break;
+
 	case OpRayQueryGetIntersectionTypeKHR:
 		flush_variable_declaration(ops[2]);
-		if (MSL_RAY_QUERY_IS_CANDIDATE)
+		if (stateless_ray_query_vars.count(ops[2]) != 0)
+		{
+			if (MSL_RAY_QUERY_IS_CANDIDATE)
+				emit_op(ops[0], ops[1], "0u", false);
+			else
+				emit_op(ops[0], ops[1], join("uint(", to_expression(ops[2]), ".type)"), false);
+		}
+		else if (MSL_RAY_QUERY_IS_CANDIDATE)
 			emit_op(ops[0], ops[1], join("uint(", to_expression(ops[2]), ".get_candidate_intersection_type()) - 1"),
 			        false);
 		else
@@ -18389,7 +18594,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	case OpRayQueryGetIntersectionTKHR:
 		flush_variable_declaration(ops[2]);
-		if (MSL_RAY_QUERY_IS_CANDIDATE)
+		if (stateless_ray_query_vars.count(ops[2]) != 0)
+			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".distance"), false);
+		else if (MSL_RAY_QUERY_IS_CANDIDATE)
 			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_candidate_triangle_distance()"), false);
 		else
 			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_committed_distance()"), false);
@@ -18403,7 +18610,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpRayQueryConfirmIntersectionKHR:
 		flush_variable_declaration(ops[0]);
 		register_write(ops[0]);
-		statement(to_expression(ops[0]), ".commit_triangle_intersection();");
+		if (stateless_ray_query_vars.count(ops[0]) == 0)
+			statement(to_expression(ops[0]), ".commit_triangle_intersection();");
 		break;
 	case OpRayQueryGenerateIntersectionKHR:
 		flush_variable_declaration(ops[0]);
@@ -18842,6 +19050,17 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	}
 
 		CompilerGLSL::emit_instruction(instruction);
+		if (instruction.length >= 3)
+		{
+			auto sroa_it = func_sroa_dyn_array_chains.find(ops[2]);
+			if (sroa_it != end(func_sroa_dyn_array_chains))
+			{
+				const SROADynArrayChainInfo copy_info = sroa_it->second;
+				func_sroa_dyn_array_chains[ops[1]] = copy_info;
+			}
+			if (is_ray_tracing_stage())
+				inherit_expression_dependencies(ops[1], ops[2]);
+		}
 	default:
 	{
 		// Prevent GLSL cooperative matrix code from leaking into MSL output.
@@ -21798,6 +22017,8 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	if (ret_ptr_to_native_arr)
 		decl += ret_ptr_arr_suffix;
 	statement(decl);
+	if (analyzed_fusion_func_id != func.self)
+		analyze_function_fusions(func);
 }
 
 static bool needs_chroma_reconstruction(const MSLConstexprSampler *constexpr_sampler)
@@ -26673,6 +26894,1163 @@ void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
 		rt_mutable_load_dependees.push_back(id);
 }
 
+static bool is_atomic_spirv_op(Op op)
+{
+	switch (op)
+	{
+	case OpAtomicLoad:
+	case OpAtomicStore:
+	case OpAtomicExchange:
+	case OpAtomicCompareExchange:
+	case OpAtomicCompareExchangeWeak:
+	case OpAtomicIIncrement:
+	case OpAtomicIDecrement:
+	case OpAtomicIAdd:
+	case OpAtomicISub:
+	case OpAtomicSMin:
+	case OpAtomicUMin:
+	case OpAtomicSMax:
+	case OpAtomicUMax:
+	case OpAtomicAnd:
+	case OpAtomicOr:
+	case OpAtomicXor:
+	case OpAtomicFMinEXT:
+	case OpAtomicFMaxEXT:
+	case OpAtomicFAddEXT:
+	case OpAtomicFlagTestAndSet:
+	case OpAtomicFlagClear:
+		return true;
+	default:
+		return false;
+	}
+}
+
+void CompilerMSL::analyze_function_fusions(const SPIRFunction &func)
+{
+	analyzed_fusion_func_id = func.self;
+	func_id_use_counts.clear();
+	func_sink_live_ids.clear();
+	func_sink_read_var_ids.clear();
+	dead_maybe_unused_tmp_ids.clear();
+	func_chain_defs.clear();
+	func_ssa_defs.clear();
+	func_ssa_def_locs.clear();
+	func_ssa_type_ids.clear();
+	func_ptr_load_defs.clear();
+	func_phi_defs.clear();
+	func_var_access_summary.clear();
+	func_sroa_dyn_array_vars.clear();
+	func_sroa_dyn_struct_ro_members.clear();
+	func_sroa_dyn_array_chains.clear();
+	partial_extract_guards.clear();
+	aliased_binding_buffers_computed = false;
+	aliased_binding_buffer_vars.clear();
+
+	for (const auto &arg : func.arguments)
+		if (arg.type != 0)
+			func_ssa_type_ids[arg.id] = arg.type;
+
+	SmallVector<uint32_t> reachable_blocks;
+	if (func.entry_block != 0)
+	{
+		std::unordered_set<uint32_t> visited_blocks;
+		SmallVector<uint32_t> bstack;
+		bstack.push_back(func.entry_block);
+		while (!bstack.empty())
+		{
+			uint32_t bid = bstack.back();
+			bstack.pop_back();
+			if (!visited_blocks.insert(bid).second)
+				continue;
+			reachable_blocks.push_back(bid);
+			const auto &blk = get<SPIRBlock>(bid);
+			switch (blk.terminator)
+			{
+			case SPIRBlock::Direct:
+				if (blk.next_block)
+					bstack.push_back(blk.next_block);
+				break;
+			case SPIRBlock::Select:
+				if (blk.true_block)
+					bstack.push_back(blk.true_block);
+				if (blk.false_block)
+					bstack.push_back(blk.false_block);
+				break;
+			case SPIRBlock::MultiSelect:
+				if (blk.default_block)
+					bstack.push_back(blk.default_block);
+				for (const auto &c : get_case_list(blk))
+					bstack.push_back(c.block);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+	else
+	{
+		for (auto bid : func.blocks)
+			reachable_blocks.push_back(bid);
+	}
+
+	for (auto block_id : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(block_id);
+		for (const auto &phi : block.phi_variables)
+		{
+			func_id_use_counts[phi.local_variable]++;
+			func_phi_defs[phi.function_variable].push_back(phi.local_variable);
+		}
+		if (block.condition != 0)
+			func_id_use_counts[block.condition]++;
+		if (block.return_value != 0)
+			func_id_use_counts[block.return_value]++;
+
+		for (size_t op_i = 0; op_i < block.ops.size(); op_i++)
+		{
+			const auto &inst = block.ops[op_i];
+			uint32_t rt = 0, rid = 0;
+			auto op = static_cast<Op>(inst.op);
+			const auto *ops = stream(inst);
+			bool has_res = instruction_to_result_type(rt, rid, op, ops, inst.length);
+			if (has_res)
+			{
+				func_ssa_defs[rid] = &inst;
+				func_ssa_def_locs[rid] = { block_id, op_i };
+			}
+			if (has_res && rt != 0)
+				func_ssa_type_ids[rid] = rt;
+			if (has_res && (op == OpAccessChain || op == OpInBoundsAccessChain ||
+			                op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain ||
+			                op == OpUntypedAccessChainKHR || op == OpUntypedInBoundsAccessChainKHR ||
+			                op == OpCopyObject || op == OpBitcast || op == OpConvertUToPtr ||
+			                op == OpPhi || op == OpSelect))
+				func_chain_defs[rid] = &inst;
+			if (has_res && (op == OpLoad || op == OpFunctionCall))
+				func_ptr_load_defs[rid] = &inst;
+			const uint32_t arg_start = has_res ? 2u : 0u;
+			for (uint32_t a = arg_start; a < inst.length; a++)
+				func_id_use_counts[ops[a]]++;
+		}
+	}
+
+	// Backward sink-liveness propagation so dead pure SSA chains (e.g. an unused
+	// subgroup op consumed only by a dead OpIAdd) keep 0 sink-live uses and are not
+	// materialized as unreferenced locals under Metal -Werror,-Wunused-variable.
+	{
+		std::vector<uint32_t> live_worklist;
+		auto mark_sink_live = [&](uint32_t sid) {
+			if (sid != 0 && func_sink_live_ids.insert(sid).second)
+				live_worklist.push_back(sid);
+		};
+		auto resolve_value_type = [&](uint32_t vid) -> const SPIRType * {
+			auto tit = func_ssa_type_ids.find(vid);
+			if (tit != end(func_ssa_type_ids))
+				return maybe_get<SPIRType>(tit->second);
+			if (auto *v = maybe_get<SPIRVariable>(vid))
+				return maybe_get<SPIRType>(v->basetype);
+			if (auto *c = maybe_get<SPIRConstant>(vid))
+				return maybe_get<SPIRType>(c->constant_type);
+			if (auto *co = maybe_get<SPIRConstantOp>(vid))
+				return maybe_get<SPIRType>(co->basetype);
+			if (auto *u = maybe_get<SPIRUndef>(vid))
+				return maybe_get<SPIRType>(u->basetype);
+			if (auto *e = maybe_get<SPIRExpression>(vid))
+				return maybe_get<SPIRType>(e->expression_type);
+			if (auto *cis = maybe_get<SPIRCombinedImageSampler>(vid))
+				return maybe_get<SPIRType>(cis->combined_type);
+			if (auto *ac = maybe_get<SPIRAccessChain>(vid))
+				return maybe_get<SPIRType>(ac->basetype);
+			return nullptr;
+		};
+		auto is_pure_dead_eliminable = [&](const Instruction &inst, const uint32_t *ops) -> bool {
+			auto op = static_cast<Op>(inst.op);
+			uint32_t raw_op = inst.op;
+			if ((op >= OpVectorExtractDynamic && op <= OpTranspose) ||
+			    (op >= OpConvertFToU && op <= OpBitcast) ||
+			    (raw_op >= uint32_t(OpSNegate) && raw_op <= uint32_t(OpUnordered)) ||
+			    (op >= OpLogicalEqual && op <= OpFUnordGreaterThanEqual) ||
+			    (op >= OpShiftRightLogical && op <= OpBitCount) ||
+			    (op >= OpGroupNonUniformElect && op <= OpGroupNonUniformQuadSwap) ||
+			    (op >= OpCopyLogical && op <= OpPtrDiff))
+				return true;
+			switch (op)
+			{
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			case OpUntypedAccessChainKHR:
+			case OpUntypedInBoundsAccessChainKHR:
+			case OpPhi:
+			case OpSubgroupBallotKHR:
+			case OpSubgroupFirstInvocationKHR:
+			case OpSubgroupAllKHR:
+			case OpSubgroupAnyKHR:
+			case OpSubgroupAllEqualKHR:
+			case OpSubgroupReadInvocationKHR:
+			case OpLoad:
+			{
+				uint32_t mem_access = (inst.length > 3) ? ops[3] : 0;
+				if ((mem_access & MemoryAccessVolatileMask) != 0)
+					return false;
+				if (inst.length >= 3)
+				{
+					uint32_t lptr = ops[2];
+					if (has_decoration(lptr, DecorationVolatile))
+						return false;
+					if (auto *bv = maybe_get_backing_variable(lptr))
+						if (has_decoration(bv->self, DecorationVolatile) ||
+						    buffer_var_has_block_flag(*bv, DecorationVolatile))
+							return false;
+				}
+				return true;
+			}
+			case OpGroupNonUniformQuadAllKHR:
+			case OpGroupNonUniformQuadAnyKHR:
+			case OpGroupNonUniformRotateKHR:
+				return true;
+			case OpExtInst:
+				// Modf / Frexp and any pointer-taking extended instructions write through pointer operands.
+				for (uint32_t k = 4; k < inst.length; k++)
+				{
+					const SPIRType *arg_type = resolve_value_type(ops[k]);
+					if (!arg_type || arg_type->pointer)
+						return false;
+				}
+				return true;
+			case OpFunctionCall:
+				if (inst.length >= 3 && ir.ids[ops[2]].get_type() == TypeFunction)
+					return function_is_pure(get<SPIRFunction>(ops[2]));
+				return false;
+			default:
+				return false;
+			}
+		};
+		auto mark_inst_operand_ids = [&](const Instruction &inst, const uint32_t *ops, uint32_t arg_start) {
+			auto op = static_cast<Op>(inst.op);
+			if (op == OpPhi)
+			{
+				for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if (op == OpVectorShuffle)
+			{
+				for (uint32_t k = 2; k < 4 && k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if (op == OpCompositeExtract)
+			{
+				if (inst.length >= 3)
+					mark_sink_live(ops[2]);
+				return;
+			}
+			if (op == OpCompositeInsert)
+			{
+				for (uint32_t k = 2; k < 4 && k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if (op == OpExtInst)
+			{
+				for (uint32_t k = 4; k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if (op == OpFunctionCall)
+			{
+				for (uint32_t k = 3; k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if (op == OpUntypedAccessChainKHR || op == OpUntypedInBoundsAccessChainKHR)
+			{
+				for (uint32_t k = 3; k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			if ((op >= OpGroupNonUniformIAdd && op <= OpGroupNonUniformLogicalXor) ||
+			    op == OpGroupNonUniformBallotBitCount)
+			{
+				if (inst.length >= 3)
+					mark_sink_live(ops[2]);
+				for (uint32_t k = 4; k < inst.length; k++)
+					mark_sink_live(ops[k]);
+				return;
+			}
+			for (uint32_t a = arg_start; a < inst.length; a++)
+				mark_sink_live(ops[a]);
+		};
+
+		for (auto block_id : reachable_blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+				mark_sink_live(phi.local_variable);
+			if (block.condition != 0)
+				mark_sink_live(block.condition);
+			if (block.return_value != 0)
+				mark_sink_live(block.return_value);
+			if (block.terminator == SPIRBlock::EmitMeshTasks)
+			{
+				for (uint32_t gi = 0; gi < 3; gi++)
+					if (block.mesh.groups[gi] != 0)
+						mark_sink_live(block.mesh.groups[gi]);
+				if (block.mesh.payload != 0)
+					mark_sink_live(block.mesh.payload);
+			}
+			for (const auto &inst : block.ops)
+			{
+				uint32_t rt = 0, rid = 0;
+				auto op = static_cast<Op>(inst.op);
+				const auto *ops = stream(inst);
+				bool has_res = instruction_to_result_type(rt, rid, op, ops, inst.length);
+				if (!has_res || !is_pure_dead_eliminable(inst, ops))
+					mark_inst_operand_ids(inst, ops, has_res ? 2u : 0u);
+			}
+		}
+
+		while (!live_worklist.empty())
+		{
+			uint32_t cur = live_worklist.back();
+			live_worklist.pop_back();
+			auto dit = func_ssa_defs.find(cur);
+			if (dit == end(func_ssa_defs))
+				continue;
+			const auto &dinst = *dit->second;
+			mark_inst_operand_ids(dinst, stream(dinst), 2u);
+		}
+
+		// Record Function SPIRVariables actually read by sink-live instructions or terminators,
+		// excluding write-only OpStore/OpCopyMemory* destination roots while preserving dynamic
+		// chain indices and loaded base pointers.
+		auto mark_read_vars = [&](uint32_t id) {
+			if (!id)
+				return;
+			SmallVector<uint32_t> roots;
+			bool unres = false;
+			collect_static_root_vars(id, func_chain_defs, roots, unres, &func_phi_defs);
+			(void)unres;
+			for (uint32_t r : roots)
+			{
+				if (const auto *rv = maybe_get<SPIRVariable>(r))
+					if (rv->storage == StorageClassFunction)
+						func_sink_read_var_ids.insert(rv->self);
+			}
+		};
+		auto mark_write_dst_nonroot_reads = [&](uint32_t dst_id) {
+			uint32_t cur = dst_id;
+			for (int step = 0; step < 32 && cur; step++)
+			{
+				auto it = func_chain_defs.find(cur);
+				if (it == end(func_chain_defs))
+				{
+					const auto *v = maybe_get<SPIRVariable>(cur);
+					if (!v || v->storage != StorageClassFunction)
+						mark_read_vars(cur);
+					return;
+				}
+				const Instruction &cinst = *it->second;
+				const uint32_t *cops = stream(cinst);
+				auto cop = static_cast<Op>(cinst.op);
+				if (cop == OpAccessChain || cop == OpInBoundsAccessChain ||
+				    cop == OpPtrAccessChain || cop == OpInBoundsPtrAccessChain ||
+				    cop == OpUntypedAccessChainKHR || cop == OpUntypedInBoundsAccessChainKHR)
+				{
+					uint32_t base_op = (cop == OpUntypedAccessChainKHR || cop == OpUntypedInBoundsAccessChainKHR) ? 3u : 2u;
+					cur = cops[base_op];
+					continue;
+				}
+				if (cop == OpCopyObject || cop == OpBitcast)
+				{
+					cur = cops[2];
+					continue;
+				}
+				mark_read_vars(cur);
+				return;
+			}
+			mark_read_vars(cur);
+		};
+
+		for (auto block_id : reachable_blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+				mark_read_vars(phi.local_variable);
+			mark_read_vars(block.condition);
+			mark_read_vars(block.return_value);
+			if (block.terminator == SPIRBlock::EmitMeshTasks)
+			{
+				for (uint32_t gi = 0; gi < 3; gi++)
+					mark_read_vars(block.mesh.groups[gi]);
+				mark_read_vars(block.mesh.payload);
+			}
+			for (const auto &inst : block.ops)
+			{
+				uint32_t rt = 0, rid = 0;
+				auto op = static_cast<Op>(inst.op);
+				const auto *ops = stream(inst);
+				bool has_res = instruction_to_result_type(rt, rid, op, ops, inst.length);
+				if (has_res && !func_sink_live_ids.count(rid) && is_pure_dead_eliminable(inst, ops))
+					continue;
+				if (op == OpStore && inst.length >= 2)
+				{
+					mark_write_dst_nonroot_reads(ops[0]);
+					mark_read_vars(ops[1]);
+					continue;
+				}
+				if ((op == OpCopyMemory || op == OpCopyMemorySized) && inst.length >= 2)
+				{
+					mark_write_dst_nonroot_reads(ops[0]);
+					for (uint32_t a = 1; a < inst.length; a++)
+						mark_read_vars(ops[a]);
+					continue;
+				}
+				if ((op == OpAccessChain || op == OpInBoundsAccessChain ||
+				     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+				    inst.length >= 3)
+				{
+					for (uint32_t k = 3; k < inst.length; k++)
+						mark_read_vars(ops[k]);
+					continue;
+				}
+				if ((op == OpUntypedAccessChainKHR || op == OpUntypedInBoundsAccessChainKHR) &&
+				    inst.length >= 4)
+				{
+					for (uint32_t k = 4; k < inst.length; k++)
+						mark_read_vars(ops[k]);
+					continue;
+				}
+				if (op == OpCopyObject || op == OpBitcast || op == OpPhi)
+					continue;
+				if (op == OpSelect && inst.length >= 5)
+				{
+					mark_read_vars(ops[2]);
+					continue;
+				}
+				if (op == OpFunctionCall && inst.length >= 3)
+				{
+					for (uint32_t k = 3; k < inst.length; k++)
+						mark_read_vars(ops[k]);
+					continue;
+				}
+				if (op == OpExtInst && inst.length >= 4)
+				{
+					for (uint32_t k = 4; k < inst.length; k++)
+						mark_read_vars(ops[k]);
+					continue;
+				}
+				const uint32_t arg_start = has_res ? 2u : 0u;
+				for (uint32_t a = arg_start; a < inst.length; a++)
+					mark_read_vars(ops[a]);
+			}
+		}
+	}
+
+	auto is_fn_var = [&](uint32_t id) -> SPIRVariable * {
+		auto *v = maybe_get<SPIRVariable>(id);
+		return (v && v->storage == StorageClassFunction) ? v : nullptr;
+	};
+
+	auto mark_dynamic_chain_roots = [&](uint32_t id) {
+		SmallVector<uint32_t> roots;
+		bool unres = false;
+		collect_static_root_vars(id, func_chain_defs, roots, unres, &func_phi_defs);
+		(void)unres;
+		for (uint32_t r : roots)
+		{
+			if (auto *rv = is_fn_var(r))
+				func_var_access_summary[rv->self].has_dynamic_chain = true;
+		}
+	};
+
+	auto is_pointer_id_unemitted = [&](uint32_t id) -> bool {
+		if (maybe_get<SPIRVariable>(id) != nullptr)
+			return true;
+		auto tit = func_ssa_type_ids.find(id);
+		if (tit != end(func_ssa_type_ids))
+		{
+			auto *t = maybe_get<SPIRType>(tit->second);
+			return t && t->pointer;
+		}
+		auto *c = maybe_get<SPIRConstant>(id);
+		if (c)
+		{
+			auto *t = maybe_get<SPIRType>(c->constant_type);
+			return t && t->pointer;
+		}
+		auto *u = maybe_get<SPIRUndef>(id);
+		if (u)
+		{
+			auto *t = maybe_get<SPIRType>(u->basetype);
+			return t && t->pointer;
+		}
+		return false;
+	};
+
+	auto mark_pointer_escape_roots = [&](uint32_t id) {
+		SmallVector<uint32_t> roots;
+		bool unres = false;
+		collect_static_root_vars(id, func_chain_defs, roots, unres, &func_phi_defs);
+		(void)unres;
+		for (uint32_t r : roots)
+		{
+			if (auto *rv = is_fn_var(r))
+				func_var_access_summary[rv->self].has_pointer_escape = true;
+		}
+	};
+
+	// Resolve single direct chain through OpAccessChain/OpInBoundsAccessChain/OpCopyObject.
+	auto trace_simple_fn_root = [&](uint32_t id, bool &saw_ambig) -> SPIRVariable * {
+		saw_ambig = false;
+		uint32_t cur = id;
+		for (int step = 0; step < 32; step++)
+		{
+			if (auto *v = is_fn_var(cur))
+				return v;
+			auto it = func_chain_defs.find(cur);
+			if (it == end(func_chain_defs))
+				return nullptr;
+			auto cop = static_cast<Op>(it->second->op);
+			if ((cop == OpAccessChain || cop == OpInBoundsAccessChain || cop == OpCopyObject) &&
+			    it->second->length >= 3)
+			{
+				cur = stream(*it->second)[2];
+			}
+			else
+			{
+				saw_ambig = true;
+				return nullptr;
+			}
+		}
+		saw_ambig = true;
+		return nullptr;
+	};
+
+	for (auto block_id : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(block_id);
+		for (const auto &phi : block.phi_variables)
+		{
+			mark_dynamic_chain_roots(phi.local_variable);
+			mark_dynamic_chain_roots(phi.function_variable);
+			if (is_pointer_id_unemitted(phi.local_variable))
+				mark_pointer_escape_roots(phi.local_variable);
+			if (is_pointer_id_unemitted(phi.function_variable))
+				mark_pointer_escape_roots(phi.function_variable);
+		}
+		if (block.return_value != 0 && is_pointer_id_unemitted(block.return_value))
+			mark_pointer_escape_roots(block.return_value);
+		for (size_t op_i = 0; op_i < block.ops.size(); op_i++)
+		{
+			const auto &inst = block.ops[op_i];
+			auto op = static_cast<Op>(inst.op);
+			const auto *ops = stream(inst);
+			if (op == OpStore && inst.length >= 2)
+			{
+				if (is_pointer_id_unemitted(ops[1]))
+					mark_pointer_escape_roots(ops[1]);
+				if (auto *v = is_fn_var(ops[0]))
+				{
+					auto &sum = func_var_access_summary[v->self];
+					sum.store_count++;
+					if (sum.store_count == 1)
+					{
+						sum.single_store_val_id = ops[1];
+						sum.single_store_in_entry_block = (block_id == func.entry_block);
+						sum.single_store_op_idx = op_i;
+					}
+					if (inst.length > 2 && (ops[2] & MemoryAccessVolatileMask))
+						sum.has_volatile_access = true;
+				}
+				else
+				{
+					SmallVector<uint32_t> roots;
+					bool unres = false;
+					collect_static_root_vars(ops[0], func_chain_defs, roots, unres, &func_phi_defs);
+					(void)unres;
+					for (uint32_t r : roots)
+						if (auto *rv = is_fn_var(r))
+							func_var_access_summary[rv->self].has_chain_store = true;
+				}
+			}
+			else if (op == OpLoad && inst.length >= 3)
+			{
+				uint32_t ma = (inst.length > 3) ? ops[3] : 0;
+				if (auto *v = is_fn_var(ops[2]))
+				{
+					func_var_access_summary[v->self].has_whole_load = true;
+					if (ma & MemoryAccessVolatileMask)
+						func_var_access_summary[v->self].has_volatile_access = true;
+				}
+				else
+				{
+					// If ops[2] is an OpCopyObject of the whole fn_var itself, it is a whole load.
+					auto cit = func_chain_defs.find(ops[2]);
+					if (cit != end(func_chain_defs) && static_cast<Op>(cit->second->op) == OpCopyObject)
+					{
+						bool ambig = false;
+						if (auto *rv = trace_simple_fn_root(ops[2], ambig))
+							func_var_access_summary[rv->self].has_whole_load = true;
+					}
+					if (ma & MemoryAccessVolatileMask)
+					{
+						SmallVector<uint32_t> roots;
+						bool unres = false;
+						collect_static_root_vars(ops[2], func_chain_defs, roots, unres, &func_phi_defs);
+						(void)unres;
+						for (uint32_t r : roots)
+							if (auto *rv = is_fn_var(r))
+								func_var_access_summary[rv->self].has_volatile_access = true;
+					}
+				}
+			}
+			else if (op == OpFunctionCall)
+			{
+				for (uint32_t a = 3; a < inst.length; a++)
+				{
+					SmallVector<uint32_t> roots;
+					bool unres = false;
+					collect_static_root_vars(ops[a], func_chain_defs, roots, unres, &func_phi_defs);
+					(void)unres;
+					for (uint32_t r : roots)
+						if (auto *rv = is_fn_var(r))
+							func_var_access_summary[rv->self].has_call_arg = true;
+				}
+			}
+			else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 3)
+			{
+				bool ambig = false;
+				// Only examine direct chains or OpCopyObject chains rooted at fn_var (outer chain owns member index).
+				uint32_t base_id = ops[2];
+				while (func_chain_defs.count(base_id) && static_cast<Op>(func_chain_defs[base_id]->op) == OpCopyObject)
+					base_id = stream(*func_chain_defs[base_id])[2];
+				if (auto *v = is_fn_var(base_id))
+				{
+					auto &sum = func_var_access_summary[v->self];
+					if (inst.length < 4)
+						sum.has_dynamic_chain = true;
+					else if (auto *c = maybe_get<SPIRConstant>(ops[3]))
+					{
+						if (c->specialization)
+							sum.has_dynamic_chain = true;
+						else
+							sum.read_members.insert(c->scalar());
+					}
+					else
+						sum.has_dynamic_chain = true;
+				}
+				else
+				{
+					(void)ambig;
+					// Check if an inner chain was non-CopyObject (OpPhi/OpSelect/OpBitcast/OpPtrAccessChain).
+					auto it = func_chain_defs.find(base_id);
+					if (it != end(func_chain_defs))
+					{
+						auto bop = static_cast<Op>(it->second->op);
+						if (bop != OpAccessChain && bop != OpInBoundsAccessChain)
+						{
+							mark_dynamic_chain_roots(base_id);
+							mark_pointer_escape_roots(base_id);
+						}
+					}
+				}
+			}
+			else if (op == OpPhi || op == OpSelect || op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain ||
+			         op == OpUntypedAccessChainKHR || op == OpUntypedInBoundsAccessChainKHR ||
+			         op == OpCopyMemory || op == OpCopyMemorySized || op == OpBitcast || op == OpConvertPtrToU ||
+			         op == OpExtInst || is_atomic_spirv_op(op))
+			{
+				uint32_t rt = 0, rid = 0;
+				const uint32_t a0 = instruction_to_result_type(rt, rid, op, ops, inst.length) ? 2u : 0u;
+				(void)rt;
+				(void)rid;
+				for (uint32_t a = a0; a < inst.length; a++)
+				{
+					mark_dynamic_chain_roots(ops[a]);
+					mark_pointer_escape_roots(ops[a]);
+				}
+			}
+		}
+	}
+
+	if (msl_options.force_native_arrays || using_builtin_array())
+		return;
+
+	// Analyze small StorageClassFunction spvUnsafeArray<T, N> (2 <= N <= 9) dynamic accesses for
+	// branchless value-select spvArrayGet/spvArraySet lowering so Metal -O2 SROA avoids stack spilling.
+	auto is_small_sroa_array_type = [&](const SPIRType &t, uint32_t &out_scalars, uint32_t &out_vecsize) -> bool {
+		if (t.pointer || t.op == OpTypeRuntimeArray || t.array.size() != 1 ||
+		    t.array_size_literal.size() != 1 || !t.array_size_literal[0] ||
+		    t.array[0] < 2 || t.array[0] > 9)
+			return false;
+		const auto &elem = get<SPIRType>(t.parent_type);
+		if (elem.pointer || !elem.array.empty() || elem.columns != 1 ||
+		    elem.vecsize < 1 || elem.vecsize > 4)
+			return false;
+		switch (elem.basetype)
+		{
+		case SPIRType::Float:
+		case SPIRType::Half:
+		case SPIRType::Int:
+		case SPIRType::UInt:
+		case SPIRType::Short:
+		case SPIRType::UShort:
+		case SPIRType::SByte:
+		case SPIRType::UByte:
+		case SPIRType::Boolean:
+			out_scalars = t.array[0] * elem.vecsize;
+			out_vecsize = elem.vecsize;
+			return true;
+		default:
+			return false;
+		}
+	};
+
+	auto is_non_spec_const = [&](uint32_t id) -> const SPIRConstant * {
+		const auto *c = maybe_get<SPIRConstant>(id);
+		return (c && !c->specialization) ? c : nullptr;
+	};
+
+	std::unordered_set<uint32_t> fn_args;
+	for (const auto &arg : func.arguments)
+		fn_args.insert(arg.id);
+	auto is_eligible_local_var = [&](const SPIRVariable &v) -> bool {
+		if (v.storage != StorageClassFunction || v.phi_variable || v.remapped_variable ||
+		    fn_args.count(v.self) || v.parameter != nullptr ||
+		    variable_is_lut(v) || false ||
+		    temporary_to_mirror_precision_alias.count(v.self) ||
+		    has_decoration(v.self, DecorationVolatile) ||
+		    has_extended_decoration(v.self, SPIRVCrossDecorationPhysicalTypePacked) ||
+		    has_extended_decoration(v.self, SPIRVCrossDecorationPhysicalTypeID))
+			return false;
+		const auto &sum = func_var_access_summary[v.self];
+		return !sum.has_volatile_access && !sum.has_call_arg && !sum.has_pointer_escape;
+	};
+
+	auto block_loop_depth = [&](uint32_t bid) -> uint32_t {
+		uint32_t depth = 0;
+		const SPIRBlock *b = &get<SPIRBlock>(bid);
+		if (b->merge == SPIRBlock::MergeLoop)
+			depth++;
+		for (uint32_t step = 0; step < 32 && b->loop_dominator != BlockID(SPIRBlock::NoDominator); step++)
+		{
+			if (b->loop_dominator == b->self)
+				break;
+			depth++;
+			b = &get<SPIRBlock>(b->loop_dominator);
+		}
+		return depth;
+	};
+
+	auto peel_copy_object = [&](uint32_t id) -> uint32_t {
+		uint32_t cur = id;
+		for (uint32_t step = 0; step < 32; step++)
+		{
+			auto it = func_chain_defs.find(cur);
+			if (it == end(func_chain_defs) || static_cast<Op>(it->second->op) != OpCopyObject ||
+			    it->second->length < 3)
+				return cur;
+			uint32_t nxt = stream(*it->second)[2];
+			if (nxt == cur)
+				return 0;
+			cur = nxt;
+		}
+		return 0;
+	};
+
+	auto resolve_chain_steps = [&](uint32_t rid, SmallVector<const Instruction *, 8> &steps) -> SPIRVariable * {
+		steps.clear();
+		uint32_t cur = rid;
+		for (uint32_t depth = 0; depth < 32; depth++)
+		{
+			if (auto *v = is_fn_var(cur))
+			{
+				std::reverse(steps.begin(), steps.end());
+				return v;
+			}
+			auto it = func_chain_defs.find(cur);
+			if (it == end(func_chain_defs) || it->second->length < 3)
+				return nullptr;
+			auto cop = static_cast<Op>(it->second->op);
+			if (cop == OpAccessChain || cop == OpInBoundsAccessChain)
+			{
+				steps.push_back(it->second);
+				cur = stream(*it->second)[2];
+			}
+			else if (cop == OpCopyObject)
+			{
+				cur = stream(*it->second)[2];
+			}
+			else
+			{
+				return nullptr;
+			}
+		}
+		return nullptr;
+	};
+
+	struct F1DynChainMeta
+	{
+		uint32_t var_id;
+		uint32_t chain_len;
+		uint32_t def_loop_depth;
+		uint32_t ptr_type_id;
+	};
+	struct F1VarMeta
+	{
+		uint32_t total_scalars = 0;
+		uint32_t array_len = 0;
+		uint32_t elem_vecsize = 1;
+		SPIRType::BaseType elem_basetype = SPIRType::Unknown;
+		uint32_t dyn_load_count = 0;
+		uint32_t dyn_store_count = 0;
+		uint32_t const_chain_ops = 0;
+		uint32_t total_chain_ops = 0;
+		uint32_t dyn_store_max_depth = 0;
+		bool in_loop = false;
+		bool has_whole_rw = false;
+	};
+	struct F2DynChainMeta
+	{
+		uint32_t var_id;
+		uint32_t member_idx;
+		uint32_t chain_len;
+	};
+	struct F2MemberStat
+	{
+		uint32_t dyn_load_count = 0;
+		bool has_store = false;
+	};
+
+	std::unordered_map<uint32_t, F1VarMeta> f1_stats;
+	std::unordered_set<uint32_t> f1_disqualified;
+	std::unordered_map<uint32_t, F1DynChainMeta> f1_dyn_chains;
+	std::unordered_map<uint32_t, uint32_t> f1_const_chains;
+
+	std::unordered_set<uint32_t> f2_var_disqualified;
+	std::unordered_set<SROADynStructMemberKey, SROADynStructMemberHash> f2_member_disqualified;
+	std::unordered_map<uint32_t, F2DynChainMeta> f2_dyn_chains;
+	std::unordered_map<uint32_t, SROADynStructMemberKey> f2_const_chains;
+	std::unordered_map<uint32_t, SROADynStructMemberKey> f2_member4_chains;
+	std::unordered_map<SROADynStructMemberKey, F2MemberStat, SROADynStructMemberHash> f2_stats;
+
+	for (auto block_id : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(block_id);
+		const uint32_t d = block_loop_depth(block_id);
+		for (size_t op_i = 0; op_i < block.ops.size(); op_i++)
+		{
+			const auto &inst = block.ops[op_i];
+			auto op = static_cast<Op>(inst.op);
+			if (op != OpAccessChain && op != OpInBoundsAccessChain)
+				continue;
+			const auto *ops = stream(inst);
+			if (inst.length < 3)
+				continue;
+			uint32_t rid = ops[1];
+			SmallVector<const Instruction *, 8> steps;
+			SPIRVariable *v = resolve_chain_steps(rid, steps);
+			if (!v || steps.empty())
+			{
+				SmallVector<uint32_t> roots;
+				bool unres = false;
+				collect_static_root_vars(ops[2], func_chain_defs, roots, unres, &func_phi_defs);
+				(void)unres;
+				for (uint32_t r : roots)
+				{
+					f1_disqualified.insert(r);
+					f2_var_disqualified.insert(r);
+				}
+				continue;
+			}
+			const auto &vt = get_variable_data_type(*v);
+			uint32_t f1_scalars = 0, f1_vec = 0;
+			if (is_small_sroa_array_type(vt, f1_scalars, f1_vec))
+			{
+				if (!is_eligible_local_var(*v) || steps[0]->length < 4 ||
+				    has_extended_decoration(rid, SPIRVCrossDecorationPhysicalTypePacked) ||
+				    has_extended_decoration(rid, SPIRVCrossDecorationPhysicalTypeID))
+				{
+					f1_disqualified.insert(v->self);
+					continue;
+				}
+				auto &f1m = f1_stats[v->self];
+				f1m.total_scalars = f1_scalars;
+				f1m.array_len = vt.array[0];
+				f1m.elem_vecsize = f1_vec;
+				f1m.elem_basetype = get<SPIRType>(vt.parent_type).basetype;
+				const uint32_t *s0_ops = stream(*steps[0]);
+				if (is_non_spec_const(s0_ops[3]))
+				{
+					f1_const_chains[rid] = v->self;
+				}
+				else if (steps.size() == 1 && (inst.length == 4 || (inst.length == 5 && f1_vec >= 2)))
+				{
+					f1_dyn_chains[rid] = { v->self, inst.length, d, ops[0] };
+				}
+				else
+				{
+					f1_disqualified.insert(v->self);
+				}
+			}
+			else if (vt.basetype == SPIRType::Struct && vt.array.empty() &&
+			         !has_decoration(vt.self, DecorationBlock) &&
+			         !has_decoration(vt.self, DecorationBufferBlock) &&
+			         !has_extended_decoration(vt.self, SPIRVCrossDecorationBufferBlockRepacked))
+			{
+				if (!is_eligible_local_var(*v) || steps[0]->length < 4)
+				{
+					f2_var_disqualified.insert(v->self);
+					continue;
+				}
+				const uint32_t *s0_ops = stream(*steps[0]);
+				const auto *mc = is_non_spec_const(s0_ops[3]);
+				if (!mc)
+				{
+					f2_var_disqualified.insert(v->self);
+					continue;
+				}
+				uint32_t m_idx = mc->scalar();
+				if (m_idx >= vt.member_types.size() ||
+				    has_member_decoration(vt.self, m_idx, DecorationVolatile) ||
+				    has_member_decoration(vt.self, m_idx, DecorationRowMajor) ||
+				    has_member_decoration(vt.self, m_idx, DecorationColMajor))
+					continue;
+				const auto &mt = get<SPIRType>(vt.member_types[m_idx]);
+				uint32_t f2_scalars = 0, f2_vec = 0;
+				if (!is_small_sroa_array_type(mt, f2_scalars, f2_vec) || f2_scalars > 36)
+					continue;
+				SROADynStructMemberKey mk { v->self, m_idx };
+				if (has_extended_decoration(rid, SPIRVCrossDecorationPhysicalTypePacked) ||
+				    has_extended_decoration(rid, SPIRVCrossDecorationPhysicalTypeID))
+				{
+					f2_member_disqualified.insert(mk);
+					continue;
+				}
+				if (steps[0]->length == 4 && steps.size() == 1)
+				{
+					f2_member4_chains[rid] = mk;
+				}
+				else if (steps[0]->length == 4 && steps.size() >= 2 && steps[1]->length >= 4 &&
+				         is_non_spec_const(stream(*steps[1])[3]))
+				{
+					f2_const_chains[rid] = mk;
+				}
+				else if (steps[0]->length >= 5 && is_non_spec_const(s0_ops[4]))
+				{
+					f2_const_chains[rid] = mk;
+				}
+				else if (steps.size() == 1 &&
+				         (inst.length == 5 || (inst.length == 6 && f2_vec >= 2)))
+				{
+					f2_dyn_chains[rid] = { v->self, m_idx, inst.length };
+				}
+				else
+				{
+					f2_member_disqualified.insert(mk);
+				}
+			}
+		}
+	}
+
+	if (!f1_dyn_chains.empty() || !f2_dyn_chains.empty())
+	{
+		auto disqualify_chain_id = [&](uint32_t id) {
+			uint32_t root = peel_copy_object(id);
+			if (root == 0)
+				return;
+			auto it1 = f1_dyn_chains.find(root);
+			if (it1 != end(f1_dyn_chains))
+				f1_disqualified.insert(it1->second.var_id);
+			auto it2 = f2_dyn_chains.find(root);
+			if (it2 != end(f2_dyn_chains))
+				f2_member_disqualified.insert({ it2->second.var_id, it2->second.member_idx });
+			auto itm = f2_member4_chains.find(root);
+			if (itm != end(f2_member4_chains))
+				f2_member_disqualified.insert(itm->second);
+		};
+
+		for (auto block_id : reachable_blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			const uint32_t d = block_loop_depth(block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				disqualify_chain_id(phi.local_variable);
+				disqualify_chain_id(phi.function_variable);
+			}
+			if (block.condition != 0)
+				disqualify_chain_id(block.condition);
+			if (block.return_value != 0)
+				disqualify_chain_id(block.return_value);
+
+			for (size_t op_i = 0; op_i < block.ops.size(); op_i++)
+			{
+				const auto &inst = block.ops[op_i];
+				auto op = static_cast<Op>(inst.op);
+				const auto *ops = stream(inst);
+				uint32_t rt = 0, rid = 0;
+				bool has_res = instruction_to_result_type(rt, rid, op, ops, inst.length);
+				(void)rid;
+				if (op == OpAccessChain || op == OpInBoundsAccessChain || op == OpCopyObject)
+					continue;
+				if (op == OpLoad && inst.length >= 3)
+				{
+					bool is_vol = (inst.length > 3 && (ops[3] & MemoryAccessVolatileMask));
+					uint32_t ptr_root = peel_copy_object(ops[2]);
+					auto it1d = ptr_root ? f1_dyn_chains.find(ptr_root) : end(f1_dyn_chains);
+					auto it1c = ptr_root ? f1_const_chains.find(ptr_root) : end(f1_const_chains);
+					auto it2d = ptr_root ? f2_dyn_chains.find(ptr_root) : end(f2_dyn_chains);
+					if (it1d != end(f1_dyn_chains))
+					{
+						uint32_t vid = it1d->second.var_id;
+						if (is_vol || get<SPIRType>(rt).pointer)
+							f1_disqualified.insert(vid);
+						else
+						{
+							auto &st = f1_stats[vid];
+							st.dyn_load_count++;
+							st.total_chain_ops++;
+							if (d > 0)
+								st.in_loop = true;
+						}
+					}
+					else if (it1c != end(f1_const_chains))
+					{
+						auto &st = f1_stats[it1c->second];
+						st.const_chain_ops++;
+						st.total_chain_ops++;
+						if (d > 0)
+							st.in_loop = true;
+					}
+					else if (it2d != end(f2_dyn_chains))
+					{
+						SROADynStructMemberKey mk(it2d->second.var_id, it2d->second.member_idx);
+						if (is_vol || get<SPIRType>(rt).pointer)
+							f2_member_disqualified.insert(mk);
+						else
+							f2_stats[mk].dyn_load_count++;
+					}
+					else
+					{
+						auto *wv = ptr_root ? is_fn_var(ptr_root) : nullptr;
+						if (wv && f1_stats.count(wv->self))
+							f1_stats[wv->self].has_whole_rw = true;
+					}
+				}
+				else if (op == OpStore && inst.length >= 2)
+				{
+					bool is_vol = (inst.length > 2 && (ops[2] & MemoryAccessVolatileMask));
+					uint32_t ptr_root = peel_copy_object(ops[0]);
+					auto it1d = ptr_root ? f1_dyn_chains.find(ptr_root) : end(f1_dyn_chains);
+					auto it1c = ptr_root ? f1_const_chains.find(ptr_root) : end(f1_const_chains);
+					auto it2d = ptr_root ? f2_dyn_chains.find(ptr_root) : end(f2_dyn_chains);
+					auto it2m = ptr_root ? f2_member4_chains.find(ptr_root) : end(f2_member4_chains);
+					if (it1d != end(f1_dyn_chains))
+					{
+						uint32_t vid = it1d->second.var_id;
+						bool ok_comp_store = false;
+						if (it1d->second.chain_len == 5 && f1_stats[vid].elem_vecsize >= 2 && it1d->second.ptr_type_id != 0)
+						{
+							const auto &pt = get_pointee_type(get<SPIRType>(it1d->second.ptr_type_id));
+							ok_comp_store = !pt.pointer && pt.array.empty() && pt.columns == 1 && pt.vecsize == 1 &&
+							                pt.basetype != SPIRType::Boolean;
+						}
+						if (is_vol || (it1d->second.chain_len != 4 && !ok_comp_store))
+							f1_disqualified.insert(vid);
+						else
+						{
+							auto &st = f1_stats[vid];
+							st.dyn_store_count++;
+							st.total_chain_ops++;
+							uint32_t eff_d = std::max(d, it1d->second.def_loop_depth);
+							if (eff_d > 0)
+								st.in_loop = true;
+							st.dyn_store_max_depth = std::max(st.dyn_store_max_depth, eff_d);
+						}
+					}
+					else if (it1c != end(f1_const_chains))
+					{
+						auto &st = f1_stats[it1c->second];
+						st.const_chain_ops++;
+						st.total_chain_ops++;
+						if (d > 0)
+							st.in_loop = true;
+					}
+					else if (it2d != end(f2_dyn_chains))
+					{
+						f2_stats[SROADynStructMemberKey(it2d->second.var_id, it2d->second.member_idx)].has_store = true;
+					}
+					else if (it2m != end(f2_member4_chains))
+					{
+						f2_stats[it2m->second].has_store = true;
+					}
+					else
+					{
+						auto *wv = ptr_root ? is_fn_var(ptr_root) : nullptr;
+						if (wv && f1_stats.count(wv->self))
+							f1_stats[wv->self].has_whole_rw = true;
+					}
+					disqualify_chain_id(ops[1]);
+				}
+				else
+				{
+					const uint32_t arg_start = has_res ? 2u : 0u;
+					for (uint32_t a = arg_start; a < inst.length; a++)
+						disqualify_chain_id(ops[a]);
+				}
+			}
+		}
+
+		for (const auto &kv : f1_stats)
+		{
+			uint32_t vid = kv.first;
+			const auto &st = kv.second;
+			if (f1_disqualified.count(vid))
+				continue;
+			if (st.dyn_load_count == 0 && st.dyn_store_count == 0)
+				continue;
+			if (st.dyn_store_count == 0)
+			{
+				if (st.total_scalars <= 36)
+					func_sroa_dyn_array_vars[vid] = { false };
+			}
+			else
+			{
+				bool tier1 =
+				    (st.elem_basetype != SPIRType::Boolean &&
+				     ((st.total_scalars <= 8 &&
+				       (st.array_len <= 4 || (st.has_whole_rw && st.dyn_store_count <= 4) ||
+				        (st.array_len <= 8 && st.in_loop && st.dyn_store_count <= 3 && st.dyn_store_max_depth <= 2))) ||
+				      (st.array_len <= 4 && st.total_scalars <= 16 && st.in_loop &&
+				       st.dyn_store_count <= 4u * st.elem_vecsize)) &&
+				     (st.in_loop || st.total_chain_ops >= 4) &&
+				     !(st.dyn_store_max_depth >= 3 && st.const_chain_ops == 0 && !st.has_whole_rw));
+				bool tier2 =
+				    (st.elem_basetype != SPIRType::Boolean && st.total_scalars <= 27 &&
+				     st.dyn_store_count <= 2 && st.dyn_store_max_depth <= 1 &&
+				     ((st.total_chain_ops >= 12 && st.const_chain_ops >= 8) ||
+				      (st.total_chain_ops >= 4 && st.in_loop)));
+				if (tier1 || tier2)
+					func_sroa_dyn_array_vars[vid] = { true };
+			}
+		}
+
+		for (const auto &kv : f2_stats)
+		{
+			const auto &mk = kv.first;
+			const auto &st = kv.second;
+			if (f2_var_disqualified.count(mk.var_id) || f2_member_disqualified.count(mk))
+				continue;
+			if (st.dyn_load_count >= 1 && !st.has_store)
+				func_sroa_dyn_struct_ro_members[mk] = true;
+		}
+	}
+}
+
 static bool is_vector_16b_elem_type(const SPIRType &t)
 {
 	return !t.pointer && t.columns == 1 && t.width == 32 && t.array.empty() &&
@@ -29394,6 +30772,77 @@ bool CompilerMSL::buffer_var_has_block_flag(const SPIRVariable &var, Decoration 
 	const auto &btype = get<SPIRType>(var.basetype);
 	return btype.pointer_depth <= 1 && btype.basetype == SPIRType::Struct &&
 	       ir.get_buffer_block_flags(var).get(flag);
+}
+
+bool CompilerMSL::can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIRType &lt, uint32_t depth) const
+{
+	if (depth > 4)
+		return false;
+	if (pt.basetype != SPIRType::Struct || lt.basetype != SPIRType::Struct ||
+	    !pt.array.empty() || !lt.array.empty())
+		return false;
+	if (pt.member_types.empty() || pt.member_types.size() != lt.member_types.size())
+		return false;
+	if (has_decoration(pt.self, DecorationBuiltIn) || has_decoration(pt.self, DecorationVolatile) ||
+	    has_decoration(pt.self, DecorationCoherent) ||
+	    has_extended_decoration(pt.self, SPIRVCrossDecorationPhysicalTypeID) ||
+	    has_extended_decoration(pt.self, SPIRVCrossDecorationTightlyPackedStruct))
+		return false;
+
+	for (uint32_t i = 0; i < uint32_t(pt.member_types.size()); i++)
+	{
+		if (!has_member_decoration(pt.self, i, DecorationOffset))
+			return false;
+		uint32_t m_align = get_declared_struct_member_alignment_msl(pt, i);
+		if (m_align == 0 || m_align > 16)
+			return false;
+		if (has_member_decoration(pt.self, i, DecorationBuiltIn) ||
+		    has_member_decoration(pt.self, i, DecorationVolatile) ||
+		    has_member_decoration(pt.self, i, DecorationCoherent) ||
+		    has_extended_member_decoration(pt.self, i, SPIRVCrossDecorationPhysicalTypeID) ||
+		    has_extended_member_decoration(pt.self, i, SPIRVCrossDecorationTailTrimmedStructArray))
+			return false;
+
+		uint32_t orig_i = to_original_member_index(pt, i);
+		uint32_t lt_i = (orig_i < lt.member_type_index_redirection.size()) ? lt.member_type_index_redirection[orig_i] : orig_i;
+		if (lt_i >= lt.member_types.size())
+			return false;
+		const auto &pm = get<SPIRType>(pt.member_types[i]);
+		const auto &lm = get<SPIRType>(lt.member_types[lt_i]);
+		if (pm.pointer || lm.pointer ||
+		    pm.basetype == SPIRType::AtomicCounter || lm.basetype == SPIRType::AtomicCounter ||
+		    pm.basetype == SPIRType::Boolean || lm.basetype == SPIRType::Boolean ||
+		    type_is_opaque_value(pm) || type_is_opaque_value(lm))
+			return false;
+		if (pm.array.size() != lm.array.size() || pm.array.size() > 1)
+			return false;
+		if (!pm.array.empty())
+		{
+			if (pm.op == OpTypeRuntimeArray || lm.op == OpTypeRuntimeArray ||
+			    pm.array_size_literal.size() != 1 || !pm.array_size_literal[0] ||
+			    lm.array_size_literal.size() != 1 || !lm.array_size_literal[0] ||
+			    pm.array[0] == 0 || pm.array[0] != lm.array[0] ||
+			    has_extended_decoration(pm.self, SPIRVCrossDecorationPhysicalTypeID))
+				return false;
+		}
+		const auto &pm_elem = (!pm.array.empty() && pm.parent_type) ? get<SPIRType>(pm.parent_type) : pm;
+		const auto &lm_elem = (!lm.array.empty() && lm.parent_type) ? get<SPIRType>(lm.parent_type) : lm;
+		if (!pm_elem.array.empty() || !lm_elem.array.empty())
+			return false;
+		if (pm_elem.basetype == SPIRType::Struct || lm_elem.basetype == SPIRType::Struct)
+		{
+			if (!can_use_struct_copy_fusion_walk(pm_elem, lm_elem, depth + 1))
+				return false;
+		}
+		else
+		{
+			if (pm_elem.basetype != lm_elem.basetype || pm_elem.width != lm_elem.width ||
+			    pm_elem.vecsize != lm_elem.vecsize || pm_elem.columns != lm_elem.columns ||
+			    pm_elem.width < 8 || (pm_elem.width % 8) != 0)
+				return false;
+		}
+	}
+	return true;
 }
 
 const SPIRVariable *CompilerMSL::maybe_get_backing_variable_const(uint32_t chain) const
@@ -34602,7 +36051,16 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 			SPIRV_CROSS_THROW("Acceleration Structure Type is supported in MSL 2.3 and above.");
 		break;
 	case SPIRType::RayQuery:
+	{
+		auto sq_it = stateless_ray_query_vars.find(id);
+		if (sq_it != end(stateless_ray_query_vars))
+		{
+			if (sq_it->second.needs_world_space_data)
+				return "raytracing::intersection_result<raytracing::instancing, raytracing::triangle_data, raytracing::world_space_data>";
+			return "raytracing::intersection_result<raytracing::instancing, raytracing::triangle_data>";
+		}
 		return "raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>";
+	}
 	case SPIRType::MeshGridProperties:
 		return "mesh_grid_properties";
 
@@ -41727,6 +43185,47 @@ void CompilerMSL::analyze_def_before_use()
 	}
 }
 
+bool CompilerMSL::sroa_vec3_array_needs_typed_zero_init(const SPIRVariable &var) const
+{
+	if (var.storage != StorageClassFunction || msl_options.force_native_arrays || using_builtin_array())
+		return false;
+	if (!current_function || analyzed_fusion_func_id != current_function->self)
+		return false;
+	if (func_sroa_dyn_array_vars.count(var.self) == 0)
+		return false;
+	if (def_before_use_initialized_vars.count(var.self) != 0)
+		return false;
+	const auto &type = get_variable_data_type(var);
+	if (type.pointer || type.op == OpTypeRuntimeArray || type.array.size() != 1 ||
+	    type.array_size_literal.size() != 1 || !type.array_size_literal[0])
+		return false;
+	const auto &elem = get<SPIRType>(type.parent_type);
+	if (elem.pointer || !elem.array.empty() || elem.columns != 1 || elem.vecsize != 3 ||
+	    elem.basetype == SPIRType::Boolean)
+		return false;
+	uint32_t elem_stride = 4u * (elem.width / 8u);
+	uint32_t array_bytes = type.array[0] * elem_stride;
+	return array_bytes >= 64u;
+}
+
+std::string CompilerMSL::sroa_vec3_typed_zero_init_expression(const SPIRType &type)
+{
+	add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+	const auto &elem = get<SPIRType>(type.parent_type);
+	std::string elem_t = type_to_glsl(elem);
+	uint32_t n = type.array[0];
+	std::string elem_zero = join(elem_t, "(0)");
+	std::string res = join("spvUnsafeArray<", elem_t, ", ", n, ">({ ");
+	for (uint32_t i = 0; i < n; i++)
+	{
+		if (i > 0)
+			res += ", ";
+		res += elem_zero;
+	}
+	res += " })";
+	return res;
+}
+
 bool CompilerMSL::variable_can_zero_initialize(const SPIRVariable &var) const
 {
 	auto &type = get_variable_data_type(var);
@@ -41737,6 +43236,16 @@ bool CompilerMSL::variable_can_zero_initialize(const SPIRVariable &var) const
 		return false;
 
 	return true;
+}
+
+std::string CompilerMSL::variable_zero_initializer_expression(const SPIRVariable &var)
+{
+	// For zero-initialized SROA vec3 arrays >= 64B, emit explicit typed element
+	// construction instead of `= {}` so Clang does not lower zero-init to a 16B-stride @llvm.memset
+	// that blocks LLVM -O2 SROA on vec3 elements, without corrupting deferred whole-variable OpStore.
+	if (sroa_vec3_array_needs_typed_zero_init(var))
+		return sroa_vec3_typed_zero_init_expression(get_variable_data_type(var));
+	return CompilerGLSL::variable_zero_initializer_expression(var);
 }
 
 bool CompilerMSL::temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const

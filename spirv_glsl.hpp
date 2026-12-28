@@ -922,6 +922,7 @@ protected:
 	virtual void emit_block_hints(const SPIRBlock &block);
 	virtual std::string to_initializer_expression(const SPIRVariable &var);
 	virtual std::string to_zero_initialized_expression(uint32_t type_id);
+	virtual std::string variable_zero_initializer_expression(const SPIRVariable &var);
 	bool type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth = 0) const;
 	virtual bool type_can_zero_initialize(const SPIRType &type) const;
 	virtual bool variable_can_zero_initialize(const SPIRVariable &var) const;

@@ -13060,7 +13060,7 @@ void CompilerGLSL::flush_variable_declaration(uint32_t id)
 		     var->storage == StorageClassPrivate) &&
 		    !var->initializer && type_can_zero_initialize(get_variable_data_type(*var)))
 		{
-			initializer = join(" = ", to_zero_initialized_expression(get_variable_data_type_id(*var)));
+			initializer = join(" = ", variable_zero_initializer_expression(*var));
 		}
 
 		statement(variable_decl_function_local(*var), initializer, ";");
@@ -18551,6 +18551,12 @@ bool CompilerGLSL::temporary_can_zero_initialize(uint32_t id, const SPIRType &ty
 
 	return type_can_zero_initialize(type);
 }
+
+string CompilerGLSL::variable_zero_initializer_expression(const SPIRVariable &var)
+{
+	return to_zero_initialized_expression(get_variable_data_type_id(var));
+}
+
 string CompilerGLSL::variable_decl(const SPIRVariable &variable)
 {
 	// Ignore the pointer type since GLSL doesn't have pointers.
@@ -18565,9 +18571,15 @@ string CompilerGLSL::variable_decl(const SPIRVariable &variable)
 	{
 		uint32_t expr = variable.static_expression;
 		if (ir.ids[expr].get_type() != TypeUndef)
-			res += join(" = ", to_unpacked_expression(variable.static_expression));
-		else if (options.force_zero_initialized_variables && type_can_zero_initialize(type))
-			res += join(" = ", to_zero_initialized_expression(get_variable_data_type_id(variable)));
+			res += join(" = ", type.pointer ? to_pointer_expression(variable.static_expression)
+			                                : to_unpacked_expression(variable.static_expression));
+		else if (options.force_zero_initialized_variables && variable_can_zero_initialize(variable))
+			res += join(" = ", variable_zero_initializer_expression(variable));
+	}
+	else if (variable.loop_variable && !variable.initializer && options.force_zero_initialized_variables &&
+	         variable_can_zero_initialize(variable))
+	{
+		res += join(" = ", variable_zero_initializer_expression(variable));
 	}
 	else if (variable.initializer)
 	{
@@ -18577,7 +18589,7 @@ string CompilerGLSL::variable_decl(const SPIRVariable &variable)
 			if (ir.ids[expr].get_type() != TypeUndef)
 				res += join(" = ", to_initializer_expression(variable));
 			else if (options.force_zero_initialized_variables && variable_can_zero_initialize(variable))
-				res += join(" = ", to_zero_initialized_expression(get_variable_data_type_id(variable)));
+				res += join(" = ", variable_zero_initializer_expression(variable));
 		}
 		else
 		{

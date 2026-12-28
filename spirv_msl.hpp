@@ -821,6 +821,9 @@ protected:
 		SPVFuncImplCubemapTo2DArrayFace,
 		SPVFuncImplUnsafeArray, // Allow Metal to use the array<T> template to make arrays a value type
 		SPVFuncImplUnsafeArrayPtr, // Convert array-of-T* decay pointer (&arr) to spvUnsafeArray<T, N>* without losing pointee extent
+		SPVFuncImplUnsafeArrayGet, // Branchless value-select read helper for small Function spvUnsafeArray<T, N>
+		SPVFuncImplUnsafeArraySet, // Branchless value-select write helper for small Function spvUnsafeArray<T, N>
+		SPVFuncImplUnsafeArraySetComp, // Branchless value-select vector-component write helper for small Function spvUnsafeArray<vec<T, M>, N>
 		SPVFuncImplStorageMatrix, // Allow threadgroup construction of matrices
 		SPVFuncImplInverse4x4,
 		SPVFuncImplInverse3x3,
@@ -909,6 +912,7 @@ protected:
 		SPVFuncImplConvertYCbCrBT2020,
 		SPVFuncImplDynamicImageSampler,
 		SPVFuncImplRayQueryIntersectionParams,
+		SPVFuncImplRayQueryAdjustTMax,
 		SPVFuncImplVariableDescriptor,
 		SPVFuncImplVariableSizedDescriptor,
 		SPVFuncImplVariableDescriptorArray,
@@ -1254,6 +1258,7 @@ protected:
 	std::string to_function_args(const TextureFunctionArguments &args, bool *p_forward) override;
 	std::string to_initializer_expression(const SPIRVariable &var) override;
 	std::string to_zero_initialized_expression(uint32_t type_id) override;
+	std::string variable_zero_initializer_expression(const SPIRVariable &var) override;
 	bool type_can_zero_initialize(const SPIRType &type) const override;
 	bool variable_can_zero_initialize(const SPIRVariable &var) const override;
 	bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const override;
@@ -1262,6 +1267,17 @@ protected:
 	// Sound Def-Before-Use analysis for StorageClassFunction array OpVariables.
 	std::unordered_set<uint32_t> def_before_use_initialized_vars;
 	void analyze_def_before_use();
+	// Wave M (Rank #2): stateless raytracing::intersector promotion for non-escaping plain
+	// RayQuery variables whose traversal requires no candidate interaction.
+	struct StatelessRayQueryInfo
+	{
+		bool needs_world_space_data = false;
+		bool needs_tmin = false;
+		bool needs_wro = false;
+		bool needs_wrd = false;
+		bool needs_t_committed = false;
+	};
+	std::unordered_map<uint32_t, StatelessRayQueryInfo> stateless_ray_query_vars;
 	std::unordered_set<uint32_t> collect_reachable_functions() const;
 
 	std::string unpack_expression_type(std::string expr_str, const SPIRType &type, uint32_t physical_type_id,
@@ -1799,6 +1815,9 @@ protected:
 	std::unordered_map<uint32_t, std::string> cached_argbuf_orig_exprs;
 	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
+	void collect_static_root_vars(uint32_t id, const std::unordered_map<uint32_t, const Instruction *> &defs,
+	                              SmallVector<uint32_t> &out_vars, bool &out_unresolved,
+	                              const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs = nullptr) const;
 	bool is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const;
 	std::vector<uint32_t> rt_mutable_load_dependees;
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
@@ -1852,6 +1871,7 @@ protected:
 	std::unordered_set<uint32_t> func_sink_read_var_ids;
 	std::unordered_map<uint32_t, const Instruction *> func_chain_defs;
 	std::unordered_map<uint32_t, const Instruction *> func_ssa_defs;
+	std::unordered_map<uint32_t, std::pair<uint32_t, size_t>> func_ssa_def_locs;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
 	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
@@ -1865,6 +1885,66 @@ protected:
 	};
 	SmallVector<EmittedArgbufHoist> emitted_argbuf_hoists;
 	std::unordered_set<uint32_t> suppressed_argbuf_hoist_var_ids;
+	struct FunctionVarAccessSummary
+	{
+		uint32_t store_count = 0;
+		bool has_whole_load = false;
+		bool has_call_arg = false;
+		bool has_dynamic_chain = false;
+		bool has_chain_store = false;
+		bool has_volatile_access = false;
+		bool has_pointer_escape = false;
+		uint32_t single_store_val_id = 0;
+		bool single_store_in_entry_block = false;
+		size_t single_store_op_idx = SIZE_MAX;
+		std::unordered_set<uint32_t> read_members;
+	};
+	struct SROADynArrayTarget
+	{
+		bool allow_store;
+	};
+	struct SROADynArrayChainInfo
+	{
+		uint32_t base_var_id = 0;
+		uint32_t idx_id = 0;
+		uint32_t comp_id = 0;
+		bool allow_store = false;
+		bool is_comp_store = false;
+		std::string base_expr;
+		std::string idx_expr;
+		std::string comp_expr;
+		std::string sub_suffix;
+	};
+	struct SROADynStructMemberKey
+	{
+		uint32_t var_id = 0;
+		uint32_t member_idx = 0;
+		SROADynStructMemberKey() = default;
+		SROADynStructMemberKey(uint32_t v, uint32_t m)
+			: var_id(v)
+			, member_idx(m)
+		{
+		}
+		bool operator==(const SROADynStructMemberKey &o) const
+		{
+			return var_id == o.var_id && member_idx == o.member_idx;
+		}
+	};
+	struct SROADynStructMemberHash
+	{
+		size_t operator()(const SROADynStructMemberKey &k) const
+		{
+			return (size_t(k.var_id) * 2654435761u) ^ size_t(k.member_idx);
+		}
+	};
+	std::unordered_map<uint32_t, FunctionVarAccessSummary> func_var_access_summary;
+	std::unordered_map<uint32_t, SROADynArrayTarget> func_sroa_dyn_array_vars;
+	std::unordered_map<SROADynStructMemberKey, bool, SROADynStructMemberHash> func_sroa_dyn_struct_ro_members;
+	std::unordered_map<uint32_t, SROADynArrayChainInfo> func_sroa_dyn_array_chains;
+	std::unordered_map<uint32_t, std::string> partial_extract_guards;
+	void analyze_function_fusions(const SPIRFunction &func);
+	bool sroa_vec3_array_needs_typed_zero_init(const SPIRVariable &var) const;
+	std::string sroa_vec3_typed_zero_init_expression(const SPIRType &type);
 	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
 	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
@@ -1900,6 +1980,7 @@ protected:
 	                                    bool dst_bool_as_short = false);
 	bool type_has_volatile_or_coherent_member(const SPIRType &type, uint32_t depth = 0) const;
 	bool buffer_var_has_block_flag(const SPIRVariable &var, spv::Decoration flag) const;
+	bool can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIRType &lt, uint32_t depth) const;
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
 	std::unordered_set<uint32_t> writable_psb_types;
