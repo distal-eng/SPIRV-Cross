@@ -842,11 +842,24 @@ protected:
 		SPVFuncImplSubgroupBallotFindMSB,
 		SPVFuncImplSubgroupBallotBitCount,
 		SPVFuncImplSubgroupAllEqual,
+		SPVFuncImplSubgroupActiveMask,
+		SPVFuncImplSubgroupPhysLane,
 		SPVFuncImplSubgroupShuffle,
+		SPVFuncImplSubgroupSafeAddReduce,
+		SPVFuncImplSubgroupSafeAddExclusiveScan,
 		SPVFuncImplSubgroupShuffleXor,
+		SPVFuncImplSubgroupShuffleXorDyn,
 		SPVFuncImplSubgroupShuffleUp,
+		SPVFuncImplSubgroupShuffleUpDyn,
 		SPVFuncImplSubgroupShuffleDown,
+		SPVFuncImplSubgroupShuffleDownDyn,
 		SPVFuncImplSubgroupRotate,
+		SPVFuncImplSubgroupIAdd64,
+		SPVFuncImplSubgroupBitwiseReduce64,
+		SPVFuncImplSubgroupWyllieMin,
+		SPVFuncImplSubgroupWyllieMax,
+		SPVFuncImplSubgroupWyllieMul,
+		SPVFuncImplSubgroupIs64Bit,
 		SPVFuncImplSubgroupClusteredAdd,
 		SPVFuncImplSubgroupClusteredFAdd = SPVFuncImplSubgroupClusteredAdd,
 		SPVFuncImplSubgroupClusteredIAdd = SPVFuncImplSubgroupClusteredAdd,
@@ -926,12 +939,33 @@ protected:
 	void emit_header() override;
 	void emit_function_prototype(SPIRFunction &func, const Bitset &return_flags) override;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
+	struct SubgroupBuiltinDeps
+	{
+		bool needs_invocation_id = false;
+		bool needs_subgroup_size = false;
+		bool needs_local_invocation_index = false;
+	};
+	bool stage_supports_subgroup_lane_builtin() const;
+	bool use_32bit_subgroup_active_mask() const;
+	bool use_uniform_shuffle_fast_path(uint32_t mask_or_delta_id) const;
+	SubgroupBuiltinDeps subgroup_op_builtin_deps(spv::Op opcode, const uint32_t *args, uint32_t length) const;
+	void require_subgroup_func(SPVFuncImpl fn, bool allow_recompile = true);
+	std::string subgroup_lane_uint_expr();
+	std::string subgroup_size_uint_expr(bool prefer_static_size = false);
+	std::string subgroup_unsigned_delta_uint_expr(uint32_t id);
 	void emit_subgroup_op(const Instruction &i) override;
+	void emit_subgroup_binary_op_cast(uint32_t result_type, uint32_t result_id, uint32_t op0,
+	                                  const std::string &arg1_expr, const char *op, SPIRType::BaseType input_type,
+	                                  SPIRType::BaseType expected_result_type);
 	void emit_subgroup_cluster_op(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
 	                              const char *op);
 	void emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
 	                                   const char *op, SPIRType::BaseType input_type,
 	                                   SPIRType::BaseType expected_result_type);
+	void emit_subgroup_64bit_unary_overloads(const char *func_name);
+	void emit_subgroup_64bit_binary_overloads(const char *func_name, const char *arg1_type, const char *arg1_name);
+	void emit_subgroup_wyllie_helpers(const char *tag, const char *combine_op, const char *ident_expr,
+	                                  bool is_func_combine, bool emit_reduce64, bool emit_scans);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
@@ -1700,6 +1734,10 @@ protected:
 	bool needs_local_invocation_index = false;
 	bool needs_subgroup_invocation_id = false;
 	bool needs_subgroup_size = false;
+	// Monotonic per-compile() flags (never cleared in reset()) gating 64-bit subgroup overloads
+	// so 32-bit shaders pay zero MSL/AIR overhead.
+	bool has_64bit_subgroup_op = false;
+	bool has_64bit_subgroup_all_equal = false;
 	bool needs_sample_id = false;
 	bool needs_helper_invocation = false;
 	bool needs_workgroup_zero_init = false;

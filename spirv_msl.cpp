@@ -1919,6 +1919,8 @@ string CompilerMSL::compile()
 
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
+	has_64bit_subgroup_op = false;
+	has_64bit_subgroup_all_equal = false;
 	deferred_wg_size_const_id = 0;
 	for (auto &id : cached_uint_vec_type_ids)
 		id = 0;
@@ -2124,6 +2126,15 @@ void CompilerMSL::preprocess_op_codes()
 		needs_subgroup_invocation_id = true;
 	if (preproc.needs_subgroup_size)
 		needs_subgroup_size = true;
+
+	// Complete transitive subgroup helper closure after the full opcode walk so
+	// op order (e.g. 32-bit ClusteredReduce before a 64-bit op) never triggers a redundant pass.
+	if (!spv_function_implementations.empty())
+	{
+		std::vector<SPVFuncImpl> initial_funcs(spv_function_implementations.begin(), spv_function_implementations.end());
+		for (auto fn : initial_funcs)
+			require_subgroup_func(fn, false);
+	}
 	// build_implicit_builtins() hasn't run yet, and in fact, this needs to execute
 	// before then so that gl_SampleID will get added; so we also need to check if
 	// that function would add gl_FragCoord.
@@ -2558,45 +2569,13 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			}
 
 			case OpGroupNonUniformInverseBallot:
-			{
-				added_arg_ids.insert(builtin_subgroup_invocation_id_id);
-				break;
-			}
-
 			case OpGroupNonUniformBallotFindLSB:
 			case OpGroupNonUniformBallotFindMSB:
-			{
-				added_arg_ids.insert(builtin_subgroup_size_id);
-				break;
-			}
-
 			case OpGroupNonUniformBallotBitCount:
-			{
-				auto operation = static_cast<GroupOperation>(ops[3]);
-				switch (operation)
-				{
-				case GroupOperationReduce:
-					added_arg_ids.insert(builtin_subgroup_size_id);
-					break;
-				case GroupOperationInclusiveScan:
-				case GroupOperationExclusiveScan:
-					added_arg_ids.insert(builtin_subgroup_invocation_id_id);
-					break;
-				default:
-					break;
-				}
-				break;
-			}
-
 			case OpGroupNonUniformRotateKHR:
-			{
-				// Add the correct invocation ID for calculating clustered rotate case.
-				if (i.length > 5)
-					added_arg_ids.insert(static_cast<Scope>(evaluate_constant_u32(ops[2])) == ScopeSubgroup
-						? builtin_subgroup_invocation_id_id : builtin_local_invocation_index_id);
-				break;
-			}
-
+			case OpGroupNonUniformShuffleXor:
+			case OpGroupNonUniformShuffleUp:
+			case OpGroupNonUniformShuffleDown:
 			case OpGroupNonUniformFAdd:
 			case OpGroupNonUniformFMul:
 			case OpGroupNonUniformFMin:
@@ -2613,10 +2592,16 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpGroupNonUniformLogicalAnd:
 			case OpGroupNonUniformLogicalOr:
 			case OpGroupNonUniformLogicalXor:
-				if ((get_execution_model() != ExecutionModelFragment || msl_options.supports_msl_version(2, 2)) &&
-				    ops[3] == GroupOperationClusteredReduce)
+			{
+				auto deps = subgroup_op_builtin_deps(static_cast<Op>(i.op), ops, i.length);
+				if (deps.needs_invocation_id && builtin_subgroup_invocation_id_id != 0)
 					added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+				if (deps.needs_subgroup_size && builtin_subgroup_size_id != 0)
+					added_arg_ids.insert(builtin_subgroup_size_id);
+				if (deps.needs_local_invocation_index && builtin_local_invocation_index_id != 0)
+					added_arg_ids.insert(builtin_local_invocation_index_id);
 				break;
+			}
 
 			case OpDemoteToHelperInvocation:
 				if (needs_manual_helper_invocation_updates() && needs_helper_invocation)
@@ -8331,6 +8316,8 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)simd_broadcast((vec<ushort, N>)value, lane);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupBroadcast", "ushort", "lane");
 			break;
 
 		case SPVFuncImplSubgroupBroadcastFirst:
@@ -8361,6 +8348,8 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)simd_broadcast_first((vec<ushort, N>)value);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_unary_overloads("spvSubgroupBroadcastFirst");
 			break;
 
 		case SPVFuncImplSubgroupBallot:
@@ -8474,7 +8463,7 @@ void CompilerMSL::emit_custom_functions()
 			begin_scope();
 			if (msl_options.is_ios())
 			{
-				statement("uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, gl_SubgroupInvocationID), uint2(0));");
+				statement("uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, gl_SubgroupInvocationID), uint3(0));");
 			}
 			else
 			{
@@ -8518,6 +8507,156 @@ void CompilerMSL::emit_custom_functions()
 				statement("return simd_all(all(value == (vec<bool, N>)simd_broadcast_first((vec<ushort, N>)value)));");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_all_equal && msl_options.supports_msl_version(2, 2))
+			{
+				const char *all_fn = msl_options.use_quadgroup_operation() ? "quad_all" : "simd_all";
+				statement("template<>");
+				statement("inline bool spvSubgroupAllEqual(ulong value)");
+				begin_scope();
+				statement("return ", all_fn, "(value == spvSubgroupBroadcastFirst(value));");
+				end_scope();
+				statement("");
+				statement("template<>");
+				statement("inline bool spvSubgroupAllEqual(long value)");
+				begin_scope();
+				statement("return ", all_fn, "(value == spvSubgroupBroadcastFirst(value));");
+				end_scope();
+				statement("");
+				statement("template<uint N>");
+				statement("inline bool spvSubgroupAllEqual(vec<ulong, N> value)");
+				begin_scope();
+				statement("return ", all_fn, "(all(value == spvSubgroupBroadcastFirst(value)));");
+				end_scope();
+				statement("");
+				statement("template<uint N>");
+				statement("inline bool spvSubgroupAllEqual(vec<long, N> value)");
+				begin_scope();
+				statement("return ", all_fn, "(all(value == spvSubgroupBroadcastFirst(value)));");
+				end_scope();
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSubgroupActiveMask:
+			if (use_32bit_subgroup_active_mask())
+			{
+				statement("inline uint spvSubgroupActiveMask()");
+				begin_scope();
+				if (msl_options.use_quadgroup_operation())
+					statement("return (uint)(quad_vote::vote_t)quad_active_threads_mask();");
+				else if (msl_options.is_ios())
+					statement("return (uint)(simd_vote::vote_t)simd_active_threads_mask();");
+				else
+					statement("return as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask()).x;");
+				end_scope();
+				statement("");
+				statement("inline bool spvSubgroupIsLaneActive(uint mask, uint lane)");
+				begin_scope();
+				if (msl_options.use_quadgroup_operation())
+					statement("return lane < 4u && ((mask >> lane) & 1u) != 0u;");
+				else
+					statement("return lane < 32u && ((mask >> lane) & 1u) != 0u;");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupQuadMask(uint mask, uint lane)");
+				begin_scope();
+				if (msl_options.use_quadgroup_operation())
+					statement("return lane < 4u ? (mask & 0xFu) : 0u;");
+				else
+					statement("return lane < 32u ? extract_bits(mask, lane & ~3u, 4u) : 0u;");
+				end_scope();
+				statement("");
+			}
+			else
+			{
+				statement("inline ulong spvSubgroupActiveMask()");
+				begin_scope();
+				statement("uint2 m = as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask());");
+				statement("return ulong(m.x) | (ulong(m.y) << 32);");
+				end_scope();
+				statement("");
+				statement("inline bool spvSubgroupIsLaneActive(ulong mask, uint lane)");
+				begin_scope();
+				statement("return lane < 64u && ((mask >> ulong(lane)) & 1ul) != 0ul;");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupQuadMask(ulong mask, uint lane)");
+				begin_scope();
+				statement("return lane < 64u ? uint((mask >> ulong(lane & ~3u)) & 0xFul) : 0u;");
+				end_scope();
+				statement("");
+				// Portable 32-bit-limb Wave64 helpers (MSL 2.1 lacks 64-bit extract_bits/clz/popcount).
+				statement("inline ulong spvSubgroupMaskLower(ulong mask, uint count)");
+				begin_scope();
+				statement("uint lo = extract_bits(uint(mask), 0u, min(count, 32u));");
+				statement("uint hi = (count > 32u) ? extract_bits(uint(mask >> 32), 0u, min(count - 32u, 32u)) : 0u;");
+				statement("return ulong(lo) | (ulong(hi) << 32);");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupMaskMSB(ulong mask)");
+				begin_scope();
+				statement("uint hi = uint(mask >> 32);");
+				statement("return (hi != 0u) ? (63u - clz(hi)) : (31u - clz(uint(mask)));");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupMaskPopcount(ulong mask)");
+				begin_scope();
+				statement("return popcount(uint(mask)) + popcount(uint(mask >> 32));");
+				end_scope();
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSubgroupPhysLane:
+			if (msl_options.use_quadgroup_operation())
+				SPIRV_CROSS_THROW("Dynamic subgroup lane derivation on non-compute/fragment stages requires simdgroup functions.");
+			if (use_32bit_subgroup_active_mask())
+			{
+				statement("inline uint spvSubgroupPhysLane(uint active_mask)");
+				begin_scope();
+				statement("uint rank = simd_prefix_exclusive_sum(1u);");
+				statement("if (active_mask == 0xFFFFFFFFu)");
+				statement("    return rank;");
+				statement("uint m = active_mask;");
+				statement("uint lane = 0u;");
+				statement("uint c16 = popcount(m & 0x0000FFFFu);");
+				statement("if (rank >= c16) { m >>= 16u; lane += 16u; rank -= c16; }");
+				statement("uint c8 = popcount(m & 0x000000FFu);");
+				statement("if (rank >= c8) { m >>= 8u; lane += 8u; rank -= c8; }");
+				statement("uint c4 = popcount(m & 0x0000000Fu);");
+				statement("if (rank >= c4) { m >>= 4u; lane += 4u; rank -= c4; }");
+				statement("uint c2 = popcount(m & 0x00000003u);");
+				statement("if (rank >= c2) { m >>= 2u; lane += 2u; rank -= c2; }");
+				statement("if (rank >= (m & 1u)) { lane += 1u; }");
+				statement("return lane;");
+				end_scope();
+				statement("");
+			}
+			else
+			{
+				statement("inline uint spvSubgroupPhysLane(ulong active_mask)");
+				begin_scope();
+				statement("uint rank = simd_prefix_exclusive_sum(1u);");
+				statement("if (active_mask == ~0ul)");
+				statement("    return rank;");
+				statement("uint lo = uint(active_mask);");
+				statement("uint c32 = popcount(lo);");
+				statement("uint m = (rank >= c32) ? uint(active_mask >> 32) : lo;");
+				statement("uint lane = (rank >= c32) ? 32u : 0u;");
+				statement("if (rank >= c32) { rank -= c32; }");
+				statement("uint c16 = popcount(m & 0x0000FFFFu);");
+				statement("if (rank >= c16) { m >>= 16u; lane += 16u; rank -= c16; }");
+				statement("uint c8 = popcount(m & 0x000000FFu);");
+				statement("if (rank >= c8) { m >>= 8u; lane += 8u; rank -= c8; }");
+				statement("uint c4 = popcount(m & 0x0000000Fu);");
+				statement("if (rank >= c4) { m >>= 4u; lane += 4u; rank -= c4; }");
+				statement("uint c2 = popcount(m & 0x00000003u);");
+				statement("if (rank >= c2) { m >>= 2u; lane += 2u; rank -= c2; }");
+				statement("if (rank >= (m & 1u)) { lane += 1u; }");
+				statement("return lane;");
+				end_scope();
+				statement("");
+			}
 			break;
 
 		case SPVFuncImplSubgroupShuffle:
@@ -8548,41 +8687,51 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)simd_shuffle((vec<ushort, N>)value, lane);");
 			end_scope();
 			statement("");
-
-			if (msl_options.supports_msl_version(2, 2))
-			{
-				// Despite being a template in MSL, it does not support 64-bit shuffles.
-				// Unsure if there's a cleaner way to statically unroll based on vec<> template, but this will do.
-				statement("template<>");
-				statement("inline ulong spvSubgroupShuffle(ulong value, ushort lane)");
-				begin_scope();
-				statement("return as_type<ulong>(spvSubgroupShuffle(as_type<uint2>(value), lane));");
-				end_scope();
-				statement("");
-				statement("template<>");
-				statement("inline ulong2 spvSubgroupShuffle(ulong2 value, ushort lane)");
-				begin_scope();
-				statement("return ulong2(spvSubgroupShuffle(value.x, lane), spvSubgroupShuffle(value.y, lane));");
-				end_scope();
-				statement("");
-				statement("inline ulong3 spvSubgroupShuffle(ulong3 value, ushort lane)");
-				begin_scope();
-				statement("return ulong3(spvSubgroupShuffle(value.xy, lane), spvSubgroupShuffle(value.z, lane));");
-				end_scope();
-				statement("");
-				statement("inline ulong4 spvSubgroupShuffle(ulong4 value, ushort lane)");
-				begin_scope();
-				statement("return ulong4(spvSubgroupShuffle(value.xy, lane), spvSubgroupShuffle(value.zw, lane));");
-				end_scope();
-				statement("");
-				statement("template<uint N>");
-				statement("inline vec<long, N> spvSubgroupShuffle(vec<long, N> value, ushort lane)");
-				begin_scope();
-				statement("return vec<long, N>(spvSubgroupShuffle(vec<ulong, N>(value), lane));");
-				end_scope();
-				statement("");
-			}
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupShuffle", "ushort", "lane");
 			break;
+
+		case SPVFuncImplSubgroupSafeAddReduce:
+		{
+			const char *mask_ty = use_32bit_subgroup_active_mask() ? "uint" : "ulong";
+			const char *width_lit = msl_options.use_quadgroup_operation() ? "4u" : (use_32bit_subgroup_active_mask() ? "32u" : "64u");
+			statement("template<typename T>");
+			statement("inline T spvSubgroupSafeAddReduce(T value)");
+			begin_scope();
+			statement(mask_ty, " mask = spvSubgroupActiveMask();");
+			statement("T total = T(0);");
+			statement("for (uint i = 0u; i < ", width_lit, "; i++)");
+			begin_scope();
+			statement("T other = spvSubgroupShuffle(value, ushort(i));");
+			statement("if (spvSubgroupIsLaneActive(mask, i))");
+			statement("    total += other;");
+			end_scope();
+			statement("return total;");
+			end_scope();
+			statement("");
+			break;
+		}
+
+		case SPVFuncImplSubgroupSafeAddExclusiveScan:
+		{
+			const char *mask_ty = use_32bit_subgroup_active_mask() ? "uint" : "ulong";
+			const char *width_lit = msl_options.use_quadgroup_operation() ? "4u" : (use_32bit_subgroup_active_mask() ? "32u" : "64u");
+			statement("template<typename T>");
+			statement("inline T spvSubgroupSafeAddExclusiveScan(T value, uint lane)");
+			begin_scope();
+			statement(mask_ty, " mask = spvSubgroupActiveMask();");
+			statement("T total = T(0);");
+			statement("for (uint i = 0u; i < ", width_lit, "; i++)");
+			begin_scope();
+			statement("T other = spvSubgroupShuffle(value, ushort(i));");
+			statement("if (spvSubgroupIsLaneActive(mask, i) && i < lane)");
+			statement("    total += other;");
+			end_scope();
+			statement("return total;");
+			end_scope();
+			statement("");
+			break;
+		}
 
 		case SPVFuncImplSubgroupShuffleXor:
 			statement("template<typename T>");
@@ -8610,6 +8759,17 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)quad_shuffle_xor((vec<ushort, N>)value, mask);");
 			else
 				statement("return (vec<bool, N>)simd_shuffle_xor((vec<ushort, N>)value, mask);");
+			end_scope();
+			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupShuffleXor", "ushort", "mask");
+			break;
+
+		case SPVFuncImplSubgroupShuffleXorDyn:
+			statement("template<typename T>");
+			statement("inline T spvSubgroupShuffleXorDyn(T value, uint mask, uint lid, uint sgsz)");
+			begin_scope();
+			statement("return spvSubgroupShuffle(value, ushort((lid ^ mask) & (sgsz - 1u)));");
 			end_scope();
 			statement("");
 			break;
@@ -8642,6 +8802,17 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)simd_shuffle_up((vec<ushort, N>)value, delta);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupShuffleUp", "ushort", "delta");
+			break;
+
+		case SPVFuncImplSubgroupShuffleUpDyn:
+			statement("template<typename T>");
+			statement("inline T spvSubgroupShuffleUpDyn(T value, uint delta, uint lid)");
+			begin_scope();
+			statement("return spvSubgroupShuffle(value, ushort(subsat(lid, delta)));");
+			end_scope();
+			statement("");
 			break;
 
 		case SPVFuncImplSubgroupShuffleDown:
@@ -8670,6 +8841,17 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)quad_shuffle_down((vec<ushort, N>)value, delta);");
 			else
 				statement("return (vec<bool, N>)simd_shuffle_down((vec<ushort, N>)value, delta);");
+			end_scope();
+			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupShuffleDown", "ushort", "delta");
+			break;
+
+		case SPVFuncImplSubgroupShuffleDownDyn:
+			statement("template<typename T>");
+			statement("inline T spvSubgroupShuffleDownDyn(T value, uint delta, uint lid, uint sgsz)");
+			begin_scope();
+			statement("return spvSubgroupShuffle(value, ushort(min(addsat(lid, delta), sgsz - 1u)));");
 			end_scope();
 			statement("");
 			break;
@@ -8702,102 +8884,270 @@ void CompilerMSL::emit_custom_functions()
 				statement("return (vec<bool, N>)simd_shuffle_rotate_down((vec<ushort, N>)value, delta);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvSubgroupRotate", "ushort", "delta");
+			break;
+
+		case SPVFuncImplSubgroupIAdd64:
+			statement("inline ulong spvRecombineLimbs64(uint4 s)");
+			begin_scope();
+			statement("return ulong(s.x) + (ulong(s.y) << 16) + (ulong(s.z) << 32) + (ulong(s.w) << 48);");
+			end_scope();
+			statement("");
+			for (const auto &kind : { std::make_pair("Reduce", "simd_sum"),
+			                          std::make_pair("InclusiveScan", "simd_prefix_inclusive_sum"),
+			                          std::make_pair("ExclusiveScan", "simd_prefix_exclusive_sum") })
+			{
+				string fn = join("spvSubgroupIAdd", kind.first, "64");
+				statement("inline ulong ", fn, "(ulong v)");
+				begin_scope();
+				statement("return spvRecombineLimbs64(", kind.second, "(uint4(as_type<ushort4>(v))));");
+				end_scope();
+				statement("");
+				statement("inline ulong2 ", fn, "(ulong2 v)");
+				begin_scope();
+				statement("return ulong2(", fn, "(v.x), ", fn, "(v.y));");
+				end_scope();
+				statement("");
+				statement("inline ulong3 ", fn, "(ulong3 v)");
+				begin_scope();
+				statement("return ulong3(", fn, "(v.x), ", fn, "(v.y), ", fn, "(v.z));");
+				end_scope();
+				statement("");
+				statement("inline ulong4 ", fn, "(ulong4 v)");
+				begin_scope();
+				statement("return ulong4(", fn, "(v.x), ", fn, "(v.y), ", fn, "(v.z), ", fn, "(v.w));");
+				end_scope();
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSubgroupBitwiseReduce64:
+			for (const auto &kind : { std::make_pair("And", "simd_and"),
+			                          std::make_pair("Or", "simd_or"),
+			                          std::make_pair("Xor", "simd_xor") })
+			{
+				string fn = join("spvSubgroupBitwise", kind.first, "Reduce64");
+				statement("inline ulong ", fn, "(ulong v)");
+				begin_scope();
+				statement("return as_type<ulong>(", kind.second, "(as_type<uint2>(v)));");
+				end_scope();
+				statement("");
+				statement("inline ulong2 ", fn, "(ulong2 v)");
+				begin_scope();
+				statement("return as_type<ulong2>(", kind.second, "(as_type<uint4>(v)));");
+				end_scope();
+				statement("");
+				statement("inline ulong3 ", fn, "(ulong3 v)");
+				begin_scope();
+				statement("return ulong3(", fn, "(v.xy), ", fn, "(v.z));");
+				end_scope();
+				statement("");
+				statement("inline ulong4 ", fn, "(ulong4 v)");
+				begin_scope();
+				statement("return ulong4(", fn, "(v.xy), ", fn, "(v.zw));");
+				end_scope();
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSubgroupWyllieMin:
+			emit_subgroup_wyllie_helpers("Min", "min",
+			                             "(numeric_limits<T>::has_infinity ? numeric_limits<T>::infinity() : numeric_limits<T>::max())",
+			                             true, true, false);
+			break;
+
+		case SPVFuncImplSubgroupWyllieMax:
+			emit_subgroup_wyllie_helpers("Max", "max",
+			                             "(numeric_limits<T>::has_infinity ? -numeric_limits<T>::infinity() : numeric_limits<T>::lowest())",
+			                             true, true, false);
+			break;
+
+		case SPVFuncImplSubgroupWyllieMul:
+			emit_subgroup_wyllie_helpers("Mul", "*", "T(1)", false, true, true);
+			break;
+
+		case SPVFuncImplSubgroupIs64Bit:
+			statement("template<typename T>");
+			statement("struct spvIs64Bit { static constant constexpr bool value = false; };");
+			statement("template<>");
+			statement("struct spvIs64Bit<long> { static constant constexpr bool value = true; };");
+			statement("template<>");
+			statement("struct spvIs64Bit<ulong> { static constant constexpr bool value = true; };");
+			statement("template<uint N>");
+			statement("struct spvIs64Bit<vec<long, N>> { static constant constexpr bool value = true; };");
+			statement("template<uint N>");
+			statement("struct spvIs64Bit<vec<ulong, N>> { static constant constexpr bool value = true; };");
+			statement("");
 			break;
 
 			// C++ disallows partial specializations of function templates,
 			// hence the use of a struct.
 			// clang-format off
-#define FUNC_SUBGROUP_CLUSTERED(spv, msl, combine, op, ident) \
+#define FUNC_SUBGROUP_CLUSTERED(spv, msl, combine, op, ident, ident64) \
 		case SPVFuncImplSubgroupClustered##spv: \
-			statement("template<uint N, uint offset>"); \
-			statement("struct spvClustered" #spv "Detail;"); \
-			statement(""); \
-			statement("// Base cases"); \
-			statement("template<>"); \
-			statement("struct spvClustered" #spv "Detail<1, 0>"); \
-			begin_scope(); \
-			statement("template<typename T>"); \
-			statement("static T op(T value, uint)"); \
-			begin_scope(); \
-			statement("return value;"); \
-			end_scope(); \
-			end_scope_decl(); \
-			statement(""); \
-			statement("template<uint offset>"); \
-			statement("struct spvClustered" #spv "Detail<1, offset>"); \
-			begin_scope(); \
-			statement("template<typename T>"); \
-			statement("static T op(T value, uint lid)"); \
-			begin_scope(); \
-			statement("// If the target lane is inactive, then return identity."); \
-			if (msl_options.use_quadgroup_operation()) \
-				statement("if (!extract_bits((quad_vote::vote_t)quad_active_threads_mask(), (lid ^ offset), 1))"); \
+			if (!has_64bit_subgroup_op) \
+			{ \
+				statement("template<uint N, uint offset>"); \
+				statement("struct spvClustered" #spv "Detail;"); \
+				statement(""); \
+				statement("// Base cases"); \
+				statement("template<>"); \
+				statement("struct spvClustered" #spv "Detail<1, 0>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint)"); \
+				begin_scope(); \
+				statement("return value;"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint offset>"); \
+				statement("struct spvClustered" #spv "Detail<1, offset>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("// If the target lane is inactive, then return identity."); \
+				if (msl_options.use_quadgroup_operation()) \
+					statement("if (!extract_bits((quad_vote::vote_t)quad_active_threads_mask(), (lid ^ offset), 1))"); \
+				else \
+					statement("if (!extract_bits(as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask())[(lid ^ offset) / 32], (lid ^ offset) % 32, 1))"); \
+				statement("    return " #ident ";"); \
+				if (msl_options.use_quadgroup_operation()) \
+					statement("return quad_shuffle_xor(value, offset);"); \
+				else \
+					statement("return simd_shuffle_xor(value, offset);"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<>"); \
+				statement("struct spvClustered" #spv "Detail<4, 0>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint)"); \
+				begin_scope(); \
+				statement("return quad_" #msl "(value);"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint offset>"); \
+				statement("struct spvClustered" #spv "Detail<4, offset>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("// Here, we care if any of the lanes in the quad are active."); \
+				statement("uint quad_mask = extract_bits(as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask())[(lid ^ offset) / 32], ((lid ^ offset) % 32) & ~3, 4);"); \
+				statement("if (!quad_mask)"); \
+				statement("    return " #ident ";"); \
+				statement("// But we need to make sure we shuffle from an active lane."); \
+				if (msl_options.use_quadgroup_operation()) \
+					SPIRV_CROSS_THROW("Subgroup size with quadgroup operation cannot exceed 4."); \
+				else \
+					statement("return simd_shuffle(quad_" #msl "(value), ((lid ^ offset) & ~3) | ctz(quad_mask));"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("// General case"); \
+				statement("template<uint N, uint offset>"); \
+				statement("struct spvClustered" #spv "Detail"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("return " combine(msl, op, "spvClustered" #spv "Detail<N/2, offset>::op(value, lid)", "spvClustered" #spv "Detail<N/2, offset + N/2>::op(value, lid)") ";"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint N, typename T>"); \
+				statement("T spvClustered_" #msl "(T value, uint lid)"); \
+				begin_scope(); \
+				statement("return spvClustered" #spv "Detail<N, 0>::op(value, lid);"); \
+				end_scope(); \
+				statement(""); \
+			} \
 			else \
-				statement("if (!extract_bits(as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask())[(lid ^ offset) / 32], (lid ^ offset) % 32, 1))"); \
-			statement("    return " #ident ";"); \
-			if (msl_options.use_quadgroup_operation()) \
-				statement("return quad_shuffle_xor(value, offset);"); \
-			else \
-				statement("return simd_shuffle_xor(value, offset);"); \
-			end_scope(); \
-			end_scope_decl(); \
-			statement(""); \
-			statement("template<>"); \
-			statement("struct spvClustered" #spv "Detail<4, 0>"); \
-			begin_scope(); \
-			statement("template<typename T>"); \
-			statement("static T op(T value, uint)"); \
-			begin_scope(); \
-			statement("return quad_" #msl "(value);"); \
-			end_scope(); \
-			end_scope_decl(); \
-			statement(""); \
-			statement("template<uint offset>"); \
-			statement("struct spvClustered" #spv "Detail<4, offset>"); \
-			begin_scope(); \
-			statement("template<typename T>"); \
-			statement("static T op(T value, uint lid)"); \
-			begin_scope(); \
-			statement("// Here, we care if any of the lanes in the quad are active."); \
-			statement("uint quad_mask = extract_bits(as_type<uint2>((simd_vote::vote_t)simd_active_threads_mask())[(lid ^ offset) / 32], ((lid ^ offset) % 32) & ~3, 4);"); \
-			statement("if (!quad_mask)"); \
-			statement("    return " #ident ";"); \
-			statement("// But we need to make sure we shuffle from an active lane."); \
-			if (msl_options.use_quadgroup_operation()) \
-				SPIRV_CROSS_THROW("Subgroup size with quadgroup operation cannot exceed 4."); \
-			else \
-				statement("return simd_shuffle(quad_" #msl "(value), ((lid ^ offset) & ~3) | ctz(quad_mask));"); \
-			end_scope(); \
-			end_scope_decl(); \
-			statement(""); \
-			statement("// General case"); \
-			statement("template<uint N, uint offset>"); \
-			statement("struct spvClustered" #spv "Detail"); \
-			begin_scope(); \
-			statement("template<typename T>"); \
-			statement("static T op(T value, uint lid)"); \
-			begin_scope(); \
-			statement("return " combine(msl, op, "spvClustered" #spv "Detail<N/2, offset>::op(value, lid)", "spvClustered" #spv "Detail<N/2, offset + N/2>::op(value, lid)") ";"); \
-			end_scope(); \
-			end_scope_decl(); \
-			statement(""); \
-			statement("template<uint N, typename T>"); \
-			statement("T spvClustered_" #msl "(T value, uint lid)"); \
-			begin_scope(); \
-			statement("return spvClustered" #spv "Detail<N, 0>::op(value, lid);"); \
-			end_scope(); \
-			statement(""); \
+			{ \
+				statement("template<uint N, uint offset, bool Is64>"); \
+				statement("struct spvClustered" #spv "Detail;"); \
+				statement(""); \
+				statement("template<bool Is64>"); \
+				statement("struct spvClustered" #spv "Detail<1, 0, Is64>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint)"); \
+				begin_scope(); \
+				statement("return value;"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint offset, bool Is64>"); \
+				statement("struct spvClustered" #spv "Detail<1, offset, Is64>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("if (!spvSubgroupIsLaneActive(spvSubgroupActiveMask(), lid ^ offset))"); \
+				statement("    return " #ident64 ";"); \
+				statement("return spvSubgroupShuffle(value, ushort(lid ^ offset));"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<>"); \
+				statement("struct spvClustered" #spv "Detail<4, 0, false>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint)"); \
+				begin_scope(); \
+				statement("return quad_" #msl "(value);"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint offset>"); \
+				statement("struct spvClustered" #spv "Detail<4, offset, false>"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("uint quad_mask = spvSubgroupQuadMask(spvSubgroupActiveMask(), lid ^ offset);"); \
+				statement("if (!quad_mask)"); \
+				statement("    return " #ident64 ";"); \
+				if (msl_options.use_quadgroup_operation()) \
+					SPIRV_CROSS_THROW("Subgroup size with quadgroup operation cannot exceed 4."); \
+				else \
+					statement("return simd_shuffle(quad_" #msl "(value), ushort(((lid ^ offset) & ~3u) | ctz(quad_mask)));"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint N, uint offset, bool Is64>"); \
+				statement("struct spvClustered" #spv "Detail"); \
+				begin_scope(); \
+				statement("template<typename T>"); \
+				statement("static T op(T value, uint lid)"); \
+				begin_scope(); \
+				statement("return T(" combine(msl, op, "spvClustered" #spv "Detail<N/2, offset, Is64>::op(value, lid)", "spvClustered" #spv "Detail<N/2, offset + N/2, Is64>::op(value, lid)") ");"); \
+				end_scope(); \
+				end_scope_decl(); \
+				statement(""); \
+				statement("template<uint N, typename T>"); \
+				statement("inline T spvClustered_" #msl "(T value, uint lid)"); \
+				begin_scope(); \
+				statement("return spvClustered" #spv "Detail<N, 0, spvIs64Bit<T>::value>::op(value, lid);"); \
+				end_scope(); \
+				statement(""); \
+			} \
 			break
 #define BINOP(msl, op, l, r) l " " #op " " r
 #define BINFUNC(msl, op, l, r) #msl "(" l ", " r ")"
 
-		FUNC_SUBGROUP_CLUSTERED(Add, sum, BINOP, +, 0);
-		FUNC_SUBGROUP_CLUSTERED(Mul, product, BINOP, *, 1);
-		FUNC_SUBGROUP_CLUSTERED(Min, min, BINFUNC, , numeric_limits<T>::max());
-		FUNC_SUBGROUP_CLUSTERED(Max, max, BINFUNC, , numeric_limits<T>::min());
-		FUNC_SUBGROUP_CLUSTERED(And, and, BINOP, &, ~T(0));
-		FUNC_SUBGROUP_CLUSTERED(Or, or, BINOP, |, 0);
-		FUNC_SUBGROUP_CLUSTERED(Xor, xor, BINOP, ^, 0);
+		FUNC_SUBGROUP_CLUSTERED(Add, sum, BINOP, +, 0, T(0));
+		FUNC_SUBGROUP_CLUSTERED(Mul, product, BINOP, *, 1, T(1));
+		FUNC_SUBGROUP_CLUSTERED(Min, min, BINFUNC, , (numeric_limits<T>::has_infinity ? numeric_limits<T>::infinity() : numeric_limits<T>::max()), (numeric_limits<T>::has_infinity ? numeric_limits<T>::infinity() : numeric_limits<T>::max()));
+		FUNC_SUBGROUP_CLUSTERED(Max, max, BINFUNC, , (numeric_limits<T>::has_infinity ? -numeric_limits<T>::infinity() : numeric_limits<T>::lowest()), (numeric_limits<T>::has_infinity ? -numeric_limits<T>::infinity() : numeric_limits<T>::lowest()));
+		FUNC_SUBGROUP_CLUSTERED(And, and, BINOP, &, ~T(0), T(~T(0)));
+		FUNC_SUBGROUP_CLUSTERED(Or, or, BINOP, |, 0, T(0));
+		FUNC_SUBGROUP_CLUSTERED(Xor, xor, BINOP, ^, 0, T(0));
 			// clang-format on
 #undef FUNC_SUBGROUP_CLUSTERED
 #undef BINOP
@@ -8822,6 +9172,8 @@ void CompilerMSL::emit_custom_functions()
 			statement("return (vec<bool, N>)quad_broadcast((vec<ushort, N>)value, lane);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvQuadBroadcast", "uint", "lane");
 			break;
 
 		case SPVFuncImplQuadSwap:
@@ -8853,6 +9205,8 @@ void CompilerMSL::emit_custom_functions()
 			statement("return (vec<bool, N>)quad_shuffle_xor((vec<ushort, N>)value, dir + 1);");
 			end_scope();
 			statement("");
+			if (has_64bit_subgroup_op && msl_options.supports_msl_version(2, 2))
+				emit_subgroup_64bit_binary_overloads("spvQuadSwap", "uint", "dir");
 			break;
 
 		case SPVFuncImplReflectScalar:
@@ -26123,6 +26477,398 @@ bool CompilerMSL::is_ray_tracing_stage() const
 	}
 }
 
+bool CompilerMSL::stage_supports_subgroup_lane_builtin() const
+{
+	if (msl_options.emulate_subgroups)
+		return false;
+	switch (get_execution_model())
+	{
+	case ExecutionModelGLCompute:
+	case ExecutionModelKernel:
+	case ExecutionModelTaskEXT:
+	case ExecutionModelMeshEXT:
+	case ExecutionModelTessellationControl:
+		return msl_options.supports_msl_version(2, 0);
+	case ExecutionModelVertex:
+		return msl_options.vertex_for_tessellation && msl_options.supports_msl_version(2, 0);
+	case ExecutionModelFragment:
+		return msl_options.supports_msl_version(2, 2); // Matches builtin_qualifier()
+	default:
+		return false; // NEVER RT [[visible]]/[[intersection]], plain Vertex, or TessellationEvaluation!
+	}
+}
+bool CompilerMSL::use_32bit_subgroup_active_mask() const
+{
+	return false;
+}
+
+bool CompilerMSL::use_uniform_shuffle_fast_path(uint32_t mask_or_delta_id) const
+{
+	// Legacy Fragment < MSL 2.2 has neither [[thread_index_in_simdgroup]] nor quad_active_threads_mask();
+	// preserve existing quad_shuffle_{xor,up,down} / simd_shuffle_{xor,up,down} emission on ios-metal2.0/2.1.
+	if (get_execution_model() == ExecutionModelFragment && !msl_options.supports_msl_version(2, 2))
+		return true;
+	return maybe_get<SPIRConstant>(mask_or_delta_id) != nullptr ||
+	       maybe_get<SPIRConstantOp>(mask_or_delta_id) != nullptr;
+}
+
+CompilerMSL::SubgroupBuiltinDeps CompilerMSL::subgroup_op_builtin_deps(
+    spv::Op opcode, const uint32_t *args, uint32_t length) const
+{
+	SubgroupBuiltinDeps deps = {};
+	const bool has_lane_bi = stage_supports_subgroup_lane_builtin();
+
+	switch (opcode)
+	{
+	case OpGroupNonUniformInverseBallot:
+		deps.needs_invocation_id = has_lane_bi;
+		break;
+
+	case OpGroupNonUniformBallotFindLSB:
+	case OpGroupNonUniformBallotFindMSB:
+		deps.needs_subgroup_size = has_lane_bi;
+		break;
+
+	case OpGroupNonUniformBallotBitCount:
+		if (length >= 4 && args[3] == GroupOperationReduce)
+			deps.needs_subgroup_size = has_lane_bi;
+		else
+			deps.needs_invocation_id = has_lane_bi;
+		break;
+
+	case OpGroupNonUniformRotateKHR:
+		if (length > 5)
+		{
+			if (static_cast<Scope>(evaluate_constant_u32(args[2])) == ScopeSubgroup)
+				deps.needs_invocation_id = has_lane_bi;
+			else
+				deps.needs_local_invocation_index = true;
+		}
+		break;
+
+	case OpGroupNonUniformShuffleXor:
+	case OpGroupNonUniformShuffleUp:
+	case OpGroupNonUniformShuffleDown:
+		if (length >= 5 && !use_uniform_shuffle_fast_path(args[4]))
+		{
+			deps.needs_invocation_id = has_lane_bi;
+			if ((opcode == OpGroupNonUniformShuffleXor || opcode == OpGroupNonUniformShuffleDown) &&
+			    !msl_options.use_quadgroup_operation() && msl_options.fixed_subgroup_size == 0)
+			{
+				deps.needs_subgroup_size = has_lane_bi;
+			}
+		}
+		break;
+
+	case OpGroupNonUniformFAdd:
+	case OpGroupNonUniformFMul:
+	case OpGroupNonUniformIAdd:
+	case OpGroupNonUniformIMul:
+	case OpGroupNonUniformFMin:
+	case OpGroupNonUniformFMax:
+	case OpGroupNonUniformSMin:
+	case OpGroupNonUniformSMax:
+	case OpGroupNonUniformUMin:
+	case OpGroupNonUniformUMax:
+	case OpGroupNonUniformBitwiseAnd:
+	case OpGroupNonUniformBitwiseOr:
+	case OpGroupNonUniformBitwiseXor:
+	case OpGroupNonUniformLogicalAnd:
+	case OpGroupNonUniformLogicalOr:
+	case OpGroupNonUniformLogicalXor:
+	{
+		if (length < 5)
+			break;
+		const auto operation = static_cast<GroupOperation>(args[3]);
+		const auto *res_t = maybe_get<SPIRType>(args[0]);
+		const bool is_64 = (res_t && res_t->width == 64);
+
+		if ((get_execution_model() != ExecutionModelFragment || msl_options.supports_msl_version(2, 2)) &&
+		    operation == GroupOperationClusteredReduce)
+			deps.needs_invocation_id = has_lane_bi;
+
+		if (false && opcode == OpGroupNonUniformIAdd &&
+		    operation == GroupOperationExclusiveScan)
+			deps.needs_invocation_id = has_lane_bi;
+
+		// Active-lane scans need lid (except FAdd/FMul, IAdd all widths, and <=32-bit IMul).
+		const bool is_wyllie_scan_op =
+		    (opcode == OpGroupNonUniformFMin || opcode == OpGroupNonUniformFMax ||
+		     opcode == OpGroupNonUniformSMin || opcode == OpGroupNonUniformSMax ||
+		     opcode == OpGroupNonUniformUMin || opcode == OpGroupNonUniformUMax ||
+		     opcode == OpGroupNonUniformBitwiseAnd || opcode == OpGroupNonUniformBitwiseOr ||
+		     opcode == OpGroupNonUniformBitwiseXor || opcode == OpGroupNonUniformLogicalAnd ||
+		     opcode == OpGroupNonUniformLogicalOr || opcode == OpGroupNonUniformLogicalXor ||
+		     (opcode == OpGroupNonUniformIMul && is_64));
+		if (is_wyllie_scan_op &&
+		    (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan))
+			deps.needs_invocation_id = has_lane_bi;
+
+		// 64-bit Reduce on IMul/SMin/SMax/UMin/UMax uses Wyllie fallback when mask != FULL, so it needs lid.
+		const bool is_wyllie_reduce64_op =
+		    is_64 && (opcode == OpGroupNonUniformIMul ||
+		              opcode == OpGroupNonUniformSMin || opcode == OpGroupNonUniformSMax ||
+		              opcode == OpGroupNonUniformUMin || opcode == OpGroupNonUniformUMax);
+		if (is_wyllie_reduce64_op && operation == GroupOperationReduce)
+			deps.needs_invocation_id = has_lane_bi;
+		break;
+	}
+
+	default:
+		break;
+	}
+	return deps;
+}
+void CompilerMSL::require_subgroup_func(SPVFuncImpl fn, bool allow_recompile)
+{
+	if (allow_recompile)
+		add_spv_func_and_recompile(fn);
+}
+
+string CompilerMSL::subgroup_lane_uint_expr()
+{
+	if (!stage_supports_subgroup_lane_builtin() || builtin_subgroup_invocation_id_id == 0)
+	{
+		require_subgroup_func(SPVFuncImplSubgroupPhysLane);
+		return "spvSubgroupPhysLane(spvSubgroupActiveMask())";
+	}
+	string expr = to_unpacked_expression(builtin_subgroup_invocation_id_id);
+	if (get_variable_data_type(get<SPIRVariable>(builtin_subgroup_invocation_id_id)).basetype == SPIRType::Int)
+		expr = join("uint(", expr, ")");
+	return expr;
+}
+
+string CompilerMSL::subgroup_size_uint_expr(bool prefer_static_size)
+{
+	if (prefer_static_size)
+	{
+		if (msl_options.use_quadgroup_operation())
+			return "4u";
+		if (msl_options.fixed_subgroup_size != 0)
+			return join(msl_options.fixed_subgroup_size, "u");
+	}
+	if (stage_supports_subgroup_lane_builtin() && builtin_subgroup_size_id != 0)
+	{
+		string expr = to_unpacked_expression(builtin_subgroup_size_id);
+		if (get_variable_data_type(get<SPIRVariable>(builtin_subgroup_size_id)).basetype == SPIRType::Int)
+			expr = join("uint(", expr, ")");
+		return expr;
+	}
+	if (msl_options.use_quadgroup_operation())
+		return "4u";
+	if (msl_options.fixed_subgroup_size != 0)
+		return join(msl_options.fixed_subgroup_size, "u");
+	return "32u";
+}
+
+string CompilerMSL::subgroup_unsigned_delta_uint_expr(uint32_t id)
+{
+	string expr = to_unpacked_expression(id);
+	const auto &t = expression_type(id);
+	if (t.width == 64)
+	{
+		if (t.basetype == SPIRType::Int64)
+			return join("uint(min(ulong(", expr, "), 64ul))");
+		return join("uint(min(", enclose_expression(expr), ", 64ul))");
+	}
+	if (t.basetype != SPIRType::UInt || t.width != 32)
+		return join("uint(", expr, ")");
+	return expr;
+}
+
+void CompilerMSL::emit_subgroup_64bit_unary_overloads(const char *func_name)
+{
+	statement("template<>");
+	statement("inline ulong ", func_name, "(ulong value)");
+	begin_scope();
+	statement("return as_type<ulong>(", func_name, "(as_type<uint2>(value)));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong2 ", func_name, "(ulong2 value)");
+	begin_scope();
+	statement("return as_type<ulong2>(", func_name, "(as_type<uint4>(value)));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong3 ", func_name, "(ulong3 value)");
+	begin_scope();
+	statement("return ulong3(", func_name, "(value.xy), ", func_name, "(value.z));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong4 ", func_name, "(ulong4 value)");
+	begin_scope();
+	statement("return ulong4(", func_name, "(value.xy), ", func_name, "(value.zw));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline long ", func_name, "(long value)");
+	begin_scope();
+	statement("return as_type<long>(", func_name, "(as_type<ulong>(value)));");
+	end_scope();
+	statement("");
+	statement("template<uint N>");
+	statement("inline vec<long, N> ", func_name, "(vec<long, N> value)");
+	begin_scope();
+	statement("return as_type<vec<long, N>>(", func_name, "(as_type<vec<ulong, N>>(value)));");
+	end_scope();
+	statement("");
+}
+
+void CompilerMSL::emit_subgroup_64bit_binary_overloads(const char *func_name, const char *arg1_type,
+                                                       const char *arg1_name)
+{
+	statement("template<>");
+	statement("inline ulong ", func_name, "(ulong value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return as_type<ulong>(", func_name, "(as_type<uint2>(value), ", arg1_name, "));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong2 ", func_name, "(ulong2 value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return as_type<ulong2>(", func_name, "(as_type<uint4>(value), ", arg1_name, "));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong3 ", func_name, "(ulong3 value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return ulong3(", func_name, "(value.xy, ", arg1_name, "), ", func_name, "(value.z, ", arg1_name, "));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline ulong4 ", func_name, "(ulong4 value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return ulong4(", func_name, "(value.xy, ", arg1_name, "), ", func_name, "(value.zw, ", arg1_name, "));");
+	end_scope();
+	statement("");
+	statement("template<>");
+	statement("inline long ", func_name, "(long value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return as_type<long>(", func_name, "(as_type<ulong>(value), ", arg1_name, "));");
+	end_scope();
+	statement("");
+	statement("template<uint N>");
+	statement("inline vec<long, N> ", func_name, "(vec<long, N> value, ", arg1_type, " ", arg1_name, ")");
+	begin_scope();
+	statement("return as_type<vec<long, N>>(", func_name, "(as_type<vec<ulong, N>>(value), ", arg1_name, "));");
+	end_scope();
+	statement("");
+}
+
+void CompilerMSL::emit_subgroup_wyllie_helpers(const char *tag, const char *combine_op, const char *ident_expr,
+                                               bool is_func_combine, bool emit_reduce64, bool emit_scans)
+{
+	const bool is_quad = msl_options.use_quadgroup_operation();
+	const bool is_32 = use_32bit_subgroup_active_mask();
+	const char *mask_ty = is_32 ? "uint" : "ulong";
+	const char *zero_lit = is_32 ? "0u" : "0ul";
+	const char *one_lit = is_32 ? "1u" : "1ul";
+	const char *full_lit = is_quad ? "0xFu" : (is_32 ? "0xFFFFFFFFu" : "~0ul");
+	const uint32_t steps = is_quad ? 2u : (is_32 ? 5u : 6u);
+
+	auto combine = [&](const char *lhs, const char *rhs) -> string {
+		if (is_func_combine)
+			return join(combine_op, "(", lhs, ", ", rhs, ")");
+		return join("T(", lhs, " ", combine_op, " ", rhs, ")");
+	};
+	auto lower_expr = [&](const char *m_name, const char *cnt_expr) -> string {
+		if (is_32)
+			return join("extract_bits(", m_name, ", 0u, min(", cnt_expr, ", ", is_quad ? "4u" : "32u", "))");
+		return join("spvSubgroupMaskLower(", m_name, ", ", cnt_expr, ")");
+	};
+	auto msb_expr = [&](const char *m_name) -> string {
+		if (is_32)
+			return join("(31u - clz(", m_name, "))");
+		return join("spvSubgroupMaskMSB(", m_name, ")");
+	};
+
+	statement("template<typename T>");
+	statement("inline T spvSubgroupPrefixInclusive", tag, "Impl(T value, uint lid, ", mask_ty, " mask, ", mask_ty, " lower)");
+	begin_scope();
+	statement("T acc = value;");
+	statement("if ((mask & (mask + ", one_lit, ")) == ", zero_lit, ")");
+	begin_scope();
+	for (uint32_t s = 0; s < steps; ++s)
+	{
+		uint32_t d = 1u << s;
+		statement("T s", d, " = spvSubgroupShuffleUp(acc, ushort(", d, ")); if (lid >= ", d, "u) acc = ",
+		          combine(join("s", d).c_str(), "acc"), ";");
+	}
+	statement("return acc;");
+	end_scope();
+	statement("ushort state = (lower != ", zero_lit, ") ? ushort(", msb_expr("lower"), " | 0x100u) : ushort(0u);");
+	statement("for (uint step = 0u; step < ", steps, "u; ++step)");
+	begin_scope();
+	statement("bool has_prev = (state & 0x100u) != 0u;");
+	statement("ushort safe_lane = has_prev ? ushort(state & 0xFFu) : ushort(lid);");
+	statement("T other = spvSubgroupShuffle(acc, safe_lane);");
+	statement("ushort next_state = (step < ", steps - 1u, "u) ? spvSubgroupShuffle(state, safe_lane) : ushort(0u);");
+	statement("if (has_prev)");
+	begin_scope();
+	statement("acc = ", combine("other", "acc"), ";");
+	statement("state = next_state;");
+	end_scope();
+	end_scope();
+	statement("return acc;");
+	end_scope();
+	statement("");
+
+	if (emit_scans)
+	{
+		statement("template<typename T>");
+		statement("inline T spvSubgroupPrefixInclusive", tag, "(T value, uint lid)");
+		begin_scope();
+		statement(mask_ty, " mask = spvSubgroupActiveMask();");
+		statement(mask_ty, " lower = ", lower_expr("mask", "lid"), ";");
+		statement("return spvSubgroupPrefixInclusive", tag, "Impl(value, lid, mask, lower);");
+		end_scope();
+		statement("");
+
+		statement("template<typename T>");
+		statement("inline T spvSubgroupPrefixExclusive", tag, "(T value, uint lid)");
+		begin_scope();
+		statement(mask_ty, " mask = spvSubgroupActiveMask();");
+		statement(mask_ty, " lower = ", lower_expr("mask", "lid"), ";");
+		statement("T incl = spvSubgroupPrefixInclusive", tag, "Impl(value, lid, mask, lower);");
+		statement("if ((mask & (mask + ", one_lit, ")) == ", zero_lit, ")");
+		begin_scope();
+		statement("T up1 = spvSubgroupShuffleUp(incl, ushort(1));");
+		statement("return (lid > 0u) ? up1 : ", ident_expr, ";");
+		end_scope();
+		statement("ushort imm_prev = (lower != ", zero_lit, ") ? ushort(", msb_expr("lower"), ") : ushort(lid);");
+		statement("T prev_incl = spvSubgroupShuffle(incl, imm_prev);");
+		statement("return (lower != ", zero_lit, ") ? prev_incl : ", ident_expr, ";");
+		end_scope();
+		statement("");
+	}
+
+	if (emit_reduce64)
+	{
+		statement("template<typename T>");
+		statement("inline T spvSubgroupReduce64", tag, "(T value, uint lid)");
+		begin_scope();
+		statement(mask_ty, " mask = spvSubgroupActiveMask();");
+		statement("if (mask == ", full_lit, ")");
+		begin_scope();
+		statement("T acc = value;");
+		for (int s = int(steps) - 1; s >= 0; --s)
+		{
+			uint32_t d = 1u << uint32_t(s);
+			statement("acc = ", combine("acc", join("spvSubgroupShuffleXor(acc, ushort(", d, "))").c_str()), ";");
+		}
+		statement("return acc;");
+		end_scope();
+		statement(mask_ty, " lower = ", lower_expr("mask", "lid"), ";");
+		statement("T incl = spvSubgroupPrefixInclusive", tag, "Impl(value, lid, mask, lower);");
+		statement("ushort highest = (mask != ", zero_lit, ") ? ushort(", msb_expr("mask"), ") : ushort(lid);");
+		statement("return spvSubgroupShuffle(incl, highest);");
+		end_scope();
+		statement("");
+	}
+}
+
 // Any-hit/intersection stages become Metal intersection functions executed
 // during traversal: they take the fixed intersection-function parameter list
 // plus the ray_data traversal payload instead of the dispatch context.
@@ -27791,9 +28537,15 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		         : qvar_btype.storage == StorageClassFunction);
 	}
 
+	static const auto is_mesh_scalar_subgroup_builtin = [](BuiltIn bi) {
+		return bi == BuiltInSubgroupLocalInvocationId ||
+		       bi == BuiltInSubgroupSize ||
+		       bi == BuiltInSubgroupId ||
+		       bi == BuiltInNumSubgroups;
+	};
 	if (var.basevariable && (var.basevariable == stage_in_ptr_var_id || var.basevariable == stage_out_ptr_var_id))
 		decl = join(cv_qualifier, type_to_glsl(type, arg.id));
-	else if (builtin && !is_mesh_shader())
+	else if (builtin && (!is_mesh_shader() || is_mesh_scalar_subgroup_builtin(builtin_type)))
 	{
 		// Only use templated array for Clip/Cull distance when feasible.
 		// In other scenarios, we need need to override array length for tess levels (if used as outputs),
@@ -32066,11 +32818,19 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		break;
 
 	case OpGroupNonUniformBallotFindLSB:
-		emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_size_id, "spvSubgroupBallotFindLSB");
+		emit_op(result_type, id,
+		        join("spvSubgroupBallotFindLSB(", to_unpacked_expression(ops[op_idx]), ", ",
+		             subgroup_size_uint_expr(), ")"),
+		        should_forward(ops[op_idx]));
+		inherit_expression_dependencies(id, ops[op_idx]);
 		break;
 
 	case OpGroupNonUniformBallotFindMSB:
-		emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_size_id, "spvSubgroupBallotFindMSB");
+		emit_op(result_type, id,
+		        join("spvSubgroupBallotFindMSB(", to_unpacked_expression(ops[op_idx]), ", ",
+		             subgroup_size_uint_expr(), ")"),
+		        should_forward(ops[op_idx]));
+		inherit_expression_dependencies(id, ops[op_idx]);
 		break;
 
 	case OpGroupNonUniformBallotBitCount:
@@ -32079,7 +32839,11 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		switch (operation)
 		{
 		case GroupOperationReduce:
-			emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_size_id, "spvSubgroupBallotBitCount");
+			emit_op(result_type, id,
+			        join("spvSubgroupBallotBitCount(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_size_uint_expr(), ")"),
+			        should_forward(ops[op_idx]));
+			inherit_expression_dependencies(id, ops[op_idx]);
 			break;
 		case GroupOperationInclusiveScan:
 			emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_invocation_id_id,
@@ -32100,15 +32864,90 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		break;
 
 	case OpGroupNonUniformShuffleXor:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleXor");
+		if (use_uniform_shuffle_fast_path(ops[op_idx + 1]))
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleXor);
+			if (expression_type(ops[op_idx + 1]).width == 64)
+			{
+				emit_op(result_type, id,
+				        join("spvSubgroupShuffleXor(", to_unpacked_expression(ops[op_idx]), ", ushort(",
+				             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), "))"),
+				        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+				inherit_expression_dependencies(id, ops[op_idx]);
+				inherit_expression_dependencies(id, ops[op_idx + 1]);
+			}
+			else
+				emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleXor");
+		}
+		else
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleXorDyn);
+			emit_op(result_type, id,
+			        join("spvSubgroupShuffleXorDyn(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), ", ",
+			             subgroup_lane_uint_expr(), ", ", subgroup_size_uint_expr(true), ")"),
+			        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+			inherit_expression_dependencies(id, ops[op_idx]);
+			inherit_expression_dependencies(id, ops[op_idx + 1]);
+		}
 		break;
 
 	case OpGroupNonUniformShuffleUp:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleUp");
+		if (use_uniform_shuffle_fast_path(ops[op_idx + 1]))
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleUp);
+			if (expression_type(ops[op_idx + 1]).width == 64)
+			{
+				emit_op(result_type, id,
+				        join("spvSubgroupShuffleUp(", to_unpacked_expression(ops[op_idx]), ", ushort(",
+				             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), "))"),
+				        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+				inherit_expression_dependencies(id, ops[op_idx]);
+				inherit_expression_dependencies(id, ops[op_idx + 1]);
+			}
+			else
+				emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleUp");
+		}
+		else
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleUpDyn);
+			emit_op(result_type, id,
+			        join("spvSubgroupShuffleUpDyn(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), ", ",
+			             subgroup_lane_uint_expr(), ")"),
+			        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+			inherit_expression_dependencies(id, ops[op_idx]);
+			inherit_expression_dependencies(id, ops[op_idx + 1]);
+		}
 		break;
 
 	case OpGroupNonUniformShuffleDown:
-		emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleDown");
+		if (use_uniform_shuffle_fast_path(ops[op_idx + 1]))
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleDown);
+			if (expression_type(ops[op_idx + 1]).width == 64)
+			{
+				emit_op(result_type, id,
+				        join("spvSubgroupShuffleDown(", to_unpacked_expression(ops[op_idx]), ", ushort(",
+				             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), "))"),
+				        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+				inherit_expression_dependencies(id, ops[op_idx]);
+				inherit_expression_dependencies(id, ops[op_idx + 1]);
+			}
+			else
+				emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupShuffleDown");
+		}
+		else
+		{
+			require_subgroup_func(SPVFuncImplSubgroupShuffleDownDyn);
+			emit_op(result_type, id,
+			        join("spvSubgroupShuffleDownDyn(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_unsigned_delta_uint_expr(ops[op_idx + 1]), ", ",
+			             subgroup_lane_uint_expr(), ", ", subgroup_size_uint_expr(true), ")"),
+			        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+			inherit_expression_dependencies(id, ops[op_idx]);
+			inherit_expression_dependencies(id, ops[op_idx + 1]);
+		}
 		break;
 
 	case OpGroupNonUniformRotateKHR:
@@ -32116,10 +32955,20 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		if (i.length > 5)
 		{
 			// MSL does not have a cluster size parameter, so calculate the invocation ID manually and using a shuffle.
-			auto delta_expr = enclose_expression(to_unpacked_expression(ops[op_idx + 1]));
+			string delta_expr = to_unpacked_expression(ops[op_idx + 1]);
+			if (expression_type(ops[op_idx + 1]).width == 64)
+			{
+				if (expression_type(ops[op_idx + 1]).basetype == SPIRType::Int64)
+					delta_expr = join("uint(ulong(", delta_expr, ") & 63ul)");
+				else
+					delta_expr = join("uint(", enclose_expression(delta_expr), " & 63ul)");
+			}
+			else
+				delta_expr = enclose_expression(delta_expr);
 			auto cluster_size_minus_one = evaluate_constant_u32(ops[op_idx + 2]) - 1;
-			auto local_id_expr = to_unpacked_expression(scope == ScopeSubgroup
-				? builtin_subgroup_invocation_id_id : builtin_local_invocation_index_id);
+			auto local_id_expr = (scope == ScopeSubgroup)
+				? subgroup_lane_uint_expr()
+				: to_unpacked_expression(builtin_local_invocation_index_id);
 			auto shuffle_idx = join("((", local_id_expr, " + ", delta_expr, ")", " & ", std::to_string(cluster_size_minus_one),
 				") + (", local_id_expr, " & ", std::to_string(~cluster_size_minus_one), ")");
 			emit_op(result_type, id, join("spvSubgroupShuffle(", to_unpacked_expression(ops[op_idx]), ", ", shuffle_idx, ")"), false);
@@ -32176,7 +33025,7 @@ case OpGroupNonUniform##op: \
 	MSL_GROUP_OP(IAdd, sum)
 	MSL_GROUP_OP(IMul, product)
 #undef MSL_GROUP_OP
-	// The others, unfortunately, don't support InclusiveScan or ExclusiveScan.
+	// The others, unfortunately, don't support native InclusiveScan or ExclusiveScan.
 
 #define MSL_GROUP_OP(op, msl_op) \
 case OpGroupNonUniform##op: \
@@ -32268,6 +33117,8 @@ void CompilerMSL::emit_subgroup_cluster_op(uint32_t result_type, uint32_t result
 {
 	if (get_execution_model() == ExecutionModelFragment && !msl_options.supports_msl_version(2, 2))
 	{
+		if (get<SPIRType>(result_type).width == 64)
+			SPIRV_CROSS_THROW("64-bit clustered reductions in fragment shaders require MSL 2.2.");
 		if (cluster_size == 4)
 		{
 			emit_unary_func_op(result_type, result_id, op0, join("quad_", op).c_str());
@@ -32289,6 +33140,8 @@ void CompilerMSL::emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t r
 {
 	if (get_execution_model() == ExecutionModelFragment && !msl_options.supports_msl_version(2, 2))
 	{
+		if (get<SPIRType>(result_type).width == 64)
+			SPIRV_CROSS_THROW("64-bit clustered reductions in fragment shaders require MSL 2.2.");
 		if (cluster_size == 4)
 		{
 			emit_unary_func_op_cast(result_type, result_id, op0, join("quad_", op).c_str(), input_type,
@@ -32318,6 +33171,7 @@ void CompilerMSL::emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t r
 		cast_op = to_unpacked_expression(op0);
 
 	string sg_op = join("spvClustered_", op, "<", cluster_size, ">");
+	string lane_expr = subgroup_lane_uint_expr();
 	string expr;
 	if (out_type.basetype != expected_result_type)
 	{
@@ -32328,12 +33182,12 @@ void CompilerMSL::emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t r
 		else
 			expr = bitcast_glsl_op(out_type, expected_type);
 		expr += '(';
-		expr += join(sg_op, "(", cast_op, ", ", to_expression(builtin_subgroup_invocation_id_id), ")");
+		expr += join(sg_op, "(", cast_op, ", ", lane_expr, ")");
 		expr += ')';
 	}
 	else
 	{
-		expr += join(sg_op, "(", cast_op, ", ", to_expression(builtin_subgroup_invocation_id_id), ")");
+		expr += join(sg_op, "(", cast_op, ", ", lane_expr, ")");
 	}
 
 	emit_op(result_type, result_id, expr, should_forward(op0));
@@ -33524,33 +34378,45 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		break;
 	}
 
-	case OpGroupNonUniformInverseBallot:
-		needs_subgroup_invocation_id = true;
-		break;
-
-	case OpGroupNonUniformBallotFindLSB:
-	case OpGroupNonUniformBallotFindMSB:
-		needs_subgroup_size = true;
-		break;
-
-	case OpGroupNonUniformBallotBitCount:
-		if (args[3] == GroupOperationReduce)
-			needs_subgroup_size = true;
-		else
-			needs_subgroup_invocation_id = true;
-		break;
-
-	case OpGroupNonUniformRotateKHR:
-		// Add the correct invocation ID for calculating clustered rotate case.
-		if (length > 5)
+	case OpGroupNonUniformAllEqual:
+	case OpSubgroupAllEqualKHR:
+	{
+		const uint32_t val_idx = (opcode == OpGroupNonUniformAllEqual) ? 3u : 2u;
+		if (length > val_idx)
 		{
-			if (static_cast<Scope>(self.evaluate_constant_u32(args[2])) == ScopeSubgroup)
-				needs_subgroup_invocation_id = true;
-			else
-				needs_local_invocation_index = true;
+			const SPIRType *vt = get_expression_result_type(args[val_idx]);
+			if (vt && vt->width == 64)
+			{
+				self.has_64bit_subgroup_op = true;
+				self.has_64bit_subgroup_all_equal = true;
+			}
+		}
+		break;
+	}
+
+	case OpGroupNonUniformBroadcast:
+	case OpGroupNonUniformBroadcastFirst:
+	case OpGroupNonUniformShuffle:
+	case OpGroupNonUniformQuadBroadcast:
+	case OpGroupNonUniformQuadSwap:
+	case OpSubgroupReadInvocationKHR:
+	case OpSubgroupFirstInvocationKHR:
+		if (length >= 1)
+		{
+			const SPIRType *rt = self.maybe_get<SPIRType>(args[0]);
+			if (rt && rt->width == 64)
+				self.has_64bit_subgroup_op = true;
 		}
 		break;
 
+	case OpGroupNonUniformInverseBallot:
+	case OpGroupNonUniformBallotFindLSB:
+	case OpGroupNonUniformBallotFindMSB:
+	case OpGroupNonUniformBallotBitCount:
+	case OpGroupNonUniformRotateKHR:
+	case OpGroupNonUniformShuffleXor:
+	case OpGroupNonUniformShuffleUp:
+	case OpGroupNonUniformShuffleDown:
 	case OpGroupNonUniformFAdd:
 	case OpGroupNonUniformFMul:
 	case OpGroupNonUniformFMin:
@@ -33567,11 +34433,22 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	case OpGroupNonUniformLogicalAnd:
 	case OpGroupNonUniformLogicalOr:
 	case OpGroupNonUniformLogicalXor:
-		if ((compiler.get_execution_model() != ExecutionModelFragment ||
-		     self.msl_options.supports_msl_version(2, 2)) &&
-		    args[3] == GroupOperationClusteredReduce)
+	{
+		if (length >= 1)
+		{
+			const SPIRType *rt = self.maybe_get<SPIRType>(args[0]);
+			if (rt && rt->width == 64)
+				self.has_64bit_subgroup_op = true;
+		}
+		auto deps = self.subgroup_op_builtin_deps(opcode, args, length);
+		if (deps.needs_invocation_id)
 			needs_subgroup_invocation_id = true;
+		if (deps.needs_subgroup_size)
+			needs_subgroup_size = true;
+		if (deps.needs_local_invocation_index)
+			needs_local_invocation_index = true;
 		break;
+	}
 
 	case OpArrayLength:
 	{
@@ -33893,13 +34770,19 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 		return SPVFuncImplSubgroupShuffle;
 
 	case OpGroupNonUniformShuffleXor:
-		return SPVFuncImplSubgroupShuffleXor;
+		return (length >= 5 && !self.use_uniform_shuffle_fast_path(args[4]))
+		           ? SPVFuncImplSubgroupShuffleXorDyn
+		           : SPVFuncImplSubgroupShuffleXor;
 
 	case OpGroupNonUniformShuffleUp:
-		return SPVFuncImplSubgroupShuffleUp;
+		return (length >= 5 && !self.use_uniform_shuffle_fast_path(args[4]))
+		           ? SPVFuncImplSubgroupShuffleUpDyn
+		           : SPVFuncImplSubgroupShuffleUp;
 
 	case OpGroupNonUniformShuffleDown:
-		return SPVFuncImplSubgroupShuffleDown;
+		return (length >= 5 && !self.use_uniform_shuffle_fast_path(args[4]))
+		           ? SPVFuncImplSubgroupShuffleDownDyn
+		           : SPVFuncImplSubgroupShuffleDown;
 
 	case OpGroupNonUniformRotateKHR:
 		// Clustered rotate is performed using shuffle.
@@ -34112,6 +34995,8 @@ void CompilerMSL::cast_from_variable_load(uint32_t source_id, std::string &expr,
 	case BuiltInViewportIndex:
 	case BuiltInFragStencilRefEXT:
 	case BuiltInPrimitiveId:
+	case BuiltInNumSubgroups:
+	case BuiltInSubgroupId:
 	case BuiltInSubgroupSize:
 	case BuiltInSubgroupLocalInvocationId:
 	case BuiltInViewIndex:
