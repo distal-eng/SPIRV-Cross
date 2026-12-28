@@ -1266,8 +1266,11 @@ protected:
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
 	bool is_mesh_shader() const;
+	void isolate_task_payload_shared_structs();
 	bool struct_has_explicit_layout_decorations(uint32_t type_id, const SPIRType &type, uint32_t depth = 0) const;
 	bool type_contains_array_with_min_elems(const SPIRType &type, uint32_t min_elems, uint32_t depth = 0) const;
+	bool is_task_payload_shadow_var(uint32_t id) const;
+	bool is_wrapped_task_payload_var(uint32_t id) const;
 	void emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
 	                                   const std::string &src_expr, uint32_t depth, bool parallel_outer);
 
@@ -1703,6 +1706,14 @@ protected:
 	bool needs_point_size_output = false;
 	bool writes_to_depth = false;
 	bool writes_to_point_size = false;
+	// (TaskPayloadWorkgroupEXT atomics -> threadgroup shadow + copy-out before EmitMeshTasksEXT)
+	// and (dynamic mesh_slab_spec_id + unused TaskPayloadWorkgroupEXT demotion).
+	bool task_payload_shadow_active = false;
+	bool task_payload_shadow_uses_parallel_copy = false;
+	uint32_t task_payload_var_id = 0;
+	uint32_t spv_task_payload_out_id = 0;
+	std::unordered_set<uint32_t> isolated_payload_types;
+	std::unordered_map<uint32_t, uint32_t> wrapped_task_payload_wrap_type;
 	std::string qual_pos_var_name;
 	std::string qual_viewport_idx_var_name;
 	std::string stage_in_var_name = "in";

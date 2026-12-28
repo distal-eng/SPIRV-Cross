@@ -291,9 +291,10 @@ void CompilerMSL::build_implicit_builtins()
 	     active_input_builtins.get(BuiltInInstanceIndex) || active_input_builtins.get(BuiltInBaseInstance));
 	bool need_local_invocation_index =
 		(msl_options.emulate_subgroups && active_input_builtins.get(BuiltInSubgroupId)) || is_mesh_shader() ||
-		needs_workgroup_zero_init || needs_local_invocation_index;
+		needs_workgroup_zero_init || needs_local_invocation_index || task_payload_shadow_active;
 	bool need_workgroup_size = (msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups)) ||
-	                           (needs_workgroup_zero_init && !is_mesh_shader());
+	                           (needs_workgroup_zero_init && !is_mesh_shader()) ||
+	                           task_payload_shadow_uses_parallel_copy;
 	bool force_frag_depth_passthrough =
 	    get_execution_model() == ExecutionModelFragment && !uses_explicit_early_fragment_test() && need_subpass_input &&
 	    msl_options.enable_frag_depth_builtin && msl_options.input_attachment_is_ds_attachment;
@@ -1275,6 +1276,53 @@ void CompilerMSL::build_implicit_builtins()
 		set<SPIRVariable>(var_id, type_ptr_id, StorageClassOutput);
 		set_name(var_id, "spvMgp");
 		builtin_task_grid_id = var_id;
+
+		if (task_payload_shadow_active && task_payload_var_id != 0)
+		{
+			uint32_t pl_ptr_tid = get<SPIRVariable>(task_payload_var_id).basetype;
+			uint32_t out_var_id = ir.increase_bound_by(1);
+			set<SPIRVariable>(out_var_id, pl_ptr_tid, StorageClassTaskPayloadWorkgroupEXT);
+			set_name(out_var_id, "spvTaskPayloadOut");
+			spv_task_payload_out_id = out_var_id;
+			active_input_builtins.set(BuiltInLocalInvocationIndex);
+		}
+	}
+
+	// §3.13: Under --msl-force-native-arrays, top-level array TaskPayloadWorkgroupEXT variables
+	// cannot be passed as `object_data E& payload [[payload]][N]`; wrap in a 1-member struct
+	// `struct spvTaskPayloadWrap { E elements[N]; };` identically on TaskEXT and MeshEXT.
+	if (msl_options.force_native_arrays &&
+	    (get_execution_model() == ExecutionModelTaskEXT || is_mesh_shader()))
+	{
+		SmallVector<uint32_t> payload_param_ids;
+		if (task_payload_shadow_active && spv_task_payload_out_id != 0)
+		{
+			payload_param_ids.push_back(spv_task_payload_out_id);
+		}
+		else
+		{
+			ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+				if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
+					return;
+				if (is_hidden_variable(var, true))
+					return;
+				payload_param_ids.push_back(vid);
+			});
+		}
+		for (uint32_t pl_vid : payload_param_ids)
+		{
+			uint32_t data_tid = get<SPIRType>(get<SPIRVariable>(pl_vid).basetype).parent_type;
+			if (!data_tid || !is_array(get<SPIRType>(data_tid)))
+				continue;
+			uint32_t wrap_tid = ir.increase_bound_by(1);
+			SPIRType wrap_st{ OpTypeStruct };
+			wrap_st.basetype = SPIRType::Struct;
+			wrap_st.member_types.push_back(data_tid);
+			set<SPIRType>(wrap_tid, wrap_st);
+			set_name(wrap_tid, "spvTaskPayloadWrap");
+			set_member_name(wrap_tid, 0, "elements");
+			wrapped_task_payload_wrap_type[pl_vid] = wrap_tid;
+		}
 	}
 }
 
@@ -1468,6 +1516,17 @@ void CompilerMSL::emit_prologue_pointer_ref(const string &addr_space, const SPIR
 }
 void CompilerMSL::emit_entry_point_declarations()
 {
+
+	// §3.13: Alias top-level native-array TaskPayloadWorkgroupEXT variables to `spvTaskPayload.elements`.
+	for (const auto &kv : wrapped_task_payload_wrap_type)
+	{
+		if (kv.first == spv_task_payload_out_id)
+			continue;
+		add_local_variable_name(kv.first);
+		statement(is_mesh_shader() ? "const object_data auto& " : "object_data auto& ", to_name(kv.first),
+		          " = spvTaskPayload.elements;");
+	}
+
 	// FIXME: Get test coverage here ...
 	// Constant arrays of non-primitive types (i.e. matrices) won't link properly into Metal libraries
 	declare_complex_constant_arrays();
@@ -1890,6 +1949,7 @@ string CompilerMSL::compile()
 	preprocess_op_codes();
 	analyze_physical_storage_buffer_immutability();
 	analyze_storage_buffer_pointer_qualifiers();
+	isolate_task_payload_shared_structs();
 	build_implicit_builtins();
 
 	if (needs_manual_helper_invocation_updates() && needs_helper_invocation)
@@ -2144,6 +2204,12 @@ void CompilerMSL::localize_global_variables()
 		}
 		else
 			iter++;
+	}
+	if (spv_task_payload_out_id != 0 &&
+	    std::find(entry_func.local_variables.begin(), entry_func.local_variables.end(), spv_task_payload_out_id) ==
+	        entry_func.local_variables.end())
+	{
+		entry_func.add_local_variable(spv_task_payload_out_id);
 	}
 }
 
@@ -2408,6 +2474,10 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpAtomicIDecrement:
 			case OpAtomicIAdd:
 			case OpAtomicFAddEXT:
+			case OpAtomicFMinEXT:
+			case OpAtomicFMaxEXT:
+			case OpAtomicFlagTestAndSet:
+			case OpAtomicFlagClear:
 			case OpAtomicISub:
 			case OpAtomicSMin:
 			case OpAtomicUMin:
@@ -2421,7 +2491,7 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				if (needs_frag_discard_checks())
 					added_arg_ids.insert(builtin_helper_invocation_id);
 				uint32_t ptr = 0;
-				if (op == OpAtomicStore || op == OpImageWrite)
+				if (op == OpAtomicStore || op == OpAtomicFlagClear || op == OpImageWrite)
 					ptr = ops[0];
 				else
 					ptr = ops[2];
@@ -6461,6 +6531,20 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 			}
 		}
 	}
+
+	if (!isolated_payload_types.empty())
+	{
+		uint32_t lhs_pt_id = expression_type(lhs_expression).parent_type;
+		uint32_t rhs_tid = expression_type_id(rhs_expression);
+		if (lhs_pt_id && rhs_tid && lhs_pt_id != rhs_tid &&
+		    (isolated_payload_types.count(lhs_pt_id) || isolated_payload_types.count(rhs_tid)))
+		{
+			emit_copy_logical_type(lhs_expression, lhs_pt_id, rhs_expression, rhs_tid, {});
+			register_write(lhs_expression);
+			return;
+		}
+	}
+
 	auto &type = expression_type(rhs_expression);
 
 	bool lhs_remapped_type = has_extended_decoration(lhs_expression, SPIRVCrossDecorationPhysicalTypeID);
@@ -16689,6 +16773,19 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				}
 			}
 		}
+		if (!isolated_payload_types.empty())
+		{
+			uint32_t ptr_pt_id = expression_type(ptr).parent_type;
+			uint32_t res_tid = ops[0];
+			if (ptr_pt_id && res_tid && ptr_pt_id != res_tid &&
+			    (isolated_payload_types.count(ptr_pt_id) || isolated_payload_types.count(res_tid)))
+			{
+				emit_uninitialized_temporary_expression(res_tid, id);
+				emit_copy_logical_type(id, res_tid, ptr, ptr_pt_id, {});
+				register_read(id, ptr, false);
+				break;
+			}
+		}
 		if (try_emit_unaligned_raw_psb_load(instruction))
 		{
 			if (is_ray_tracing_stage())
@@ -17025,6 +17122,14 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpAtomicIAdd:
 	case OpAtomicFAddEXT:
 		MSL_AFMO(add);
+		break;
+
+	case OpAtomicFMinEXT:
+		MSL_AFMO(min);
+		break;
+
+	case OpAtomicFMaxEXT:
+		MSL_AFMO(max);
 		break;
 
 	case OpAtomicISub:
@@ -18865,11 +18970,13 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		const bool array_of_ptrs = type_is_array_of_pointers(value_type);
 		const bool lhs_is_payload_tmpl =
 		    !array_of_ptrs &&
-		    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT || lhs_storage == StorageClassIncomingRayPayloadKHR) &&
+		    ((lhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+		     lhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_lhs_var && !is_explicit_layout_struct_member_array(lhs_id, orig_lhs_var);
 		const bool rhs_is_payload_tmpl =
 		    !array_of_ptrs &&
-		    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT || rhs_storage == StorageClassIncomingRayPayloadKHR) &&
+		    ((rhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+		     rhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_rhs_var && !is_explicit_layout_struct_member_array(rhs_id, orig_rhs_var);
 		const bool lhs_needs_elements = (expr == nullptr && lhs_is_psb) ?
 		                                is_psb_spv_unsafe_array_expr(lhs_id) :
@@ -20034,11 +20141,29 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 
 	auto &ptr_type = expression_type(obj);
 	auto &type = get_pointee_type(ptr_type);
+	const bool is_wg_like_atomic = ptr_type.storage == StorageClassWorkgroup ||
+	                               (task_payload_shadow_active && ptr_type.storage == StorageClassTaskPayloadWorkgroupEXT);
+	if (opcode == OpAtomicFMinEXT || opcode == OpAtomicFMaxEXT)
+		SPIRV_CROSS_THROW("MSL: float atomic min/max (OpAtomicFMinEXT/OpAtomicFMaxEXT) is not supported in MSL.");
+	if (opcode == OpAtomicFAddEXT && type.basetype == SPIRType::Float && type.width == 32 && is_wg_like_atomic &&
+	    !msl_options.supports_msl_version(4, 1))
+		SPIRV_CROSS_THROW("MSL: 32-bit float atomic add on Workgroup/TaskPayload memory requires MSL 4.1.");
 	auto expected_type = type.basetype;
 	if (opcode == OpAtomicUMax || opcode == OpAtomicUMin)
 		expected_type = to_unsigned_basetype(type.width);
 	else if (opcode == OpAtomicSMax || opcode == OpAtomicSMin)
 		expected_type = to_signed_basetype(type.width);
+	// Metal has no threadgroup float atomics below MSL 4.1 -- metal_atomic admits
+	// `threadgroup float *` only under __HAVE_ATOMIC_THREADGROUP_FLOAT__, which metal_config defines only in its
+	// `__METAL_VERSION__ == 410` block -- so `(threadgroup atomic_float*)` did not compile ("no matching function for
+	// call to 'atomic_store_explicit'", every candidate device-only). A 32-bit float load / store / exchange
+	// moves the same bits through atomic_uint: the pointer cast below becomes `(threadgroup atomic_uint*)`, the
+	// operand `as_type<uint>(..)`, and a loaded / exchanged value is bitcast back to float. Add / min / max are NOT
+	// lowered (they need a CAS loop); the driver stops advertising shaderSharedFloat32AtomicAdd below MSL 4.1.
+	else if (type.basetype == SPIRType::Float && type.width == 32 && is_wg_like_atomic &&
+	         !msl_options.supports_msl_version(4, 1) &&
+	         (opcode == OpAtomicLoad || opcode == OpAtomicStore || opcode == OpAtomicExchange))
+		expected_type = SPIRType::UInt;
 
 	bool use_native_image_atomic;
 	if (msl_options.supports_msl_version(3, 1))
@@ -20058,8 +20183,7 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 
 	bool is_atomic_compare_exchange_strong = op1_is_pointer && op1;
 
-	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() &&
-	                     ptr_type.storage != StorageClassWorkgroup;
+	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() && !is_wg_like_atomic;
 	bool native_store = use_native_image_atomic && opcode == OpAtomicStore;
 	bool native_store_emitted = false;
 
@@ -20203,7 +20327,7 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		else
 		{
 			// Fallback scenario, could happen for raw pointers.
-			exp += ptr_type.storage == StorageClassWorkgroup ? "threadgroup" : "device";
+			exp += is_wg_like_atomic ? "threadgroup" : "device";
 		}
 
 		exp += " atomic_";
@@ -25109,6 +25233,23 @@ bool CompilerMSL::is_mesh_shader() const
 }
 
 
+bool CompilerMSL::is_task_payload_shadow_var(uint32_t id) const
+{
+	if (!task_payload_shadow_active || task_payload_var_id == 0 || id == 0)
+		return false;
+	if (id == task_payload_var_id)
+		return true;
+	if (const auto *v = maybe_get<SPIRVariable>(id))
+		if (v->basevariable == task_payload_var_id)
+			return true;
+	return false;
+}
+
+bool CompilerMSL::is_wrapped_task_payload_var(uint32_t id) const
+{
+	return wrapped_task_payload_wrap_type.count(id) != 0;
+}
+
 bool CompilerMSL::type_contains_array_with_min_elems(const SPIRType &type, uint32_t min_elems, uint32_t depth) const
 {
 	if (depth > 16u)
@@ -25160,6 +25301,315 @@ bool CompilerMSL::struct_has_explicit_layout_decorations(uint32_t type_id, const
 		}
 	}
 	return false;
+}
+
+void CompilerMSL::isolate_task_payload_shared_structs()
+{
+	auto model = get_execution_model();
+	if (model != ExecutionModelTaskEXT && model != ExecutionModelMeshEXT)
+		return;
+
+	// Edge Check 3: Collect all struct SPIRType IDs reachable from buffer/push-constant blocks
+	// so logical (non-explicit-layout) TaskPayloadWorkgroupEXT structs sharing a SPIRType with a
+	// StorageBuffer/UBO/PushConstant are cloned into isolated unpacked types before mark_packable_structs().
+	std::unordered_set<uint32_t> buffer_struct_types;
+	std::function<void(uint32_t, uint32_t)> collect_structs = [&](uint32_t tid, uint32_t depth) {
+		if (!tid || depth > 16u)
+			return;
+		const auto *t = maybe_get<SPIRType>(tid);
+		if (!t)
+			return;
+		if (t->pointer || !t->array.empty())
+		{
+			if (t->parent_type)
+				collect_structs(t->parent_type, depth + 1u);
+			return;
+		}
+		if (t->basetype == SPIRType::Struct)
+		{
+			if (!buffer_struct_types.insert(t->self).second)
+				return;
+			for (uint32_t mtid : t->member_types)
+				collect_structs(mtid, depth + 1u);
+		}
+	};
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, const SPIRVariable &var) {
+		if (var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
+		    var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer ||
+		    var.storage == StorageClassShaderRecordBufferKHR)
+			collect_structs(var.basetype, 0u);
+	});
+	ir.for_each_typed_id<SPIRType>([&](uint32_t tid, const SPIRType &t) {
+		if (t.pointer && t.storage == StorageClassPhysicalStorageBuffer)
+			collect_structs(tid, 0u);
+	});
+	if (buffer_struct_types.empty())
+		return;
+
+	auto is_top_level_explicit_layout = [&](uint32_t data_tid) -> bool {
+		uint32_t cur = data_tid;
+		for (uint32_t d = 0; d < 16u && cur; ++d)
+		{
+			const auto *t = maybe_get<SPIRType>(cur);
+			if (!t)
+				return false;
+			if (!t->array.empty())
+			{
+				if (has_decoration(cur, DecorationArrayStride))
+					return true;
+				cur = t->parent_type;
+				continue;
+			}
+			if (t->basetype == SPIRType::Struct)
+			{
+				for (uint32_t i = 0; i < uint32_t(t->member_types.size()); ++i)
+					if (has_member_decoration(t->self, i, DecorationOffset) ||
+					    has_member_decoration(t->self, i, DecorationMatrixStride))
+						return true;
+				return false;
+			}
+			return false;
+		}
+		return false;
+	};
+
+	std::function<bool(uint32_t, uint32_t)> intersects_buf_structs = [&](uint32_t tid, uint32_t depth) -> bool {
+		if (!tid || depth > 16u)
+			return false;
+		const auto *t = maybe_get<SPIRType>(tid);
+		if (!t)
+			return false;
+		if (t->pointer || !t->array.empty())
+			return t->parent_type ? intersects_buf_structs(t->parent_type, depth + 1u) : false;
+		if (t->basetype == SPIRType::Struct)
+		{
+			if (buffer_struct_types.count(t->self))
+				return true;
+			for (uint32_t mtid : t->member_types)
+				if (intersects_buf_structs(mtid, depth + 1u))
+					return true;
+		}
+		return false;
+	};
+
+	SmallVector<uint32_t> target_pl_vars;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+		if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
+			return;
+		uint32_t data_tid = get<SPIRType>(var.basetype).parent_type;
+		if (!data_tid || is_top_level_explicit_layout(data_tid))
+			return;
+		if (intersects_buf_structs(data_tid, 0u))
+			target_pl_vars.push_back(vid);
+	});
+	if (target_pl_vars.empty())
+		return;
+
+	std::unordered_map<uint32_t, uint32_t> cloned_value_types;
+	std::unordered_map<uint32_t, uint32_t> cloned_ptr_types;
+
+	std::function<uint32_t(uint32_t)> clone_value_type = [&](uint32_t tid) -> uint32_t {
+		auto it = cloned_value_types.find(tid);
+		if (it != cloned_value_types.end())
+			return it->second;
+		if (!intersects_buf_structs(tid, 0u))
+			return tid;
+		SPIRType orig = get<SPIRType>(tid);
+		if (!orig.array.empty())
+		{
+			uint32_t new_parent = clone_value_type(orig.parent_type);
+			uint32_t new_tid = ir.increase_bound_by(1);
+			SPIRType nt = orig;
+			nt.parent_type = new_parent;
+			set<SPIRType>(new_tid, nt);
+			if (new_tid < ir.meta.size() && tid < ir.meta.size())
+			{
+				Meta meta_copy = ir.meta[tid];
+				meta_copy.decoration.decoration_flags.clear(DecorationArrayStride);
+				meta_copy.decoration.array_stride = 0;
+				ir.meta[new_tid] = std::move(meta_copy);
+			}
+			cloned_value_types[tid] = new_tid;
+			isolated_payload_types.insert(new_tid);
+			return new_tid;
+		}
+		if (orig.basetype == SPIRType::Struct)
+		{
+			SmallVector<TypeID> new_members;
+			new_members.reserve(orig.member_types.size());
+			for (uint32_t mtid : orig.member_types)
+				new_members.push_back(TypeID(clone_value_type(mtid)));
+			uint32_t new_tid = ir.increase_bound_by(1);
+			SPIRType nt = orig;
+			nt.member_types = std::move(new_members);
+			nt.type_alias = 0;
+			set<SPIRType>(new_tid, nt);
+			if (new_tid < ir.meta.size() && tid < ir.meta.size())
+			{
+				Meta meta_copy = ir.meta[tid];
+				meta_copy.decoration.decoration_flags.clear(DecorationBufferBlock);
+				for (auto &m : meta_copy.members)
+				{
+					m.decoration_flags.clear(DecorationOffset);
+					m.decoration_flags.clear(DecorationMatrixStride);
+					m.decoration_flags.clear(DecorationRowMajor);
+					m.decoration_flags.clear(DecorationColMajor);
+					m.offset = 0;
+					m.matrix_stride = 0;
+				}
+				ir.meta[new_tid] = std::move(meta_copy);
+			}
+			cloned_value_types[tid] = new_tid;
+			isolated_payload_types.insert(new_tid);
+			return new_tid;
+		}
+		return tid;
+	};
+
+	auto clone_ptr_type = [&](uint32_t ptr_tid) -> uint32_t {
+		auto it = cloned_ptr_types.find(ptr_tid);
+		if (it != cloned_ptr_types.end())
+			return it->second;
+		SPIRType orig = get<SPIRType>(ptr_tid);
+		if (!orig.pointer || orig.storage != StorageClassTaskPayloadWorkgroupEXT || !orig.parent_type)
+			return ptr_tid;
+		uint32_t new_pointee = clone_value_type(orig.parent_type);
+		if (new_pointee == orig.parent_type)
+			return ptr_tid;
+		uint32_t new_ptr_tid = ir.increase_bound_by(1);
+		SPIRType np = get<SPIRType>(new_pointee);
+		np.op = OpTypePointer;
+		np.pointer = true;
+		np.pointer_depth = orig.pointer_depth;
+		np.parent_type = new_pointee;
+		np.storage = StorageClassTaskPayloadWorkgroupEXT;
+		auto &dst_pt = set<SPIRType>(new_ptr_tid, np);
+		dst_pt.self = new_pointee;
+		cloned_ptr_types[ptr_tid] = new_ptr_tid;
+		return new_ptr_tid;
+	};
+
+	std::unordered_set<uint32_t> pl_ptrs;
+	for (uint32_t vid : target_pl_vars)
+	{
+		uint32_t old_ptr_tid = get<SPIRVariable>(vid).basetype;
+		uint32_t new_ptr_tid = clone_ptr_type(old_ptr_tid);
+		get<SPIRVariable>(vid).basetype = new_ptr_tid;
+		pl_ptrs.insert(vid);
+	}
+
+	// Propagate cloned pointer types to all derived TaskPayloadWorkgroupEXT pointer instructions.
+	std::unordered_set<uint32_t> reachable_funcs;
+	std::vector<uint32_t> fwork;
+	if (ir.default_entry_point)
+	{
+		reachable_funcs.insert(ir.default_entry_point);
+		fwork.push_back(ir.default_entry_point);
+	}
+	while (!fwork.empty())
+	{
+		uint32_t fid = fwork.back();
+		fwork.pop_back();
+		const auto *fn = maybe_get<SPIRFunction>(fid);
+		if (!fn)
+			continue;
+		for (uint32_t bid : fn->blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &ins : blk.ops)
+			{
+				if (ins.op == OpFunctionCall && ins.length >= 3)
+				{
+					uint32_t callee_id = stream(ins)[2];
+					if (reachable_funcs.insert(callee_id).second)
+						fwork.push_back(callee_id);
+				}
+			}
+		}
+	}
+
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fid : reachable_funcs)
+		{
+			auto *fn = maybe_get<SPIRFunction>(fid);
+			if (!fn)
+				continue;
+			for (uint32_t bid : fn->blocks)
+			{
+				auto &blk = get<SPIRBlock>(bid);
+				for (const auto &ins : blk.ops)
+				{
+					const uint32_t *ops = stream(ins);
+					switch (ins.op)
+					{
+					case OpAccessChain:
+					case OpInBoundsAccessChain:
+					case OpPtrAccessChain:
+					case OpInBoundsPtrAccessChain:
+					case OpCopyObject:
+						if (ins.length >= 3 && pl_ptrs.count(ops[2]))
+						{
+							uint32_t new_pt = clone_ptr_type(ops[0]);
+							if (new_pt != ops[0])
+								ir.spirv[ins.offset] = new_pt;
+							if (pl_ptrs.insert(ops[1]).second)
+								changed = true;
+						}
+						break;
+					case OpSelect:
+						if (ins.length >= 5 && (pl_ptrs.count(ops[3]) || pl_ptrs.count(ops[4])))
+						{
+							uint32_t new_pt = clone_ptr_type(ops[0]);
+							if (new_pt != ops[0])
+								ir.spirv[ins.offset] = new_pt;
+							if (pl_ptrs.insert(ops[1]).second)
+								changed = true;
+						}
+						break;
+					case OpFunctionCall:
+						if (ins.length >= 3)
+						{
+							if (auto *callee = maybe_get<SPIRFunction>(ops[2]))
+							{
+								for (size_t ai = 0; ai < callee->arguments.size() && (3 + ai) < ins.length; ++ai)
+								{
+									if (pl_ptrs.count(ops[3 + ai]))
+									{
+										auto &p = callee->arguments[ai];
+										uint32_t new_pt = clone_ptr_type(p.type);
+										if (new_pt != p.type)
+										{
+											p.type = new_pt;
+											if (auto *pv = maybe_get<SPIRVariable>(p.id))
+												pv->basetype = new_pt;
+										}
+										if (pl_ptrs.insert(p.id).second)
+											changed = true;
+									}
+								}
+							}
+						}
+						break;
+					default:
+						break;
+					}
+				}
+				for (const auto &phi : blk.phi_variables)
+				{
+					if (pl_ptrs.count(phi.local_variable))
+					{
+						if (auto *pv = maybe_get<SPIRVariable>(phi.function_variable))
+							pv->basetype = clone_ptr_type(pv->basetype);
+						if (pl_ptrs.insert(phi.function_variable).second)
+							changed = true;
+					}
+				}
+			}
+		}
+	}
 }
 
 void CompilerMSL::emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
@@ -25485,7 +25935,9 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		break;
 
 	case StorageClassTaskPayloadWorkgroupEXT:
-		if (is_mesh_shader())
+		if (task_payload_shadow_active)
+			addr_space = "threadgroup";
+		else if (is_mesh_shader())
 			addr_space = "const object_data";
 		else
 			addr_space = "object_data";
@@ -30744,6 +31196,9 @@ bool CompilerMSL::variable_decl_is_remapped_storage(const SPIRVariable &variable
 
 	if (storage == StorageClassWorkgroup)
 	{
+		if (is_task_payload_shadow_var(variable.self))
+			return true;
+
 		// Specially masked IO block variable.
 		// Normally, we will never access IO blocks directly here.
 		// The only scenario which that should occur is with a masked IO block.
@@ -40403,8 +40858,53 @@ bool CompilerMSL::is_task_emit_helper_tail_only(uint32_t func_id)
 
 void CompilerMSL::emit_mesh_tasks(SPIRBlock &block)
 {
+	// In SPIR-V, OpEmitMeshTasksEXT terminates the entire TaskEXT invocation even when
+	// reached from a callee. Only a direct tail call from the entry point (when task-payload atomic shadow lowering
+	// threadgroup-shadow copy-out is not active) can preserve terminator semantics in MSL
+	// without stage-control function inlining.
+	if (current_function->self != ir.default_entry_point &&
+	    (task_payload_shadow_active || !is_task_emit_helper_tail_only(current_function->self)))
+		SPIRV_CROSS_THROW("MSL: OpEmitMeshTasksEXT inside a non-entry helper function requires stage-control function inlining.");
+
 	// GLSL: Once this instruction is called, the workgroup must be terminated immediately, and the mesh shaders are launched.
 	flush_variable_declaration(builtin_task_grid_id);
+	if (task_payload_shadow_active && task_payload_var_id != 0 && spv_task_payload_out_id != 0)
+	{
+		begin_scope();
+		statement("const uint3 spvTaskGroups = uint3(", to_unpacked_expression(block.mesh.groups[0]), ", ",
+		          to_unpacked_expression(block.mesh.groups[1]), ", ", to_unpacked_expression(block.mesh.groups[2]), ");");
+		statement("threadgroup_barrier(mem_flags::mem_threadgroup);");
+		const auto &pl_var = get<SPIRVariable>(task_payload_var_id);
+		uint32_t payload_tid = get<SPIRType>(pl_var.basetype).parent_type;
+		const auto &payload_t = get<SPIRType>(payload_tid);
+		string dst_root = wrapped_task_payload_wrap_type.count(spv_task_payload_out_id)
+		                      ? join(to_name(spv_task_payload_out_id), ".elements")
+		                      : to_name(spv_task_payload_out_id);
+		string src_root = to_name(task_payload_var_id);
+		if (!task_payload_shadow_uses_parallel_copy)
+		{
+			statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+			begin_scope();
+			emit_task_payload_shadow_copy(payload_tid, payload_t, dst_root, src_root, 0u, false);
+			statement("spvMgp.set_threadgroups_per_grid(spvTaskGroups);");
+			end_scope();
+		}
+		else
+		{
+			string wg = builtin_to_glsl(BuiltInWorkgroupSize, StorageClassInput);
+			statement("const uint spvWGFlatSize = ", wg, ".x * ", wg, ".y * ", wg, ".z;");
+			emit_task_payload_shadow_copy(payload_tid, payload_t, dst_root, src_root, 0u, true);
+			statement("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);");
+			statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+			begin_scope();
+			statement("spvMgp.set_threadgroups_per_grid(spvTaskGroups);");
+			end_scope();
+		}
+		end_scope();
+		statement("return;");
+		return;
+	}
+
 	// Vulkan takes the FIRST invocation's arguments (the args may be divergent per
 	// invocation; GLSL requires the call itself to sit in uniform control flow, so
 	// invocation 0 always reaches it). An unguarded per-invocation store is

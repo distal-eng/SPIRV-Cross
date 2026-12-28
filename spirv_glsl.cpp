@@ -19443,7 +19443,17 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 		auto &var = get<SPIRVariable>(v);
 		var.deferred_declaration = false;
 		if (var.storage == StorageClassTaskPayloadWorkgroupEXT)
-			continue;
+		{
+			if (variable_decl_is_remapped_storage(var, StorageClassFunction))
+			{
+				add_local_variable_name(var.self);
+				statement(variable_decl(var), " = {};");
+				var.deferred_declaration = false;
+				continue;
+			}
+			if (!variable_decl_is_remapped_storage(var, StorageClassWorkgroup))
+				continue;
+		}
 
 		if (variable_decl_is_remapped_storage(var, StorageClassWorkgroup))
 		{
