@@ -229,6 +229,16 @@ void CompilerMSL::set_argument_buffer_device_address_space(uint32_t desc_set, bo
 	}
 }
 
+void CompilerMSL::set_argument_buffer_sized_buffer_descriptors(uint32_t desc_set, bool enable)
+{
+	if (desc_set < kMaxArgumentBuffers)
+	{
+		if (enable)
+			argument_buffer_sized_buffer_mask |= 1u << desc_set;
+		else
+			argument_buffer_sized_buffer_mask &= ~(1u << desc_set);
+	}
+}
 
 bool CompilerMSL::is_sized_buffer_descriptor_set(uint32_t desc_set) const
 {
@@ -265,6 +275,326 @@ bool CompilerMSL::is_sized_buffer_descriptor_var(const SPIRVariable &var) const
 	    buffers_requiring_dynamic_offset.count(SetBindingPair{ desc_set, get_decoration(vid, DecorationBinding) }) != 0)
 		return false;
 	return true;
+}
+
+bool CompilerMSL::is_whole_array_sized_buffer_param(const SPIRFunction::Parameter &arg) const
+{
+	if (argument_buffer_sized_buffer_mask == 0)
+		return false;
+	const auto &param_type = get<SPIRType>(arg.type);
+	if (param_type.array.empty())
+		return false;
+	if (arg.alias_global_variable)
+	{
+		const auto *pvar = maybe_get<SPIRVariable>(arg.id);
+		return pvar && is_sized_buffer_descriptor_var(*pvar);
+	}
+	return sized_buffer_array_callee_param_set.count(arg.id) != 0;
+}
+
+bool CompilerMSL::is_sized_buffer_array_elem_expr(uint32_t id, bool &out_is_runtime) const
+{
+	out_is_runtime = false;
+	if (argument_buffer_sized_buffer_mask == 0)
+		return false;
+	const auto &et = expression_type(id);
+	if (!is_pointer(et) || !et.array.empty() || et.basetype != SPIRType::Struct)
+		return false;
+	if (!has_decoration(et.self, DecorationBlock) && !has_decoration(et.self, DecorationBufferBlock))
+		return false;
+	if (forced_temporaries.count(id) != 0)
+		return false;
+	const auto *expr = maybe_get<SPIRExpression>(id);
+	if (!expr || !expr->access_chain || expr->access_chain_traversed_struct_member)
+		return false;
+	const auto *bv = maybe_get_backing_variable_const(id);
+	if (!bv)
+		return false;
+	const auto &bdt = get_variable_data_type(*bv);
+	if (bdt.array.empty())
+		return false;
+	if (!is_sized_buffer_descriptor_var(*bv) && sized_buffer_array_callee_param_set.count(bv->self) == 0)
+		return false;
+	out_is_runtime = is_var_runtime_size_array(*bv);
+	return true;
+}
+
+bool CompilerMSL::is_fixed_sized_buffer_array_elem_expr(uint32_t id) const
+{
+	bool is_runtime = false;
+	return is_sized_buffer_array_elem_expr(id, is_runtime) && !is_runtime;
+}
+
+bool CompilerMSL::should_dereference(uint32_t id)
+{
+	if (argument_buffer_sized_buffer_mask != 0 && sized_buffer_array_callee_param_set.count(id) != 0)
+		return false;
+	return CompilerGLSL::should_dereference(id);
+}
+
+string CompilerMSL::to_dereferenced_expression(uint32_t id, bool register_expression_read)
+{
+	bool is_runtime = false;
+	if (is_sized_buffer_array_elem_expr(id, is_runtime) && !should_dereference(id))
+	{
+		if (is_runtime)
+			return join("(*", to_enclosed_expression(id, register_expression_read), ")");
+		return join("(*", to_enclosed_expression(id, register_expression_read), ".value)");
+	}
+	return CompilerGLSL::to_dereferenced_expression(id, register_expression_read);
+}
+
+void CompilerMSL::propagate_sized_buffer_array_length_to_callers()
+{
+	if (argument_buffer_sized_buffer_mask == 0)
+		return;
+
+	auto reachable_funcs = collect_reachable_functions();
+
+	// Build intra-function def map for tracing OpCopyObject / OpAccessChain to root SPIRVariables.
+	std::unordered_map<uint32_t, uint32_t> ptr_parent;
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (auto block_id : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				if ((op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 3)
+					ptr_parent[ops[1]] = ops[2];
+			}
+		}
+	}
+
+	auto trace_root_var = [&](uint32_t id) -> const SPIRVariable * {
+		uint32_t cur = id;
+		for (uint32_t depth = 0; depth < 32; depth++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+				return v;
+			auto it = ptr_parent.find(cur);
+			if (it == end(ptr_parent) || it->second == cur)
+				break;
+			cur = it->second;
+		}
+		return nullptr;
+	};
+
+	// First ensure OpArrayLength through OpCopyObject/OpAccessChain on non-alias params marks the param.
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (auto block_id : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				if (static_cast<Op>(inst.op) == OpArrayLength && inst.length >= 3)
+				{
+					const uint32_t *ops = stream(inst);
+					if (const auto *rv = trace_root_var(ops[2]))
+					{
+						if (!is_var_runtime_size_array(*rv))
+							buffers_requiring_array_length.insert(rv->self);
+					}
+				}
+			}
+		}
+	}
+
+	// Backward fixed-point across OpFunctionCall: if a non-alias helper parameter requires array length,
+	// propagate to classic non-sized roots, scalar sized-buffer roots (for nested alias -> non-alias chains
+	// when hoist thresholds are disabled), and intermediate non-alias caller parameters — excluding arrayed sized-buffer
+	// roots (whose elements carry inline .length inside spvBufferDescriptor<AS T*>).
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fn_id);
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+						continue;
+					const uint32_t *ops = stream(inst);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t nargs = std::min<size_t>(callee->arguments.size(), inst.length - 3);
+					for (size_t i = 0; i < nargs; i++)
+					{
+						const auto &param = callee->arguments[i];
+						if (param.alias_global_variable)
+							continue;
+						if (buffers_requiring_array_length.count(param.id) == 0)
+							continue;
+						if (const auto *rv = trace_root_var(ops[3 + i]))
+						{
+							const bool is_arrayed_sized =
+							    is_sized_buffer_descriptor_var(*rv) && !get_variable_data_type(*rv).array.empty();
+							if (!is_arrayed_sized && !is_var_runtime_size_array(*rv))
+							{
+								if (buffers_requiring_array_length.insert(rv->self).second)
+									changed = true;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+void CompilerMSL::analyze_sized_buffer_array_callee_params()
+{
+	sized_buffer_array_callee_param_set.clear();
+	if (argument_buffer_sized_buffer_mask == 0)
+		return;
+
+	auto reachable_funcs = collect_reachable_functions();
+
+	std::unordered_map<uint32_t, uint32_t> copy_parent;
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (auto block_id : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				if (static_cast<Op>(inst.op) == OpCopyObject && inst.length >= 3)
+				{
+					const uint32_t *ops = stream(inst);
+					copy_parent[ops[1]] = ops[2];
+				}
+			}
+		}
+	}
+
+	auto trace_var = [&](uint32_t id) -> const SPIRVariable * {
+		uint32_t cur = id;
+		for (uint32_t depth = 0; depth < 32; depth++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+				return v;
+			auto it = copy_parent.find(cur);
+			if (it == end(copy_parent) || it->second == cur)
+				break;
+			cur = it->second;
+		}
+		return nullptr;
+	};
+
+	static constexpr uint32_t kNoSizedSet = ~1u;
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fn_id);
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+						continue;
+					const uint32_t *ops = stream(inst);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t nargs = std::min<size_t>(callee->arguments.size(), inst.length - 3);
+					for (size_t i = 0; i < nargs; i++)
+					{
+						const auto &param = callee->arguments[i];
+						if (param.alias_global_variable)
+							continue;
+						const auto &pt = get<SPIRType>(param.type);
+						if (pt.array.empty())
+							continue;
+						const auto *rv = trace_var(ops[3 + i]);
+						if (!rv)
+							continue;
+						uint32_t caller_set = kNoSizedSet;
+						if (is_sized_buffer_descriptor_var(*rv))
+						{
+							uint32_t cvid = resolve_canonical_descriptor_var_id(rv->self);
+							caller_set = get_decoration(cvid, DecorationDescriptorSet);
+						}
+						else
+						{
+							auto pit = sized_buffer_array_callee_param_set.find(rv->self);
+							if (pit != end(sized_buffer_array_callee_param_set))
+								caller_set = pit->second;
+						}
+						if (caller_set != kNoSizedSet)
+						{
+							auto it = sized_buffer_array_callee_param_set.find(param.id);
+							if (it == end(sized_buffer_array_callee_param_set))
+							{
+								sized_buffer_array_callee_param_set[param.id] = caller_set;
+								changed = true;
+							}
+							else if (it->second != caller_set && it->second != kMixedArgbufAddrSpace)
+							{
+								bool cur_dev = (argument_buffer_device_storage_mask & (1u << it->second)) != 0;
+								bool new_dev = (caller_set == kMixedArgbufAddrSpace) ||
+								               ((argument_buffer_device_storage_mask & (1u << caller_set)) != 0);
+								if (caller_set == kMixedArgbufAddrSpace || cur_dev != new_dev)
+								{
+									it->second = kMixedArgbufAddrSpace;
+									changed = true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fail closed if any non-alias whole-array parameter receives BOTH a sized-buffer array and an unsized array.
+	if (!sized_buffer_array_callee_param_set.empty())
+	{
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fn_id);
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+						continue;
+					const uint32_t *ops = stream(inst);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t nargs = std::min<size_t>(callee->arguments.size(), inst.length - 3);
+					for (size_t i = 0; i < nargs; i++)
+					{
+						const auto &param = callee->arguments[i];
+						if (param.alias_global_variable ||
+						    sized_buffer_array_callee_param_set.count(param.id) == 0)
+							continue;
+						const auto *rv = trace_var(ops[3 + i]);
+						bool is_sized = rv && (is_sized_buffer_descriptor_var(*rv) ||
+						                       sized_buffer_array_callee_param_set.count(rv->self) != 0);
+						if (!is_sized)
+							SPIRV_CROSS_THROW("Sized buffer array helper parameter cannot bind both sized and unsized buffer descriptor arrays.");
+					}
+				}
+			}
+		}
+	}
 }
 bool CompilerMSL::is_msl_shader_input_used(uint32_t location)
 {
@@ -2443,8 +2773,18 @@ void CompilerMSL::emit_entry_point_declarations()
 				statement("spvDescriptorArray<sampler> ", name, "Smplr {", resource_name, "Smplr};");
 				break;
 			case SPIRType::Struct:
-				statement("spvDescriptorArray<", get_variable_address_space(var), " ", type_to_glsl(buffer_type), "*> ",
-				          name, " {", resource_name, "};");
+				if (is_sized_buffer_descriptor_var(var))
+				{
+					add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+					add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptorArray);
+					statement("spvBufferDescriptorArray<", get_variable_address_space(var), " ",
+					          type_to_glsl(buffer_type), "*> ", name, " {", resource_name, "};");
+				}
+				else
+				{
+					statement("spvDescriptorArray<", get_variable_address_space(var), " ", type_to_glsl(buffer_type), "*> ",
+					          name, " {", resource_name, "};");
+				}
 				break;
 			default:
 				break;
@@ -2766,6 +3106,7 @@ string CompilerMSL::compile()
 	analyze_workgroup_variables();
 	analyze_subpass_input_framebuffer_fetch();
 	preprocess_op_codes();
+	propagate_sized_buffer_array_length_to_callers();
 	analyze_physical_storage_buffer_immutability();
 	analyze_storage_buffer_pointer_qualifiers();
 	detect_task_payload_and_mesh_slab_usage();
@@ -2975,6 +3316,7 @@ string CompilerMSL::compile()
 		analyze_argument_buffers();
 	}
 
+	analyze_sized_buffer_array_callee_params();
 
 	analyze_aliased_structs();
 
@@ -3054,6 +3396,17 @@ string CompilerMSL::compile()
 		    [](const HoistedConstUboLoad &h) { return h.needs_init_refresh; });
 		const bool pass_completed_cleanly = !is_forcing_recompilation() && !any_ubo_refresh_pending;
 		bool changed_hoists = false;
+		if (pass_completed_cleanly && (msl_options.robust_buffer_access || argument_buffer_sized_buffer_mask != 0))
+		{
+			for (uint32_t vid : emitted_buffer_size_var_ids)
+			{
+				if (!used_buffer_size_var_ids.count(vid) && suppressed_buffer_size_var_ids.insert(vid).second)
+				{
+					changed_hoists = true;
+					force_recompile_guarantee_forward_progress();
+				}
+			}
+		}
 		auto is_ident_char = [](unsigned char c) {
 			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 			       (c >= '0' && c <= '9') || c == '_';
@@ -16792,17 +17145,47 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplVariableSizedDescriptor:
-			statement("template<typename T>");
-			statement("struct spvBufferDescriptor;");
-			statement("");
-			statement("template<typename T>");
-			statement("struct spvBufferDescriptor<device T*>");
-			begin_scope();
-			statement("device T* value;");
-			statement("int length;");
-			statement("int padding;");
-			end_scope_decl();
-			statement("");
+			if (argument_buffer_sized_buffer_mask != 0)
+			{
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor;");
+				statement("");
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor<device T*>");
+				begin_scope();
+				statement("device T* value;");
+				statement("uint length;");
+				end_scope_decl();
+				statement("");
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor<const device T*>");
+				begin_scope();
+				statement("const device T* value;");
+				statement("uint length;");
+				end_scope_decl();
+				statement("");
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor<constant T*>");
+				begin_scope();
+				statement("constant T* value;");
+				statement("uint length;");
+				end_scope_decl();
+				statement("");
+			}
+			else
+			{
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor;");
+				statement("");
+				statement("template<typename T>");
+				statement("struct spvBufferDescriptor<device T*>");
+				begin_scope();
+				statement("device T* value;");
+				statement("int length;");
+				statement("int padding;");
+				end_scope_decl();
+				statement("");
+			}
 			break;
 
 		case SPVFuncImplVariableDescriptorArray:
@@ -16839,6 +17222,47 @@ void CompilerMSL::emit_custom_functions()
 				end_scope_decl();
 				statement("");
 			}
+			break;
+
+		case SPVFuncImplVariableSizedDescriptorArray:
+			statement("template<typename T>");
+			statement("struct spvBufferDescriptorArray;");
+			statement("");
+			statement("template<typename T>");
+			statement("struct spvBufferDescriptorArray<device T*>");
+			begin_scope();
+			statement("spvBufferDescriptorArray(const device spvBufferDescriptor<device T*>* ptr_) : ptr(ptr_) {}");
+			statement("device T* operator [] (size_t i) const { return ptr[i].value; }");
+			statement("uint length(size_t i) const { return ptr[i].length; }");
+			statement("const device spvBufferDescriptor<device T*>* ptr;");
+			end_scope_decl();
+			statement("");
+			statement("template<typename T>");
+			statement("struct spvBufferDescriptorArray<const device T*>");
+			begin_scope();
+			statement("spvBufferDescriptorArray(const device spvBufferDescriptor<const device T*>* ptr_) : ptr(ptr_) {}");
+			statement("const device T* operator [] (size_t i) const { return ptr[i].value; }");
+			statement("uint length(size_t i) const { return ptr[i].length; }");
+			statement("const device spvBufferDescriptor<const device T*>* ptr;");
+			end_scope_decl();
+			statement("");
+			statement("template<typename T>");
+			statement("struct spvBufferDescriptorArray<constant T*>");
+			begin_scope();
+			statement("spvBufferDescriptorArray(const device spvBufferDescriptor<constant T*>* ptr_) : ptr(ptr_) {}");
+			statement("constant T* operator [] (size_t i) const { return ptr[i].value; }");
+			statement("uint length(size_t i) const { return ptr[i].length; }");
+			statement("const device spvBufferDescriptor<constant T*>* ptr;");
+			end_scope_decl();
+			statement("");
+			break;
+
+		case SPVFuncImplArrayLength:
+			statement("static inline __attribute__((always_inline)) uint spvArrayLength(uint len, uint offset, uint stride)");
+			begin_scope();
+			statement("return (len >= offset) ? ((len - offset) / stride) : 0u;");
+			end_scope();
+			statement("");
 			break;
 
 		case SPVFuncImplPaddedStd140:
@@ -26986,7 +27410,35 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t offset = type_struct_member_offset(type, ops[3]);
 		uint32_t stride = type_struct_member_array_stride(type, ops[3]);
 
-		auto expr = join("(", to_buffer_size_expression(ops[2]), " - ", offset, ") / ", stride);
+		bool use_sized_array_len = false;
+		if (argument_buffer_sized_buffer_mask != 0)
+		{
+			const auto *bv = maybe_get_backing_variable(ops[2]);
+			if (!bv || is_sized_buffer_descriptor_var(*bv) ||
+			    sized_buffer_array_callee_param_set.count(bv->self) != 0 ||
+			    (bv->parameter && !bv->parameter->alias_global_variable))
+			{
+				use_sized_array_len = true;
+			}
+		}
+
+		string expr;
+		if (use_sized_array_len)
+		{
+			if (offset > 0)
+			{
+				add_spv_func_and_recompile(SPVFuncImplArrayLength);
+				expr = join("spvArrayLength(", to_buffer_size_expression(ops[2], true), ", ", offset, "u, ", stride, "u)");
+			}
+			else
+			{
+				expr = join("(", to_buffer_size_expression(ops[2], true), " / ", stride, "u)");
+			}
+		}
+		else
+		{
+			expr = join("(", to_buffer_size_expression(ops[2], true), " - ", offset, ") / ", stride);
+		}
 		emit_op(ops[0], ops[1], expr, true);
 		break;
 	}
@@ -31636,7 +32088,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			}
 		}
 
-		if (buffer_requires_array_length(name_id))
+		if (buffer_requires_array_length(name_id) && !is_whole_array_sized_buffer_param(arg))
 		{
 			bool arg_is_array = !arg_type.array.empty();
 			if (!arg_is_array && should_scalarize_buffer_size(name_id))
@@ -33219,10 +33671,21 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 	}
 	// Dereference pointer variables where needed.
 	// FIXME: This dereference is actually backwards. We should really just support passing pointer variables between functions.
+	else if (is_whole_array_sized_buffer_param(arg))
+	{
+		uint32_t pass_id = id;
+		if (auto *v = maybe_get<SPIRVariable>(id))
+			if (v->basevariable)
+				pass_id = v->basevariable;
+		arg_str += to_unpacked_expression(pass_id);
+	}
 	else if (should_dereference_caller_param(id))
 		arg_str += dereference_expression(type, CompilerGLSL::to_func_call_arg(arg, id));
 	else if (has_robust_call_bound && robust_call_bound == "0u" && !is_dynamic_img_sampler)
 		arg_str += "nullptr";
+	else if (is_fixed_sized_buffer_array_elem_expr(id) && !should_dereference(id) &&
+	         (arg.alias_global_variable || !is_physical_or_buffer_pointer(type)))
+		arg_str += join("(*", to_enclosed_expression(id), ".value)");
 	else
 		arg_str += CompilerGLSL::to_func_call_arg(arg, id);
 
@@ -33358,9 +33821,9 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 			}
 		}
 
-		if (buffer_requires_array_length(var_id))
+		uint32_t callee_param_id = arg.alias_global_variable ? uint32_t(var_id ? var_id : id) : uint32_t(arg.id);
+		if (buffer_requires_array_length(callee_param_id) && !is_whole_array_sized_buffer_param(arg))
 		{
-			uint32_t callee_param_id = arg.alias_global_variable ? uint32_t(var_id ? var_id : id) : uint32_t(arg.id);
 			bool callee_scalar = type.array.empty() && should_scalarize_buffer_size(callee_param_id);
 			bool prev_in_callee = in_callee_arg_buffer_size;
 			in_callee_arg_buffer_size = true;
@@ -34709,6 +35172,53 @@ string CompilerMSL::to_buffer_size_expression(uint32_t id, bool as_scalar)
 		array_expr = expr.substr(index);
 		scalar_suffix = as_scalar ? ".x" : "";
 	}
+	else if (argument_buffer_sized_buffer_mask != 0 &&
+	         expr.size() > 6 && expr.compare(expr.size() - 6, 6, ".value") == 0)
+	{
+		expr.erase(expr.size() - 6);
+	}
+
+	if (!in_buffer_size_fixup_hook && argument_buffer_sized_buffer_mask != 0)
+	{
+		auto *bv = maybe_get_backing_variable(id);
+		bool bv_is_sized = bv && (is_sized_buffer_descriptor_var(*bv) ||
+		                          sized_buffer_array_callee_param_set.count(bv->self) != 0);
+		if (bv_is_sized)
+		{
+			if (index == string::npos)
+			{
+				const bool in_entry_fn = current_function &&
+				                         uint32_t(current_function->self) == uint32_t(ir.default_entry_point);
+				if (as_scalar && in_entry_fn && is_sized_buffer_descriptor_var(*bv) &&
+				    get_variable_data_type(*bv).array.empty() &&
+				    (in_callee_arg_buffer_size || !buffer_requires_array_length(root_vid) ||
+				     inlined_buffer_size_var_ids.count(root_vid) != 0 ||
+				     emitted_buffer_size_var_ids.count(root_vid) == 0))
+				{
+					uint32_t canonical_vid = resolve_canonical_descriptor_var_id(bv->self);
+					uint32_t base_var_id = has_extended_decoration(canonical_vid, SPIRVCrossDecorationOverlappingBinding)
+					                           ? get_extended_decoration(canonical_vid, SPIRVCrossDecorationOverlappingBinding)
+					                           : canonical_vid;
+					uint32_t desc_set = get_decoration(canonical_vid, DecorationDescriptorSet);
+					auto mbr_itr = argbuf_var_base_name.find(base_var_id);
+					const auto *base_var_ptr = maybe_get<SPIRVariable>(base_var_id);
+					const bool base_is_array = base_var_ptr && !get_variable_data_type(*base_var_ptr).array.empty();
+					if (desc_set < kMaxArgumentBuffers && argument_buffer_ids[desc_set] != 0 &&
+					    mbr_itr != end(argbuf_var_base_name))
+					{
+						return join(to_name(argument_buffer_ids[desc_set]), ".", mbr_itr->second,
+						            base_is_array ? "[0].length" : ".length");
+					}
+				}
+			}
+			else if (!is_var_runtime_size_array(*bv))
+			{
+				if (array_expr.size() > 6 && array_expr.compare(array_expr.size() - 6, 6, ".value") == 0)
+					array_expr.erase(array_expr.size() - 6);
+				return join(buffer_expr, array_expr, ".length");
+			}
+		}
+	}
 
 	// If a buffer is part of an argument buffer translate this to a legal identifier.
 	for (auto &c : expr)
@@ -34733,7 +35243,9 @@ string CompilerMSL::to_buffer_size_expression(uint32_t id, bool as_scalar)
 				// layout change.  Upstream's rich-descriptor form still wins when the option that
 				// asks for it is on; the throw stays for a module that has neither channel, so a
 				// build with no fork option set is byte-identical to upstream.
-				if (msl_options.runtime_array_rich_descriptor)
+				if (msl_options.runtime_array_rich_descriptor ||
+				    is_sized_buffer_descriptor_var(*var) ||
+				    sized_buffer_array_callee_param_set.count(var->self) != 0)
 				{
 					auto last_pos = array_expr.find_last_of(']');
 					if (last_pos != std::string::npos)
@@ -34973,6 +35485,11 @@ bool CompilerMSL::robust_buffer_access_applies(const SPIRVariable &var) const
 {
 	if (!msl_options.robust_buffer_access)
 		return false;
+
+	// A non-alias whole-array sized-buffer parameter carries every
+	// element's byte length inline inside spvBufferDescriptor / spvBufferDescriptorArray.
+	if (argument_buffer_sized_buffer_mask != 0 && sized_buffer_array_callee_param_set.count(var.self) != 0)
+		return true;
 
 	// Only a real Vulkan descriptor carries a metadata record.  The compiler's own implicit
 	// buffers (swizzle constants, the metadata array itself, dynamic offsets, output capture)
@@ -35664,6 +36181,18 @@ string CompilerMSL::robust_buffer_size_expression(const MSLRobustBufferBound &bo
 		return bound.size_override;
 	if (bound.desc_index.empty())
 		return to_buffer_size_expression(bound.var_id, true);
+	if (argument_buffer_sized_buffer_mask != 0)
+	{
+		if (auto *bv = maybe_get_backing_variable(bound.var_id))
+		{
+			if (is_sized_buffer_descriptor_var(*bv) || sized_buffer_array_callee_param_set.count(bv->self) != 0)
+			{
+				if (is_var_runtime_size_array(*bv))
+					return join(to_expression(bound.var_id), ".length(", bound.desc_index, ")");
+				return join(to_expression(bound.var_id), "[", bound.desc_index, "].length");
+			}
+		}
+	}
 	return join(to_buffer_size_expression(bound.var_id), "[", bound.desc_index, "].x");
 }
 
@@ -35695,6 +36224,9 @@ bool CompilerMSL::robust_buffer_param_needs_bound(const SPIRFunction::Parameter 
 	// keeps its DescriptorSet/Binding decorations and its own `<name>BufferSize` alias travels with
 	// it, so the ordinary descriptor path already bounds it.
 	if (arg.alias_global_variable)
+		return false;
+	// Whole sized-buffer arrays already carry every element's .length inline.
+	if (is_whole_array_sized_buffer_param(arg))
 		return false;
 	auto &type = get<SPIRType>(arg.type);
 	if (!type.pointer)
@@ -50850,6 +51382,20 @@ uint32_t CompilerMSL::resolve_canonical_descriptor_var_id(uint32_t vid) const
 
 bool CompilerMSL::should_scalarize_buffer_size(uint32_t id) const
 {
+	if (argument_buffer_sized_buffer_mask != 0)
+	{
+		auto *bv = maybe_get_backing_variable_const(id);
+		if (bv && is_sized_buffer_descriptor_var(*bv))
+			return get_variable_data_type(*bv).array.empty();
+		if (bv && bv->parameter && !bv->parameter->alias_global_variable && !bv->basevariable)
+			return get_variable_data_type(*bv).array.empty();
+		if (!bv)
+		{
+			const auto *var = maybe_get<SPIRVariable>(id);
+			const auto &t = var ? get_variable_data_type(*var) : get_pointee_type(expression_type(id));
+			return t.array.empty();
+		}
+	}
 	if (!msl_options.robust_buffer_access)
 		return false;
 	auto *bv = maybe_get_backing_variable_const(id);
@@ -52320,7 +52866,7 @@ void CompilerMSL::analyze_occupancy_pointer_hoist_safety()
 		}
 	}
 
-	if (msl_options.argument_buffers && msl_options.robust_buffer_access)
+	if (msl_options.argument_buffers && (msl_options.robust_buffer_access || argument_buffer_sized_buffer_mask != 0))
 	{
 		ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, const SPIRVariable &var) {
 			if (var.storage != StorageClassStorageBuffer && var.storage != StorageClassUniform)
@@ -52749,6 +53295,42 @@ void CompilerMSL::emit_scalar_buffer_size_decl_or_inline(uint32_t var_id)
 	bool emit_scalar_value = !is_array_type && should_scalarize_buffer_size(var_id);
 	uint32_t desc_set = get_decoration(var_id, DecorationDescriptorSet);
 	std::string inline_rhs;
+	if (!is_array_type && is_sized_buffer_descriptor_var(var))
+	{
+		uint32_t canonical_vid = resolve_canonical_descriptor_var_id(var_id);
+		uint32_t base_var_id = has_extended_decoration(canonical_vid, SPIRVCrossDecorationOverlappingBinding)
+		                           ? get_extended_decoration(canonical_vid, SPIRVCrossDecorationOverlappingBinding)
+		                           : canonical_vid;
+		auto mbr_itr = argbuf_var_base_name.find(base_var_id);
+		if (desc_set >= kMaxArgumentBuffers || argument_buffer_ids[desc_set] == 0 ||
+		    mbr_itr == end(argbuf_var_base_name))
+			return;
+		const auto *base_var_ptr = maybe_get<SPIRVariable>(base_var_id);
+		const bool base_is_array = base_var_ptr && !get_variable_data_type(*base_var_ptr).array.empty();
+		inline_rhs = join(to_name(argument_buffer_ids[desc_set]), ".", mbr_itr->second,
+		                  base_is_array ? "[0].length" : ".length");
+		bool safe_to_hoist = entry_unconditional_sets.count(desc_set) != 0 ||
+		                     post_guard_buffer_size_block.count(canonical_vid) != 0;
+		if (!safe_to_hoist || inlined_buffer_size_var_ids.count(var_id))
+		{
+			inlined_buffer_size_rhs_for_pass[var_id] = inline_rhs;
+			inlined_buffer_size_var_ids.insert(var_id);
+			return;
+		}
+		if (!emitted_buffer_size_var_ids.insert(var_id).second)
+			return;
+		in_buffer_size_fixup_hook = true;
+		std::string bs_name = to_buffer_size_expression(var_id);
+		std::string decl_stmt = join("const uint ", bs_name, " = ", inline_rhs, ";");
+		statement(decl_stmt);
+		if (!is_forcing_recompilation())
+		{
+			emitted_buffer_size_hoists.emplace_back(
+			    EmittedBufferSizeHoist{ var_id, std::move(decl_stmt), std::move(bs_name) });
+		}
+		in_buffer_size_fixup_hook = false;
+		return;
+	}
 	if (emit_scalar_value && msl_options.robust_buffer_access)
 	{
 		if (descriptor_set_is_argument_buffer(desc_set))
@@ -52817,8 +53399,10 @@ void CompilerMSL::emit_entry_spine_block_prologue(SPIRBlock &block)
 			if (suppressed_argbuf_hoist_var_ids.count(h.var_id))
 				continue;
 			auto &v = get<SPIRVariable>(h.var_id);
-			std::string decl_stmt = join(type_to_glsl(get<SPIRType>(v.basetype), v.self, true), " const ", h.ptr_name,
-			                             " = ", to_name(h.buf_var_id), ".", h.mbr_name, ";");
+			const bool is_sized = is_sized_buffer_descriptor_var(v);
+			std::string decl_stmt = join(type_to_glsl(get<SPIRType>(v.basetype), v.self, !is_sized), " const ",
+			                             h.ptr_name, " = ", to_name(h.buf_var_id), ".", h.mbr_name,
+			                             is_sized ? ".value;" : ";");
 			statement(decl_stmt);
 			if (!is_forcing_recompilation())
 				emitted_argbuf_hoists.emplace_back(EmittedArgbufHoist{ h.var_id, decl_stmt, h.ptr_name, h.in_loop });
@@ -53668,6 +54252,17 @@ string CompilerMSL::to_struct_member(const SPIRType &type, uint32_t member_type_
 			decl_type = join("spvPaddedStd140Matrix<", decl_type, ", ", declared_type->columns, ">");
 		else
 			decl_type = join("spvPaddedStd140<", decl_type, ">");
+	}
+	else if (orig_id != 0 && argument_buffer_struct_type_ids.count(type.self) != 0 &&
+	         maybe_get<SPIRVariable>(orig_id) != nullptr &&
+	         is_sized_buffer_descriptor_var(*maybe_get<SPIRVariable>(orig_id)))
+	{
+		auto &var = *maybe_get<SPIRVariable>(orig_id);
+		add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+		if (is_var_runtime_size_array(var))
+			add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptorArray);
+		decl_type = join("spvBufferDescriptor<", get_type_address_space(*declared_type, orig_id), " ",
+		                 type_to_glsl(get<SPIRType>(declared_type->parent_type), orig_id), "*>");
 	}
 	else
 		decl_type = type_to_glsl(*declared_type, orig_id, true);
@@ -58017,7 +58612,10 @@ uint32_t CompilerMSL::get_metal_resource_index(SPIRVariable &var, SPIRType::Base
 	{
 		// Allocate from a flat ID binding space.
 		resource_index = next_metal_resource_ids[var_desc_set];
-		next_metal_resource_ids[var_desc_set] += binding_stride;
+		if (is_sized_buffer_descriptor_var(var))
+			next_metal_resource_ids[var_desc_set] += 2u * std::max<uint32_t>(1u, binding_stride);
+		else
+			next_metal_resource_ids[var_desc_set] += binding_stride;
 	}
 	else
 	{
@@ -58571,7 +59169,10 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 
 	// Physical pointer types are passed by pointer, not reference.
 	auto &data_type = get_variable_data_type(var);
-	bool passed_by_value = arg.alias_global_variable ? false : is_physical_or_buffer_pointer(var_type);
+	const bool whole_array_sized_param = is_whole_array_sized_buffer_param(arg);
+	bool passed_by_value = (arg.alias_global_variable || whole_array_sized_param)
+	                           ? false
+	                           : is_physical_or_buffer_pointer(var_type);
 	auto &type = passed_by_value ? var_type : data_type;
 
 	// If we need to modify the name of the variable, make sure we use the original variable.
@@ -58715,9 +59316,24 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			decl = join("spvDescriptorArray<", type_name, ">");
 		else if (type_is_image)
 			decl = join("spvDescriptorArray<", cv_qualifier, type_name, ">");
+		else if (whole_array_sized_param)
+		{
+			add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+			add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptorArray);
+			string elem_addr_space = get_type_address_space(var_type, arg.alias_global_variable ? name_id : uint32_t(arg.id));
+			decl = join("spvBufferDescriptorArray<", elem_addr_space, " ", type_name, "*>");
+		}
 		else
 			decl = join("spvDescriptorArray<", address_space, " ", type_name, "*>");
 		address_space = "const";
+	}
+	else if (whole_array_sized_param)
+	{
+		is_using_builtin_array = true;
+		add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+		string elem_addr_space = get_type_address_space(var_type, arg.alias_global_variable ? name_id : uint32_t(arg.id));
+		decl = join("spvBufferDescriptor<", elem_addr_space, " ", type_to_glsl(type, arg.id), "*>");
+		address_space.clear();
 	}
 	else if ((type_storage == StorageClassUniform || type_storage == StorageClassStorageBuffer) && is_array(type) &&
 	         !is_byval_array_of_ptrs)
@@ -58835,7 +59451,22 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			// spvDescriptorArray absorbs the address space inside the template.
 			if (!is_var_runtime_size_array(var))
 			{
-				const char *argument_buffer_space = descriptor_address_space(name_id, type_storage, nullptr);
+				const char *argument_buffer_space = nullptr;
+				if (!arg.alias_global_variable && whole_array_sized_param)
+				{
+					auto pit = sized_buffer_array_callee_param_set.find(arg.id);
+					if (pit != end(sized_buffer_array_callee_param_set))
+					{
+						if (pit->second == kMixedArgbufAddrSpace)
+							SPIRV_CROSS_THROW("Sized buffer array helper parameter cannot bind both constant and device argument buffer address spaces.");
+						argument_buffer_space =
+						    (argument_buffer_device_storage_mask & (1u << pit->second)) ? "const device" : "constant";
+					}
+				}
+				else
+				{
+					argument_buffer_space = descriptor_address_space(name_id, type_storage, nullptr);
+				}
 				if (argument_buffer_space)
 				{
 					decl += " ";
@@ -59441,10 +60072,19 @@ string CompilerMSL::to_member_reference(uint32_t base, const SPIRType &type, uin
 		const bool is_block =
 		    has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock);
 
+		const auto var_storage = (var->parameter && !var->parameter->alias_global_variable)
+		                             ? get<SPIRType>(var->basetype).storage
+		                             : var->storage;
 		bool is_buffer_variable =
-		    is_block && (var->storage == StorageClassUniform || var->storage == StorageClassStorageBuffer);
+		    is_block && (var_storage == StorageClassUniform || var_storage == StorageClassStorageBuffer);
 		declared_as_pointer = is_buffer_variable && is_array(get_pointee_type(var->basetype));
 	}
+
+	if (declared_as_pointer && var && argument_buffer_sized_buffer_mask != 0 &&
+	    !is_var_runtime_size_array(*var) &&
+	    (is_sized_buffer_descriptor_var(*var) || sized_buffer_array_callee_param_set.count(var->self) != 0) &&
+	    !should_dereference(base))
+		return join(".value->", to_member_name(type, index));
 
 	if (declared_as_pointer || (!ptr_chain_is_resolved && should_dereference(base)))
 		return join("->", to_member_name(type, index));
@@ -61984,6 +62624,13 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 
 string CompilerMSL::to_pointer_expression_impl(uint32_t id, bool enclosed, bool register_expression_read)
 {
+	bool is_sized_elem_runtime = false;
+	if (is_sized_buffer_array_elem_expr(id, is_sized_elem_runtime) && !should_dereference(id))
+	{
+		if (is_sized_elem_runtime)
+			return to_enclosed_expression(id, register_expression_read);
+		return join(to_enclosed_expression(id, register_expression_read), ".value");
+	}
 	const auto &type = expression_type(id);
 	if (is_pointer_to_native_array(type) && expression_is_lvalue(id) && !should_dereference(id) &&
 	    check_tail_trimmed_whole_array_pointer_escape(id))
@@ -69778,7 +70425,41 @@ void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &al
 		bool needs_post_cast_deref = !is_array(data_type);
 		string ref_type = needs_post_cast_deref ? "&" : join("(&)", type_to_array_glsl(var_type, aliased_var.self));
 
-		if (is_var_runtime_size_array(aliased_var))
+		const bool aliased_sized = is_sized_buffer_descriptor_var(aliased_var);
+		const bool base_sized = is_sized_buffer_descriptor_var(base_var);
+		if (aliased_sized)
+		{
+			auto strip_trailing_value = [](string &s) {
+				if (s.size() > 6 && s.compare(s.size() - 6, 6, ".value") == 0)
+					s.erase(s.size() - 6);
+			};
+			if (is_var_runtime_size_array(aliased_var))
+			{
+				strip_trailing_value(unqualified_name);
+				add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+				add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptorArray);
+				string elem_desc = join("spvBufferDescriptor<", get_type_address_space(var_type, aliased_var.self),
+				                        " ", type_to_glsl(get<SPIRType>(var_type.parent_type), aliased_var.self), "*>");
+				name = join("reinterpret_cast<", descriptor_storage, " ", elem_desc, "*>(&", unqualified_name, ")");
+			}
+			else if (needs_post_cast_deref)
+			{
+				if (base_sized && !get_variable_data_type(base_var).array.empty())
+					unqualified_name += "[0].value";
+				name = join("*reinterpret_cast<", type_to_glsl(var_type, aliased_var.self, false), " ",
+				            descriptor_storage, " ", ref_type, ">(", unqualified_name, ");");
+			}
+			else
+			{
+				strip_trailing_value(unqualified_name);
+				add_spv_func_and_recompile(SPVFuncImplVariableSizedDescriptor);
+				string elem_desc = join("spvBufferDescriptor<", get_type_address_space(var_type, aliased_var.self),
+				                        " ", type_to_glsl(get<SPIRType>(var_type.parent_type), aliased_var.self), "*>");
+				name = join("reinterpret_cast<", elem_desc, " ", descriptor_storage, " ", ref_type, ">(",
+				            unqualified_name, ");");
+			}
+		}
+		else if (is_var_runtime_size_array(aliased_var))
 		{
 			name = join("reinterpret_cast<",
 			            type_to_glsl(var_type, aliased_var.self, true), " ", descriptor_storage, " *>(&",
@@ -69851,6 +70532,8 @@ void CompilerMSL::analyze_argument_buffers()
 	// you will need to use the remapping from the API.
 	for (auto &id : argument_buffer_ids)
 		id = 0;
+	argument_buffer_struct_type_ids.clear();
+	argbuf_var_base_name.clear();
 
 	// Output resources, sorted by resource index & type.
 	struct Resource
@@ -69953,7 +70636,7 @@ void CompilerMSL::analyze_argument_buffers()
 			// would then reference an undeclared array.  Each need is now asked for on its own.
 			if (needs_swizzle_buffer_def && is_sampled_image_type(type))
 				set_needs_swizzle_buffer[desc_set] = true;
-			else if (buffer_requires_array_length(var_id))
+			if (buffer_requires_array_length(var_id) && !is_sized_buffer_descriptor_var(var))
 			{
 				set_needs_buffer_sizes[desc_set] = true;
 				needs_buffer_sizes = true;
@@ -70151,6 +70834,7 @@ void CompilerMSL::analyze_argument_buffers()
 		argument_buffer_ids[desc_set] = next_id;
 
 		auto &buffer_type = set<SPIRType>(type_id, OpTypeStruct);
+		argument_buffer_struct_type_ids.insert(type_id);
 
 		buffer_type.basetype = SPIRType::Struct;
 
@@ -70308,6 +70992,7 @@ void CompilerMSL::analyze_argument_buffers()
 		uint32_t member_index = 0;
 		uint32_t next_arg_buff_index = 0;
 		uint32_t prev_was_scalar_on_array_offset = 0;
+		uint32_t prev_was_scalar_on_array_slot_stride = 1;
 		for (auto &resource : resources)
 		{
 			auto &var = *resource.var;
@@ -70320,7 +71005,8 @@ void CompilerMSL::analyze_argument_buffers()
 			// member_index and next_arg_buff_index are incremented when padding members are added.
 			if (msl_options.pad_argument_buffer_resources && resource.plane == 0 && resource.overlapping_var_id == 0)
 			{
-				auto rez_bind = get_argument_buffer_resource(desc_set, next_arg_buff_index - prev_was_scalar_on_array_offset);
+				auto rez_bind = get_argument_buffer_resource(
+				    desc_set, next_arg_buff_index - prev_was_scalar_on_array_offset * prev_was_scalar_on_array_slot_stride);
 				rez_bind.count -= prev_was_scalar_on_array_offset;
 
 				while (resource.index > next_arg_buff_index)
@@ -70341,8 +71027,17 @@ void CompilerMSL::analyze_argument_buffers()
 					case SPIRType::Half:
 					case SPIRType::Float:
 					case SPIRType::Double:
-						add_argument_buffer_padding_buffer_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
+					{
+						MSLResourceBinding pad_rb = rez_bind;
+						if (is_sized_buffer_descriptor_set(desc_set) &&
+						    inline_uniform_blocks.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0 &&
+						    buffers_requiring_dynamic_offset.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0)
+						{
+							pad_rb.count = rez_bind.count * 2u;
+						}
+						add_argument_buffer_padding_buffer_type(buffer_type, member_index, next_arg_buff_index, pad_rb);
 						break;
+					}
 					case SPIRType::Image:
 						add_argument_buffer_padding_image_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
 						break;
@@ -70367,6 +71062,7 @@ void CompilerMSL::analyze_argument_buffers()
 					// After padding, retrieve the resource again. It will either be more padding, or the actual resource.
 					rez_bind = get_argument_buffer_resource(desc_set, next_arg_buff_index);
 					prev_was_scalar_on_array_offset = 0;
+					prev_was_scalar_on_array_slot_stride = 1;
 				}
 
 				uint32_t count = rez_bind.count;
@@ -70500,7 +71196,10 @@ void CompilerMSL::analyze_argument_buffers()
 					}
 					else if (type.array.empty())
 					{
-						set_qualified_name(var.self, join("(*", to_name(buffer_variable_id), ".", mbr_name, ")"));
+						const bool is_sized = is_sized_buffer_descriptor_var(var);
+						set_qualified_name(var.self,
+						                   join("(*", to_name(buffer_variable_id), ".", mbr_name,
+						                        is_sized ? ".value)" : ")"));
 						uint32_t ac = entry_descriptor_access_counts[var.self];
 						bool in_lp = entry_descriptor_in_loop.count(var.self) != 0;
 						if (!entry_blocks_hoist && type.basetype == SPIRType::Struct &&

@@ -790,7 +790,8 @@ protected:
 	virtual void emit_return_value_side_assignment(uint32_t)
 	{
 	}
-	bool should_dereference(uint32_t id);
+
+	virtual bool should_dereference(uint32_t id);
 	bool should_dereference_caller_param(uint32_t id);
 	bool should_forward(uint32_t id) const;
 	bool should_suppress_usage_tracking(uint32_t id) const;
@@ -935,7 +936,7 @@ protected:
 	std::string to_unpacked_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_row_major_matrix_expression(uint32_t id);
 	std::string to_enclosed_unpacked_expression(uint32_t id, bool register_expression_read = true);
-	std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true);
+	virtual std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true);
 	virtual std::string to_pointer_expression(uint32_t id, bool register_expression_read = true);
 	virtual std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_extract_component_expression(uint32_t id, uint32_t index);

@@ -745,6 +745,7 @@ struct CLIArguments
 	uint32_t force_recompile_max_debug_iterations = 3;
 	SmallVector<uint32_t> msl_discrete_descriptor_sets;
 	SmallVector<uint32_t> msl_device_argument_buffers;
+	SmallVector<uint32_t> msl_argument_buffer_sized_buffer_descriptors;
 	SmallVector<pair<uint32_t, uint32_t>> msl_dynamic_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_inline_uniform_blocks;
 	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
@@ -955,6 +956,8 @@ static void print_help_msl()
 	                "\t\tCan be used multiple times for each descriptor set in question.\n"
 	                "\t[--msl-device-argument-buffer <descriptor set index>]:\n\t\tUse device address space to hold indirect argument buffers instead of constant.\n"
 	                "\t\tComes up when trying to support argument buffers which are larger than 64 KiB.\n"
+	                "\t[--msl-argument-buffer-sized-buffer-descriptors <descriptor set index>]:\n\t\tRepresent UBO/SSBO descriptors in the given argument buffer set as 16-byte spvBufferDescriptor entries carrying inline byte length.\n"
+	                "\t\tCan be used multiple times for each descriptor set in question.\n"
 	                "\t[--msl-multiview]:\n\t\tEnable SPV_KHR_multiview emulation.\n"
 	                "\t[--msl-multiview-no-layered-rendering]:\n\t\tDon't set [[render_target_array_index]] in multiview shaders.\n"
 	                "\t\tUseful for devices which don't support layered rendering. Only effective when --msl-multiview is enabled.\n"
@@ -1450,6 +1453,8 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			msl_comp->add_discrete_descriptor_set(v);
 		for (auto &v : args.msl_device_argument_buffers)
 			msl_comp->set_argument_buffer_device_address_space(v, true);
+		for (auto &v : args.msl_argument_buffer_sized_buffer_descriptors)
+			msl_comp->set_argument_buffer_sized_buffer_descriptors(v, true);
 		uint32_t i = 0;
 		for (auto &v : args.msl_dynamic_buffers)
 			msl_comp->add_dynamic_buffer(v.first, v.second, i++);
@@ -1912,6 +1917,8 @@ static int main_inner(int argc, char *argv[])
 	        [&args](CLIParser &parser) { args.msl_discrete_descriptor_sets.push_back(parser.next_uint()); });
 	cbs.add("--msl-device-argument-buffer",
 	        [&args](CLIParser &parser) { args.msl_device_argument_buffers.push_back(parser.next_uint()); });
+	cbs.add("--msl-argument-buffer-sized-buffer-descriptors",
+	        [&args](CLIParser &parser) { args.msl_argument_buffer_sized_buffer_descriptors.push_back(parser.next_uint()); });
 	cbs.add("--msl-texture-buffer-native", [&args](CLIParser &) { args.msl_texture_buffer_native = true; });
 	cbs.add("--msl-framebuffer-fetch", [&args](CLIParser &) { args.msl_framebuffer_fetch = true; });
 	cbs.add("--msl-subpass-input-color-attachment", [&args](CLIParser &parser) {

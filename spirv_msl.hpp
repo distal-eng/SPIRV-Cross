@@ -1386,6 +1386,11 @@ public:
 	// constant. Opt-in to this behavior here on a per set basis.
 	void set_argument_buffer_device_address_space(uint32_t desc_set, bool device_storage);
 
+	// Opt-in on a per descriptor-set basis to represent uniform/storage buffer descriptors inside the
+	// argument buffer struct as 16-byte `spvBufferDescriptor<AS T*>` ({ AS T* value; uint length; })
+	// entries carrying their byte length inline, leaving other sets in
+	// mixed pipelines on classic 8-byte pointer + spvBufferSizeConstants layout.
+	void set_argument_buffer_sized_buffer_descriptors(uint32_t desc_set, bool enable);
 	// Query after compilation is done. This allows you to check if an input location was used by the shader.
 	bool is_msl_shader_input_used(uint32_t location);
 
@@ -1630,6 +1635,8 @@ protected:
 		SPVFuncImplVariableDescriptor,
 		SPVFuncImplVariableSizedDescriptor,
 		SPVFuncImplVariableDescriptorArray,
+		SPVFuncImplVariableSizedDescriptorArray,
+		SPVFuncImplArrayLength,
 		SPVFuncImplPaddedStd140,
 		SPVFuncImplPaddedArrayElement,
 		SPVFuncImplTailTrimmedArray,
@@ -3761,11 +3768,21 @@ protected:
 	uint32_t argument_buffer_discrete_mask = 0;
 	uint32_t argument_buffer_device_storage_mask = 0;
 	uint32_t argument_buffer_sized_buffer_mask = 0;
+	std::unordered_set<uint32_t> argument_buffer_struct_type_ids;
 	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
+	static constexpr uint32_t kMixedArgbufAddrSpace = ~0u;
+	std::unordered_map<uint32_t, uint32_t> sized_buffer_array_callee_param_set;
 	std::unordered_set<uint32_t> constexpr_sampler_callee_params;
 
 	bool is_sized_buffer_descriptor_set(uint32_t desc_set) const;
 	bool is_sized_buffer_descriptor_var(const SPIRVariable &var) const;
+	bool is_whole_array_sized_buffer_param(const SPIRFunction::Parameter &arg) const;
+	bool is_sized_buffer_array_elem_expr(uint32_t id, bool &out_is_runtime) const;
+	bool is_fixed_sized_buffer_array_elem_expr(uint32_t id) const;
+	void propagate_sized_buffer_array_length_to_callers();
+	void analyze_sized_buffer_array_callee_params();
+	bool should_dereference(uint32_t id) override;
+	std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true) override;
 
 	void emit_argument_buffer_aliased_descriptor(const SPIRVariable &aliased_var,
 	                                             const SPIRVariable &base_var);
