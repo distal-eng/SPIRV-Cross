@@ -13101,8 +13101,9 @@ void CompilerGLSL::flush_variable_declaration(uint32_t id)
 		string initializer;
 		if (options.force_zero_initialized_variables &&
 		    (var->storage == StorageClassFunction || var->storage == StorageClassGeneric ||
-		     var->storage == StorageClassPrivate) &&
-		    !var->initializer && type_can_zero_initialize(get_variable_data_type(*var)))
+		     var->storage == StorageClassPrivate || var->storage == StorageClassRayPayloadKHR ||
+		     var->storage == StorageClassCallableDataKHR) &&
+		    !var->initializer && variable_can_zero_initialize(*var))
 		{
 			initializer = join(" = ", variable_zero_initializer_expression(*var));
 		}
@@ -17876,7 +17877,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			rhs = join(type_to_glsl(type), "(", to_expression(ops[2]), ")");
 		}
-		emit_op(result_type, id, rhs, true);
+		emit_op(result_type, id, rhs, should_forward(ops[2]));
+		inherit_expression_dependencies(id, ops[2]);
 		break;
 	}
 
@@ -19553,10 +19555,14 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 
 			var.deferred_declaration = false;
 		}
-		else if (var.storage == StorageClassPrivate)
+		else if ((var.storage == StorageClassPrivate && !variable_has_analyzed_private_scope(var)) ||
+		         var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassCallableDataKHR)
 		{
 			// These variables will not have had their CFG usage analyzed, so move it to the entry block.
 			// Comes from MSL which can push global variables as local variables in main function.
+			// Ray tracing payload and callable data variables are localized the same way in MSL
+			// (thread-local storage handed to the callee stage through the dispatch context), and
+			// may be accessed only inside branches, so they need the same entry-block declaration.
 			// We could just declare them right now, but we would miss out on an important initialization case which is
 			// LUT declaration in MSL.
 			// If we don't declare the variable when it is assigned we're forced to go through a helper function
@@ -19640,6 +19646,21 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 		auto &var = get<SPIRVariable>(v);
 		var.deferred_declaration = false;
 	}
+}
+
+void CompilerGLSL::emit_ignore_intersection()
+{
+	statement("ignoreIntersectionEXT;");
+}
+
+void CompilerGLSL::emit_terminate_ray()
+{
+	statement("terminateRayEXT;");
+}
+
+bool CompilerGLSL::emit_entry_point_return()
+{
+	return false;
 }
 
 void CompilerGLSL::emit_fixup()
@@ -21060,6 +21081,13 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 				}
 			}
 		}
+		else if (processing_entry_point && emit_entry_point_return())
+		{
+			// A backend replaced the plain return (e.g. MSL any-hit/intersection
+			// entry points return an accept/distance result). It must emit a
+			// return even where the fall-off-the-end elision below would apply,
+			// because those entry points have non-void return types.
+		}
 		else if (!cfg.node_terminates_control_flow_in_sub_graph(current_function->entry_block, block.self) ||
 		         block.loop_dominator != BlockID(SPIRBlock::NoDominator))
 		{
@@ -21127,11 +21155,11 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 	}
 
 	case SPIRBlock::IgnoreIntersection:
-		statement("ignoreIntersectionEXT;");
+		emit_ignore_intersection();
 		break;
 
 	case SPIRBlock::TerminateRay:
-		statement("terminateRayEXT;");
+		emit_terminate_ray();
 		break;
 
 	case SPIRBlock::EmitMeshTasks:

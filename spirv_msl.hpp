@@ -701,6 +701,140 @@ public:
 		// Requires MSL 3.2 or above, and has no effect with earlier MSL versions.
 		bool use_fast_math_pragmas = false;
 
+		// Lower OpTraceRayKHR through Metal intersection function
+		// buffers (MSL 4.0) so any-hit/intersection stages can run during
+		// traversal, selected by SBT-embedded function handles. Must be set
+		// identically for every stage of a ray tracing pipeline: it changes the
+		// spvTravPayload struct that travels through the intersector.
+		bool rt_intersection_function_buffer = false;
+
+		// Byte capacity reserved in the traversal payload for the
+		// app's ray payload when rt_intersection_function_buffer is enabled.
+		// Must match across all stages of a pipeline (frozen per-pipeline ABI).
+		uint32_t rt_max_ray_payload_size = 64;
+
+		// Constant-folded plain fast path. Non-zero enables it:
+		// an OpTraceRayKHR whose ray-flags operand is a non-specialization
+		// constant containing every bit of this mask provably never runs a
+		// traversal-time function, so it is lowered with the plain intersector
+		// and no ray_data traversal payload (a large AGX throughput win — the
+		// payload combined with the closest-hit/miss table dispatch in one
+		// function is the dominant ifb-path cost). The pipeline sets the mask
+		// from its stage list: OpaqueKHR (0x1) if it has any-hit stages,
+		// SkipAABBsKHR (0x200) if it has intersection stages. Must be set
+		// identically for every stage of a pipeline.
+		uint32_t rt_plain_trace_flags_mask = 0;
+
+		// SPIR-V ray-flag bits applied to every OpTraceRayKHR's
+		// TRAVERSAL configuration (SkipTrianglesKHR/SkipAABBsKHR from the
+		// pipeline's VK_PIPELINE_CREATE_RAY_TRACING_SKIP_*_BIT_KHR create flags).
+		// They steer the intersector and the plain-fold provability check only;
+		// IncomingRayFlagsKHR reads back the plain trace operand WITHOUT these
+		// bits (the operand is what the spec exposes). Must be set identically
+		// for every stage of a pipeline.
+		uint32_t rt_pipeline_trace_flags = 0;
+
+		// The pipeline contains intersection stages. A hit group
+		// with BOTH an any-hit and an intersection shader legally serves both
+		// triangle geometry (any-hit runs) and AABB geometry (intersection
+		// runs), but a Metal function-buffer entry holds ONE handle of ONE
+		// kind, and a kind mismatch is undefined (observed: wrong results or a
+		// GPU page fault). So when
+		// set, hit records carry two handle banks (+16 bbox-kind, +24
+		// triangle-kind) and OpTraceRayKHR lowers to a dual-pass traversal:
+		// triangles first (bounding boxes culled, bank +24), then procedural
+		// (triangles forced opaque + culled, bank +16, tmax clamped to the
+		// triangle winner). Must be set identically for every stage.
+		bool rt_procedural_hit_groups = false;
+
+		// Guard every dispatch THROUGH AN SBT RECORD on the record being
+		// non-null, i.e. emit spvRecLive() and AND it into each such call site.
+		//
+		// A shader-binding-table record of all zeroes is a NULL SHADER and nothing must
+		// run for it. The registry makes that legal unless the pipeline opts out:
+		// VUID-vkCmdTraceRaysKHR-flags-03511 .. -03514 require the accessed miss /
+		// any-hit / closest-hit / intersection entry to be non-zero ONLY when the
+		// pipeline carries the matching VK_PIPELINE_CREATE_RAY_TRACING_NO_NULL_*_
+		// SHADERS_BIT_KHR. This fork's handle is {kind, fnIndex[3], pad[4]} with
+		// 0xFFFFFFFF for "unused", so testing the sentinel ALONE reads a zeroed record
+		// as "call visible function slot 0", which can dispatch an unintended shader
+		// or cause infinite recursion.
+		//
+		// Diagnostic toggle: when false, spvRecLive() is emitted as `return true;`.
+		// Must remain true in production and be set identically for every stage
+		// of a pipeline, and it is part of the shader-cache key for that reason.
+		bool rt_null_record_guard = true;
+
+		// Whether the trace helper saves the
+		// CALLER's current-ray block on entry and restores it before returning.
+		//
+		// spvTraceRay / spvTraceRayPlain open by copying the dispatch context's current-ray and
+		// current-hit fields into locals, and put them back at every exit, so that a NESTED trace
+		// issued from a closest-hit or miss stage is transparent to that stage's builtins. In a
+		// RAY-GENERATION stage there is no caller ray state to protect: no raygen builtin reads
+		// any saved field, the scheduler never initialises them, and every trace re-points
+		// `ctx.payload` and `ctx.hitAttributes` before it dispatches anything. The block is
+		// therefore dead weight in a raygen — and it is not free weight, because state kept live
+		// across Metal's intersect() is what this design pays for.
+		//
+		// SkipRaygen (the default) emits caller-ray save/restore in every stage except ray
+		// generation, avoiding unnecessary live register state across Metal's intersect().
+		// Always emits save/restore in all stages; Never omits it in all stages (unsafe for
+		// recursive traces; intended strictly for diagnostic comparison).
+		//
+		// Must be set identically for every stage of a pipeline, and it is part of the
+		// shader-cache key for that reason.
+		//
+		// ⚠ THE UNDERLYING TYPE IS uint8_t ON PURPOSE, AND IT IS ABOUT PADDING, NOT SIZE. This
+		// member sits among the trailing bools of a struct MoltenVK compares with memcmp over its
+		// whole extent (mvk::SPIRVToMSLConversionOptions::matches(), SPIRVToMSLConverter.cpp:51)
+		// to decide whether a cached conversion may be reused. A 4-byte-aligned member here forces
+		// 3 bytes of padding in front of itself, and memcmp compares padding bytes like any other.
+		// Those bytes are deterministic today only because the constructor memsets mslOptions to
+		// zero before assigning a value-initialised temporary over it — one line, in one place,
+		// keeping a memcmp honest. A byte-sized underlying type needs no padding and removes that
+		// dependence; the three enumerators need one byte.
+		//
+		// MEASURED on this header, both halves separately (a sizeof probe, and a cereal probe
+		// built the way mvkValidateCerealArchiveSize() is — mvk::countbuf + BinaryOutputArchive —
+		// driving the driver's own serialize definitions):
+		//
+		//                                       uint32_t              uint8_t
+		//   sizeof CompilerMSL::Options         224                   220
+		//   archived bytes for this member        4                     1
+		//   real padding of CompilerMSL::Options 13                    12
+		//   ... of SPIRVToMSLConversionOptions   70                    73  (sizeof stays 344)
+		//   ... of SPIRVToMSLConversionConfiguration 191               194  (sizeof stays 528)
+		//
+		// The two containers do NOT shrink — they are 8-aligned and absorb the 4 bytes — so their
+		// padding constants go UP by 3 while the inner one goes DOWN by 1. Those three constants
+		// live in MVKPipeline.mm's mvkValidateCerealArchiveSize() calls and the driver refuses
+		// nothing if they are wrong, it prints [MVK-BUILD-ERROR] with the true numbers.
+		enum class RTTraceCtxSave : uint8_t
+		{
+			SkipRaygen = 0,
+			Always = 1,
+			Never = 2,
+		};
+		RTTraceCtxSave rt_trace_ctx_save = RTTraceCtxSave::SkipRaygen;
+
+		// Byte capacity reserved in the
+		// traversal payload for the COMMITTED HIT ATTRIBUTES when
+		// rt_intersection_function_buffer is enabled — the `uchar hitAttributes[M]` field of
+		// `ray_data spvTravPayload`. The emitter clamps it to [8, 32] and rounds it up to a
+		// multiple of 8, so this field's exact value never produces an illegal layout; 32 is
+		// the advertised maxRayHitAttributeSize and the value to use when the size is unknown.
+		//
+		// Traversal payload size directly affects Apple Silicon ray-tracing throughput, so
+		// callers should pass the smallest hit-attribute byte capacity required by the pipeline.
+		//
+		// A `uint8_t` because 32 fits in one and a wider type would drag alignment padding into
+		// a struct MoltenVK compares with memcmp over its whole extent
+		// (mvk::SPIRVToMSLConversionOptions::matches) — the same reason RTTraceCtxSave above is
+		// byte-sized. Archived with the rest of these options, so a shader-cache entry made at
+		// one capacity can never be served to a pipeline that asked for another. Must be set
+		// identically for every stage of a pipeline (frozen per-pipeline ABI).
+		uint8_t rt_max_hit_attribute_size = 32;
 
 		// Enables fragment shader PerVertexKHR stage inputs lowered via Metal 4 vertex_value<T> (requires MSL 4.0+).
 		bool enable_per_vertex_inputs = false;
@@ -760,6 +894,20 @@ public:
 		msl_options = opts;
 	}
 
+	// Embedded any-hit for procedural hit groups.
+	// Metal intersection functions cannot call traversal-time functions through tables,
+	// so the pair is compiled separately and AIR-inlined via MTLLinkedFunctions
+	// .privateFunctions. Non-empty on an AnyHitKHR module: emit a [[visible]] bool
+	// function with the fixed embedded signature instead of an [[intersection(triangle…)]]
+	// entry point (the function is named through the normal entry-point rename; this
+	// name must match it). Non-empty on an IntersectionKHR module: declare the named
+	// function extern and have spvReportIntersection call it before committing.
+	// Not part of Options: a std::string member would break the byte-wise Options
+	// comparison callers rely on.
+	void set_rt_embedded_any_hit_name(std::string name)
+	{
+		rt_embedded_any_hit_name = std::move(name);
+	}
 	// Provide feedback to calling API to allow runtime to disable pipeline
 	// rasterization if vertex shader requires rasterization to be disabled.
 	bool get_is_rasterization_disabled() const
@@ -892,6 +1040,9 @@ public:
 	// an offset taken from the dynamic offset buffer.
 	void add_dynamic_buffer(uint32_t desc_set, uint32_t binding, uint32_t index);
 
+	// Returns true after compile() iff any added dynamic-offset buffer binding
+	// corresponds to an active, non-hidden resource variable in this entry point.
+	bool has_active_dynamic_buffer() const;
 	// desc_set and binding are the SPIR-V descriptor set and binding of a buffer resource
 	// in this shader. This function marks that resource as an inline uniform block
 	// (VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK_EXT). This function only has any effect if argument buffers
@@ -1136,6 +1287,10 @@ protected:
 		// Emitted BEFORE the RT helpers below (std::set order is enum order) —
 		// spvTraceRay derives its Metal structure from the Vulkan AS address through it.
 		SPVFuncImplAccelerationStructureFromAddress,
+		SPVFuncImplRaySchedulerParams,
+		SPVFuncImplRayTravPayload,
+		SPVFuncImplRayDispatchContext,
+		SPVFuncImplRayTraceRayPlainFold,
 		SPVFuncImplGetVertexValue,
 		SPVFuncImplSanitizeInfPositionW,
 	};
@@ -1197,6 +1352,9 @@ protected:
 	std::string allocate_synthesized_struct_member_name(uint32_t struct_type_id, uint32_t mbr_idx,
 	                                                    const std::string &raw_candidate, bool is_builtin = false,
 	                                                    bool is_interface_struct = false);
+	void emit_ignore_intersection() override;
+	void emit_terminate_ray() override;
+	bool emit_entry_point_return() override;
 	void emit_prologue_pointer_ref(const std::string &addr_space, const SPIRType &type, uint32_t var_id,
 	                               const std::string &ptr_expr);
 	std::string to_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
@@ -1499,6 +1657,14 @@ protected:
 	// a query reached through an access chain this compiler cannot rewrite; both throw a
 	// structured error naming the shape, never emit a table read of the wrong TLAS.
 	bool uses_ray_query_record_offset = false;
+
+	// Set during preprocessing when an OpRayQueryInitializeKHR is
+	// REACHABLE FROM THE ENTRY POINT. It only matters for the two stages that become
+	// Metal intersection functions (any-hit, intersection), where Metal forbids every
+	// traversal builtin -- both intersection_query and intersector<>, through the whole
+	// static call graph, for any tag set, after DCE. Reachability is the faithful predicate
+	// because the prohibition is per-call-graph and not per-module.
+	bool uses_ray_query_init = false;
 	std::unordered_set<uint32_t> declared_ray_query_tlas_shadows;
 	std::string ray_query_tlas_shadow(uint32_t query_ptr_id, const char *op);
 	bool ray_query_param_needs_shadow(const SPIRFunction::Parameter &arg) const;
@@ -1671,7 +1837,24 @@ protected:
 
 	void emit_custom_templates();
 	void emit_custom_functions();
+	void emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool software = false,
+	                            bool force_tier1_skip_chit = false);
+	void emit_rt_execute_callable_func(bool monolithic_stage);
 	const char *rt_preamble_inline_attr(bool mark_unused) const;
+	bool rt_trace_ray_is_plain_folded(const uint32_t *ops) const;
+	void analyze_rt_trace_slots(const SPIRFunction &func, bool &needs_trav_payload, bool &needs_local_hit_attrs) const;
+	bool rt_entry_point_invokes_trace() const;
+	const char *rt_sampler_records_base_expr(bool preload_leaf) const;
+	// THE ONE PREDICATE behind the trace helper's caller-ray-state save and
+	// every one of its restores, so the hardware and software flavours cannot drift apart. A
+	// field saved under one answer and restored under another is a recursion bug no gate sees.
+	bool rt_trace_saves_caller_ray_state() const;
+	// The two VARIABLE-LENGTH ray_data fields of spvTravPayload,
+	// each read from one place so the struct definition, every copy bound and every emitted
+	// comment cannot drift apart. Both round and clamp, so no option value can produce an
+	// illegal layout.
+	uint32_t rt_trav_payload_bytes() const;
+	uint32_t rt_trav_hit_attribute_bytes() const;
 	void emit_resources();
 	void emit_specialization_constants_and_structs();
 	void emit_interface_block(uint32_t ib_var_id);
@@ -1690,6 +1873,7 @@ protected:
 	std::string entry_point_arg_stage_in();
 	void entry_point_args_builtin(std::string &args);
 	void entry_point_args_discrete_descriptors(std::string &args);
+	void register_argument_buffer_runtime_array(SPIRVariable &var);
 	std::string append_member_name(const std::string &qualifier, const SPIRType &type, uint32_t index);
 	std::string ensure_valid_name(std::string name, std::string pfx);
 	std::string to_sampler_expression(uint32_t id);
@@ -1699,6 +1883,13 @@ protected:
 	bool is_intersection_query() const;
 	bool is_ray_tracing_stage() const;
 	bool is_intersection_function_stage() const;
+	bool is_rt_embedded_any_hit_stage() const;
+	static const char *rt_embedded_any_hit_params();
+	void emit_ray_tracing_stage_prologue();
+	void emit_intersection_function_stage_prologue();
+	bool rt_var_in_entry_point(uint32_t var_id) const;
+	uint32_t get_hit_attribute_variable_id() const;
+	void emit_trace_ray_khr(const uint32_t *ops);
 	bool is_direct_input_builtin(BuiltIn builtin);
 	std::string builtin_qualifier(BuiltIn builtin);
 	std::string builtin_type_decl(BuiltIn builtin, uint32_t id = 0);
@@ -1939,6 +2130,7 @@ protected:
 	std::string convert_to_f32(const std::string &expr, uint32_t components);
 
 	Options msl_options;
+	std::string rt_embedded_any_hit_name;
 	std::set<SPVFuncImpl> spv_function_implementations;
 	// Must be ordered to ensure declarations are in a specific order.
 	std::map<LocationComponentPair, MSLShaderInterfaceVariable> inputs_by_location;
@@ -2130,6 +2322,9 @@ protected:
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
+	// A ray-tracing stage-control op (`op`) must be emitted in the entry point.
+	// Throws when the function being emitted is a helper; returns otherwise.
+	void rt_stage_control_require_entry(const char *op) const;
 	std::unordered_map<uint32_t, std::string> cached_argbuf_orig_exprs;
 	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
@@ -2138,7 +2333,9 @@ protected:
 	                              const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs = nullptr) const;
 	std::unordered_set<uint32_t> batch_owned_forced_temporaries;
 	bool is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const;
+	void flush_rt_call_state();
 	std::vector<uint32_t> rt_mutable_load_dependees;
+	bool rt_function_reads_only_immutable(uint32_t func_id, std::unordered_set<uint32_t> &visiting);
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
 	struct Vector16BProof
 	{

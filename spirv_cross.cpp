@@ -2585,7 +2585,10 @@ void Compiler::parse_fixup()
 			auto &var = id.get<SPIRVariable>();
 			if (var.storage == StorageClassPrivate || var.storage == StorageClassWorkgroup ||
 			    var.storage == StorageClassTaskPayloadWorkgroupEXT ||
-			    var.storage == StorageClassOutput)
+			    var.storage == StorageClassOutput ||
+			    var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassIncomingRayPayloadKHR ||
+			    var.storage == StorageClassCallableDataKHR || var.storage == StorageClassIncomingCallableDataKHR ||
+			    var.storage == StorageClassHitAttributeKHR)
 			{
 				global_variables.push_back(var.self);
 			}
@@ -5120,6 +5123,26 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 			// which is then copied to in full to the real argument.
 
 			// Might try to copy a Phi variable here.
+			notify_variable_access(args[i], current_block->self);
+		}
+		break;
+	}
+
+	case OpTraceRayKHR:
+	case OpExecuteCallableKHR:
+	{
+		// These behave like function calls into the SBT-selected stage: every operand
+		// is read, and the payload/callable-data variable (the last operand) is both
+		// read and written by the callee. Without this, a payload only accessed inside
+		// branches never gets its declaration hoisted to a dominating block.
+		for (uint32_t i = 0; i < length; i++)
+		{
+			auto *var = compiler.maybe_get_backing_variable(args[i]);
+			if (var)
+			{
+				accessed_variables_to_block[var->self].insert(current_block->self);
+				partial_write_variables_to_block[var->self].insert(current_block->self);
+			}
 			notify_variable_access(args[i], current_block->self);
 		}
 		break;

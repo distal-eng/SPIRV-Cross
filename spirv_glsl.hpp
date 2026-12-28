@@ -475,6 +475,13 @@ protected:
 	                                         bool inside_struct_scope = false);
 	virtual std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector);
 	virtual void emit_fixup();
+	// MSL hooks: MSL lowers any-hit/intersection stages to Metal
+	// intersection functions with non-void returns, so the ray tracing block
+	// terminators and the entry point's plain returns are overridable.
+	// emit_entry_point_return() returns true if it emitted the return itself.
+	virtual void emit_ignore_intersection();
+	virtual void emit_terminate_ray();
+	virtual bool emit_entry_point_return();
 	virtual std::string variable_decl(const SPIRType &type, const std::string &name, uint32_t id = 0);
 	virtual bool variable_decl_is_remapped_storage(const SPIRVariable &var, StorageClass storage) const;
 	virtual std::string to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_t id);

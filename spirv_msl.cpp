@@ -158,6 +158,15 @@ void CompilerMSL::add_dynamic_buffer(uint32_t desc_set, uint32_t binding, uint32
 	buffers_requiring_dynamic_offset[pair] = { index, 0, "" };
 }
 
+bool CompilerMSL::has_active_dynamic_buffer() const
+{
+	for (const auto &kv : buffers_requiring_dynamic_offset)
+	{
+		if (kv.second.var_id != 0)
+			return true;
+	}
+	return false;
+}
 void CompilerMSL::add_inline_uniform_block(uint32_t desc_set, uint32_t binding)
 {
 	SetBindingPair pair = { desc_set, binding };
@@ -1542,8 +1551,337 @@ void CompilerMSL::emit_prologue_pointer_ref(const string &addr_space, const SPIR
 		          " = *reinterpret_cast<", qual_elem, " (*)", arr_sz, ">(", ptr_expr, ");");
 	}
 }
+
+// Ray tracing stage prologue: everything the stage needs — descriptor set
+// argument buffers, push constants, builtins, payload/hit-attribute views —
+// is derived from the dispatch context parameter so that every stage shares
+// the one visible-function-table signature.
+void CompilerMSL::emit_ray_tracing_stage_prologue()
+{
+	// 64-bit-atomics emulation lock table: alias the context field under the implicit
+	// variable's name, so every scope — including helper functions, which receive the
+	// variable as a by-value parameter — resolves it exactly like the non-RT stages'
+	// API-bound argument.
+	if (dynamic_offsets_buffer_id != 0 && has_active_dynamic_buffer())
+	{
+		add_resource_name(dynamic_offsets_buffer_id);
+		statement("constant uint* const ", to_name(dynamic_offsets_buffer_id),
+		          " = reinterpret_cast<constant uint*>(reinterpret_cast<device const spvSchedulerParams*>(spvCtx.schedulerParams)->dynamicOffsets);");
+	}
+
+	// Descriptor set argument buffers, from their context base addresses.
+	for (uint32_t i = 0; i < kMaxArgumentBuffers; i++)
+	{
+		uint32_t id = argument_buffer_ids[i];
+		if (id == 0)
+			continue;
+		add_resource_name(id);
+		auto &var = get<SPIRVariable>(id);
+		auto &type = get_variable_data_type(var);
+		statement(get_variable_address_space(var), " auto& ", to_name(id), " = *reinterpret_cast<",
+		          get_variable_address_space(var), " ", type_to_glsl(type), "*>(spvCtx.descriptorSets[", i, "]);");
+	}
+
+	// Push constants.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		if (var.storage != StorageClassPushConstant || is_hidden_variable(var))
+			return;
+		add_resource_name(var_id);
+		auto &type = get_variable_data_type(var);
+		statement("const device ", type_to_glsl(type), "& ", to_name(var_id),
+		          " = *reinterpret_cast<const device ", type_to_glsl(type), "*>(spvCtx.pushConstants);");
+	});
+
+	// Ray tracing builtins, as locals initialized from the context. Unconditional
+	// emission of unused builtins is avoided by checking variable presence only.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		if (var.storage != StorageClassInput || !has_decoration(var_id, DecorationBuiltIn))
+			return;
+		auto builtin = BuiltIn(get_decoration(var_id, DecorationBuiltIn));
+		const char *ctx_field = nullptr;
+		switch (builtin)
+		{
+		case BuiltInLaunchIdKHR:            ctx_field = "launchId";            break;
+		case BuiltInLaunchSizeKHR:          ctx_field = "launchSize";          break;
+		case BuiltInWorldRayOriginKHR:      ctx_field = "worldRayOrigin";      break;
+		case BuiltInWorldRayDirectionKHR:   ctx_field = "worldRayDirection";   break;
+		case BuiltInObjectRayOriginKHR:     ctx_field = "objectRayOrigin";     break;
+		case BuiltInObjectRayDirectionKHR:  ctx_field = "objectRayDirection";  break;
+		case BuiltInRayTminKHR:             ctx_field = "rayTMin";             break;
+		case BuiltInRayTmaxKHR:             ctx_field = "rayTMax";             break;
+		case BuiltInInstanceCustomIndexKHR: ctx_field = "instanceCustomIndex"; break;
+		case BuiltInInstanceId:             ctx_field = "instanceId";          break;
+		case BuiltInPrimitiveId:            ctx_field = "primitiveId";         break;
+		case BuiltInRayGeometryIndexKHR:    ctx_field = "geometryIndex";       break;
+		case BuiltInHitKindKHR:             ctx_field = "hitKind";             break;
+		case BuiltInIncomingRayFlagsKHR:    ctx_field = "incomingRayFlags";    break;
+		case BuiltInCullMaskKHR:            ctx_field = "cullMask";            break;
+		case BuiltInObjectToWorldKHR:       ctx_field = "objectToWorld";       break;
+		case BuiltInWorldToObjectKHR:       ctx_field = "worldToObject";       break;
+		case BuiltInSubgroupLocalInvocationId:
+		case BuiltInSubgroupSize:
+		{
+			// DXR allows wave intrinsics in ray-tracing stages with
+			// explicitly weak guarantees (repacking permitted at any point), and vkd3d
+			// forwards WaveGetLaneIndex()/WaveGetLaneCount() into RT-stage SPIR-V
+			// unconditionally — shaders commonly salt per-ray RNG with the lane index in
+			// closest-hit shaders. These stages run as visible functions inside the
+			// scheduler kernel's thread, where SIMD-group ops are legal, so the lane id
+			// lowers to the index among currently-active lanes (implementation-defined
+			// but unique per active lane — conformant under the weak RT-stage contract)
+			// and the size to Apple's fixed 32-wide SIMD-group.
+			auto &sg_type = get_variable_data_type(var);
+			statement("const ", type_to_glsl(sg_type), " ", to_expression(var_id), " = ",
+			          builtin == BuiltInSubgroupSize ? "32u" : "simd_prefix_exclusive_sum(1u)", ";");
+			return;
+		}
+		default:
+			return;
+		}
+		auto &type = get_variable_data_type(var);
+		statement("const ", type_to_glsl(type), " ", to_expression(var_id), " = ",
+		          type_to_glsl(type), "(spvCtx.", ctx_field, ");");
+	});
+
+	// Payload, hit attribute, and callable data views over the context pointers.
+	//
+	// A traversal-time stage's HitAttributeKHR variable is a LOCAL here, not a
+	// view over ctx.hitAttributes — exactly as it is on the intersection-function path, where
+	// spvReportIntersection snapshots it into the traversal payload only when a report is
+	// ACCEPTED (emit_intersection_function_stage_prologue's spvAttrStorage).
+	//
+	// ⚠ MEASURED, not anticipated. Aliased to the context, an intersection stage's writes land
+	// in the committed attributes before OpReportIntersectionKHR has judged the report, so a
+	// rejected report still overwrote the winning one (for example, a procedural sphere reporting
+	// an entry hit followed by a range-rejected exit hit clobbered the committed hit attributes).
+	// The report
+	// helper's own save/restore cannot fix it — by the time it runs, the bytes are already gone.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		const char *ctx_ptr = nullptr;
+		switch (var.storage)
+		{
+		case StorageClassIncomingRayPayloadKHR:   ctx_ptr = "payload";       break;
+		case StorageClassHitAttributeKHR:
+			ctx_ptr = "hitAttributes";
+			break;
+		case StorageClassIncomingCallableDataKHR: ctx_ptr = "callableData";  break;
+		case StorageClassShaderRecordBufferKHR:
+		{
+			add_resource_name(var_id);
+			auto &type = get_variable_data_type(var);
+			emit_prologue_pointer_ref(get_variable_address_space(var), type, var_id, "spvCtx.shaderRecord");
+			return;
+		}
+		default:
+			return;
+		}
+		add_resource_name(var_id);
+		auto &type = get_variable_data_type(var);
+		emit_prologue_pointer_ref("thread", type, var_id, join("spvCtx.", ctx_ptr));
+	});
+}
+
+// Any-hit/intersection stage prologue: these stages execute during traversal as
+// Metal intersection functions, so builtins arrive as entry parameters and
+// everything else (descriptor sets, push constants, the app ray payload, launch
+// ids, the shader record) is reached through the ray_data traversal payload.
+void CompilerMSL::emit_intersection_function_stage_prologue()
+{
+	bool is_isect = get_execution_model() == ExecutionModelIntersectionKHR;
+	// Embedded any-hit (procedural hit groups): same prologue family, but builtins
+	// arrive through the frozen embedded parameter list — the reported hit kind and
+	// candidate t come from OpReportIntersectionKHR's operands, hit attributes from
+	// the intersection stage's candidate attribute bytes, and the object-space
+	// builtins are forwarded from the intersection function's own parameters.
+	bool is_embedded_ah = is_rt_embedded_any_hit_stage();
+
+	// A candidate visited AFTER an OpTerminateRayKHR must not run its any-hit body
+	// ("Terminates the invocation that executes it, stops the ray traversal, accepts the
+	// current hit", SPV_KHR_ray_tracing). Metal has no per-candidate traversal stop, so the
+	// terminate flags the traversal payload and every later candidate rejects itself: the
+	// procedural path already checks trav.terminated first inside spvReportIntersection, but
+	// the canonical triangle any-hit entry is called by Metal directly and had no such check,
+	// so a farther non-opaque triangle visited before a nearer one could still accept after a
+	// terminate. This is emitted as the first statement of the triangle any-hit entry.
+	if (!is_isect && !is_embedded_ah)
+		statement("if (spvTrav.terminated != 0u) return false;");
+
+	// Intersection stages accumulate the best accepted OpReportIntersectionKHR
+	// in spvRetVal; spvCommittedT is the shrinking committed range and doubles
+	// as the RayTmaxKHR the stage observes.
+	if (is_isect)
+	{
+		statement("spvIsectResult spvRetVal = { false, 0.0 };");
+		statement("[[maybe_unused]] float spvCommittedT = spvRayTMaxIn;");
+	}
+
+	// Per-dispatch state, re-derived from the scheduler-params block behind the
+	// traversal payload's single device address — including the on-GPU overrides
+	// of vkCmdTraceRaysIndirect(2)KHR, which the scheduler resolved into the
+	// dispatch context but which traversal-time stages must re-resolve here.
+	// This runs once per traversal-time function invocation (rare) so the
+	// payload stays small on every trace (the hot dimension); unused
+	// derivations are DCE'd by the Metal compiler.
+	statement("device const spvSchedulerParams& spvParams = *reinterpret_cast<device const spvSchedulerParams*>(spvTrav.schedulerParams);");
+	// 64-bit-atomics emulation lock table: same aliasing as
+	// emit_ray_tracing_stage_prologue, sourced from the scheduler-params block.
+	if (dynamic_offsets_buffer_id != 0 && has_active_dynamic_buffer())
+	{
+		add_resource_name(dynamic_offsets_buffer_id);
+		statement("constant uint* const ", to_name(dynamic_offsets_buffer_id),
+		          " = reinterpret_cast<constant uint*>(spvParams.dynamicOffsets);");
+	}
+	statement("ulong spvHitSBTAddress = spvParams.hitSBTAddress;");
+	statement("ulong spvHitSBTStride = spvParams.hitSBTStride;");
+	statement("uint3 spvLaunchSize = spvParams.launchSize;");
+	statement("if (spvParams.indirectCommand2Address != 0ul)");
+	begin_scope();
+	// VUID-vkCmdTraceRaysIndirect2KHR-indirectDeviceAddress-03634 only guarantees 4-byte alignment;
+	// reconstruct each 64-bit SBT field from two 32-bit loads so % 8 == 4 never hits UB.
+	statement("device const uint* spvCmd2 = reinterpret_cast<device const uint*>(spvParams.indirectCommand2Address);");
+	statement("spvHitSBTAddress = ulong(spvCmd2[10]) | (ulong(spvCmd2[11]) << 32);");
+	statement("spvHitSBTStride = ulong(spvCmd2[14]) | (ulong(spvCmd2[15]) << 32);");
+	end_scope();
+	statement("if (spvParams.launchSizeAddress != 0ul)");
+	begin_scope();
+	statement("device const uint* spvLS = reinterpret_cast<device const uint*>(spvParams.launchSizeAddress);");
+	statement("spvLaunchSize = uint3(spvLS[0], spvLS[1], spvLS[2]);");
+	end_scope();
+
+	// Descriptor set argument buffers, from the scheduler-params base addresses.
+	for (uint32_t i = 0; i < kMaxArgumentBuffers; i++)
+	{
+		uint32_t id = argument_buffer_ids[i];
+		if (id == 0)
+			continue;
+		add_resource_name(id);
+		auto &var = get<SPIRVariable>(id);
+		auto &type = get_variable_data_type(var);
+		statement(get_variable_address_space(var), " auto& ", to_name(id), " = *reinterpret_cast<",
+		          get_variable_address_space(var), " ", type_to_glsl(type), "*>(spvParams.descriptorSets[", i, "]);");
+	}
+
+	// Push constants.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		if (var.storage != StorageClassPushConstant || is_hidden_variable(var))
+			return;
+		add_resource_name(var_id);
+		auto &type = get_variable_data_type(var);
+		statement("const device ", type_to_glsl(type), "& ", to_name(var_id),
+		          " = *reinterpret_cast<const device ", type_to_glsl(type), "*>(spvParams.pushConstants);");
+	});
+
+	// Builtins, from the intersection-function parameters / traversal payload.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		if (var.storage != StorageClassInput || !has_decoration(var_id, DecorationBuiltIn))
+			return;
+		auto builtin = BuiltIn(get_decoration(var_id, DecorationBuiltIn));
+		auto &type = get_variable_data_type(var);
+		if (builtin == BuiltInRayTmaxKHR)
+		{
+			// Any-hit: the candidate's t. Intersection: the current committed t,
+			// which shrinks as reports are accepted.
+			if (is_isect)
+				statement("const thread float& ", to_expression(var_id), " = spvCommittedT;");
+			else
+				statement("const float ", to_expression(var_id), " = spvHitT;");
+			return;
+		}
+		const char *expr = nullptr;
+		switch (builtin)
+		{
+		case BuiltInLaunchIdKHR:            expr = "spvTrav.launchId";           break;
+		case BuiltInLaunchSizeKHR:          expr = "spvLaunchSize";              break;
+		case BuiltInWorldRayOriginKHR:      expr = "spvWorldRayOrigin";          break;
+		case BuiltInWorldRayDirectionKHR:   expr = "spvWorldRayDirection";       break;
+		case BuiltInObjectRayOriginKHR:     expr = "spvObjectRayOrigin";         break;
+		case BuiltInObjectRayDirectionKHR:  expr = "spvObjectRayDirection";      break;
+		case BuiltInRayTminKHR:             expr = "spvRayTMin";                 break;
+		case BuiltInInstanceCustomIndexKHR: expr = "spvUserInstanceId";          break;
+		case BuiltInInstanceId:             expr = "spvInstanceId";              break;
+		case BuiltInPrimitiveId:            expr = "spvPrimitiveId";             break;
+		case BuiltInRayGeometryIndexKHR:    expr = "spvGeometryId";              break;
+		// Embedded any-hit: the kind reported by OpReportIntersectionKHR for the
+		// candidate; triangle any-hit: derived from facing (Vulkan 254/255).
+		case BuiltInHitKindKHR:             expr = is_embedded_ah ? "spvHitKind" : "(spvFrontFacing ? 254u : 255u)"; break;
+		case BuiltInIncomingRayFlagsKHR:    expr = "spvTrav.incomingRayFlags";   break;
+		case BuiltInCullMaskKHR:            expr = "spvTrav.cullMask";           break;
+		case BuiltInObjectToWorldKHR:       expr = "spvObjectToWorld";           break;
+		case BuiltInWorldToObjectKHR:       expr = "spvWorldToObject";           break;
+		default:
+			return;
+		}
+		statement("const ", type_to_glsl(type), " ", to_expression(var_id), " = ",
+		          type_to_glsl(type), "(", expr, ");");
+	});
+
+	// Payload, hit attribute, and shader record views.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+		if (!rt_var_in_entry_point(var_id))
+			return;
+		switch (var.storage)
+		{
+		case StorageClassIncomingRayPayloadKHR:
+		{
+			add_resource_name(var_id);
+			auto &type = get_variable_data_type(var);
+			emit_prologue_pointer_ref(get_variable_address_space(var), type, var_id, "spvTrav.appPayload");
+			break;
+		}
+		case StorageClassHitAttributeKHR:
+		{
+			add_resource_name(var_id);
+			auto &type = get_variable_data_type(var);
+			// Any-hit reads the candidate's attributes (triangle barycentrics, or
+			// in embedded mode the intersection stage's candidate bytes passed at
+			// report time); intersection stages write candidate attributes that
+			// OpReportIntersectionKHR snapshots into the traversal payload when
+			// the report is accepted.
+			statement("uchar spvAttrStorage[32] = {};");
+			if (is_embedded_ah)
+			{
+				statement("for (uint i = 0; i < spvAttrsSize && i < 32u; i++)");
+				statement("    spvAttrStorage[i] = static_cast<const thread uchar*>(spvAttrs)[i];");
+			}
+			else if (!is_isect)
+				statement("*reinterpret_cast<thread float2*>(spvAttrStorage) = spvBarycentrics;");
+			emit_prologue_pointer_ref("thread", type, var_id, "spvAttrStorage");
+			break;
+		}
+		case StorageClassShaderRecordBufferKHR:
+		{
+			add_resource_name(var_id);
+			auto &type = get_variable_data_type(var);
+			// The per-instance SBT offset comes from the traversed TLAS's own header table
+			// (spvTrav.vk_tlas + 16, read inside spvHitRecordAddr). The scheduler params
+			// carry no SBT-offset word at all since the two reserved header words were removed
+			// the single-TLAS design left behind.
+			string sbt_ptr = "spvHitRecordAddr(spvTrav, spvHitSBTAddress, spvHitSBTStride, spvInstanceId, spvGeometryId) + 32ul";
+			emit_prologue_pointer_ref(get_variable_address_space(var), type, var_id, sbt_ptr);
+			break;
+		}
+		default:
+			break;
+		}
+	});
+}
+
 void CompilerMSL::emit_entry_point_declarations()
 {
+	if (is_intersection_function_stage())
+		emit_intersection_function_stage_prologue();
+	else if (is_ray_tracing_stage())
+		emit_ray_tracing_stage_prologue();
 
 	// §3.13: Alias top-level native-array TaskPayloadWorkgroupEXT variables to `spvTaskPayload.elements`.
 	for (const auto &kv : wrapped_task_payload_wrap_type)
@@ -1936,6 +2274,42 @@ void CompilerMSL::emit_entry_point_declarations()
 
 string CompilerMSL::compile()
 {
+	switch (get_execution_model())
+	{
+	case ExecutionModelRayGenerationKHR:
+	case ExecutionModelMissKHR:
+	case ExecutionModelClosestHitKHR:
+	case ExecutionModelCallableKHR:
+		if (!msl_options.argument_buffers)
+			SPIRV_CROSS_THROW("Ray tracing stages require argument buffers in MSL.");
+		if (!msl_options.supports_msl_version(2, 3))
+			SPIRV_CROSS_THROW("Ray tracing stages require MSL 2.3 or later.");
+		break;
+	case ExecutionModelAnyHitKHR:
+	case ExecutionModelIntersectionKHR:
+		// These stages run during traversal as Metal intersection functions,
+		// reached through intersection function buffers (MSL 4.0 / macOS 26).
+		if (!msl_options.argument_buffers)
+			SPIRV_CROSS_THROW("Ray tracing stages require argument buffers in MSL.");
+		// Software traversal is the OTHER way to run these stages, and it needs no
+		// function buffer at all: they are plain [[visible]] dispatch-context functions the
+		// traversal loop calls. The two modes are exclusive and MoltenVK never sets both, so
+		// this stays a real check rather than becoming unconditionally satisfiable — a stage
+		// that is neither in a function buffer nor in software traversal has no way to run.
+		if (!msl_options.rt_intersection_function_buffer)
+			SPIRV_CROSS_THROW("Any-hit/intersection stages require the intersection-function-buffer trace path (MSL 4.0) "
+			                  "or software traversal.");
+		break;
+	case ExecutionModelGeometry:
+		// Metal has no geometry-shader stage. MoltenVK lowers ExecutionModelGeometry to
+		// ExecutionModelMeshEXT in SPIRV-Tools (GSToMeshTransform) before invoking CompilerMSL;
+		// refuse any unlowered geometry module with a structured throw rather than emitting
+		// invalid MSL (unknown execution model + literal EmitVertex()/EndPrimitive()).
+		SPIRV_CROSS_THROW("Geometry shaders are not supported directly by the MSL backend; "
+		                  "lower ExecutionModelGeometry to ExecutionModelMeshEXT before compilation.");
+	default:
+		break;
+	}
 
 	// Transform-feedback capture is only defined for the vertex-as-compute
 	// capture path in tier A (last pre-raster stage = vertex; the record index doubles as
@@ -2371,6 +2745,54 @@ void CompilerMSL::preprocess_op_codes()
 
 	suppress_missing_prototypes = preproc.suppress_missing_prototypes;
 
+	// A ray query inside an any-hit or intersection stage cannot be
+	// expressed in Metal. Those two stages become Metal intersection functions
+	// ([[intersection(triangle|bounding_box, ...)]], see get_entry_point_type), and Metal
+	// rejects every traversal builtin reached from one -- `air.*_intersection_query.*` for
+	// intersection_query and `air.intersect.*` for intersector<>, across the whole static
+	// call graph, for any tag set, and after dead-code elimination. It is therefore not
+	// something codegen can rearrange: hiding the query in a helper, swapping to the
+	// one-shot API and stripping the intersection tags were each measured and each still
+	// refused by the Metal compiler.
+	//
+	// Refuse here rather than emit text whose only diagnosis is Metal's internal one. The
+	// pipeline fails either way -- this changes WHICH layer explains it, not whether the
+	// app gets a pipeline.
+	//
+	// Software traversal (`rt_software_traversal`) lifts this restriction: with it set the
+	// stages are not Metal intersection functions at all, so is_intersection_function_stage()
+	// is false and this refusal does not fire. MoltenVK turns it on for precisely the
+	// pipelines this would otherwise refuse, so the reachable predicate below is now a
+	// LAST LINE rather than the whole answer -- it fires only if a module reaches this
+	// converter as an intersection-function stage while still carrying a live ray query,
+	// which means the driver's selection and this predicate disagreed. The failure mode of
+	// that disagreement is deliberately the status quo (a named refusal), never an
+	// uncompilable module or a silently wrong traversal.
+	//
+	// ⚠ TWO known over-approximations, both in the refuse-too-much direction.
+	//
+	// (1) Metal applies its check after DCE, so a query the converter emits but
+	//     Metal would have eliminated (a wholly dead one) is refused here
+	//     although Metal would have accepted it. Refusing a dead ray query in an any-hit
+	//     shader is judged the right trade against emitting an uncompilable module for a
+	//     live one.
+	//
+	// (2) NOT MEASURED, and deliberately left in place. is_intersection_function_stage()
+	//     is true for AnyHitKHR even in EMBEDDED mode (rt_embedded_any_hit_name set, which
+	//     happens before this runs), where the stage is emitted as a standalone [[visible]]
+	//     function rather than as an intersection function -- and such a
+	//     module compiles on its own. Whether Metal still refuses it once MoltenVK links it
+	//     as an MTLLinkedFunctions private function INTO the group's intersection function
+	//     is reasoned from that mechanism, not measured: proving it needs a runtime link,
+	//     which no arm here performs. It is left refusing because the outcome is unchanged
+	//     where CTS reaches it -- ray_query.advanced.null_as.ahit.aabbs is exactly this
+	//     shape and fails either way, null_as.* being 20 Pass / 4 Fail before and after --
+	//     but an implementer narrowing this predicate should measure the link first.
+	if (uses_ray_query_init && is_intersection_function_stage())
+		SPIRV_CROSS_THROW("Ray queries are not supported inside any-hit or intersection shaders: "
+		                  "these stages run as Metal intersection functions, and Metal forbids "
+		                  "every ray-traversal builtin within one. Move the ray query to a stage "
+		                  "that is not an any-hit or intersection shader.");
 	if (preproc.uses_atomics)
 	{
 		add_header_line("#include <metal_atomic>");
@@ -2451,6 +2873,12 @@ void CompilerMSL::preprocess_op_codes()
 		add_header_line("#endif");
 	}
 
+	if (is_ray_tracing_stage())
+	{
+		add_header_line("#include <metal_raytracing>");
+		add_header_line("using namespace metal::raytracing;");
+	}
+
 	if (preproc.uses_cooperative_matrix)
 	{
 		if (!msl_options.supports_msl_version(3, 1))
@@ -2486,6 +2914,23 @@ void CompilerMSL::localize_global_variables()
 				entry_func.add_local_variable(v_id);
 			iter = global_variables.erase(iter);
 		}
+		else if (var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassCallableDataKHR)
+		{
+			// Caller-side ray tracing payloads are plain thread-local storage; the
+			// OpTraceRayKHR/OpExecuteCallableKHR lowering points the dispatch
+			// context at them for the callee stage.
+			if (!is_ray_tracing_stage() || rt_var_in_entry_point(v_id))
+				entry_func.add_local_variable(v_id);
+			iter = global_variables.erase(iter);
+		}
+		else if (var.storage == StorageClassIncomingRayPayloadKHR || var.storage == StorageClassHitAttributeKHR ||
+		         var.storage == StorageClassIncomingCallableDataKHR || var.storage == StorageClassShaderRecordBufferKHR)
+		{
+			// Callee-side views are declared by the ray tracing stage prologue as
+			// references over the dispatch context pointers; suppress any other
+			// declaration of them.
+			iter = global_variables.erase(iter);
+		}
 		else if (var.storage == StorageClassOutput && is_mesh_shader())
 		{
 			if (!mesh_direct_plan.is_direct_output_var(v_id, builtin_mesh_primitive_indices_id))
@@ -2510,6 +2955,9 @@ void CompilerMSL::extract_global_variables_from_functions()
 	// Uniforms
 	unordered_set<uint32_t> global_var_ids;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+		if (is_ray_tracing_stage() && !rt_var_in_entry_point(var.self))
+			return;
+
 		// Some builtins resolve directly to a function call which does not need any declared variables.
 		// Skip these.
 		if (var.storage == StorageClassInput && has_decoration(var.self, DecorationBuiltIn))
@@ -2543,12 +2991,22 @@ void CompilerMSL::extract_global_variables_from_functions()
 		{
 			global_var_ids.insert(var.self);
 		}
+
+		// Callee-side ray tracing views are declared by the stage prologue as locals of the entry point, so a
+		// non-inlined helper that touches them must receive them as arguments like any other global.
+		if (is_ray_tracing_stage() &&
+		    (var.storage == StorageClassIncomingRayPayloadKHR || var.storage == StorageClassHitAttributeKHR ||
+		     var.storage == StorageClassIncomingCallableDataKHR || var.storage == StorageClassShaderRecordBufferKHR))
+		{
+			global_var_ids.insert(var.self);
+		}
 	});
 
 	// Local vars that are declared in the main function and accessed directly by a function
 	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
 	for (auto &var : entry_func.local_variables)
-		if (get<SPIRVariable>(var).storage != StorageClassFunction)
+		if (get<SPIRVariable>(var).storage != StorageClassFunction &&
+		    (!is_ray_tracing_stage() || rt_var_in_entry_point(var)))
 			global_var_ids.insert(var);
 
 	std::set<uint32_t> added_arg_ids;
@@ -3224,9 +3682,17 @@ void CompilerMSL::mark_packable_structs()
 		{
 			auto &type = this->get<SPIRType>(var.basetype);
 			if (type.pointer &&
-			    (type.storage == StorageClassUniform || type.storage == StorageClassUniformConstant ||
-			     type.storage == StorageClassPushConstant || type.storage == StorageClassStorageBuffer) &&
-			    (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock)))
+			    (((type.storage == StorageClassUniform || type.storage == StorageClassUniformConstant ||
+			       type.storage == StorageClassPushConstant || type.storage == StorageClassStorageBuffer ||
+			       type.storage == StorageClassWorkgroup ||
+			       // Shader-record blocks are device-memory views over
+			       // SBT record bytes laid out by the app per the SPIR-V Offset
+			       // decorations (std430, scalar, or explicit offsets) — the MSL
+			       // struct must honor them exactly, not natural MSL layout.
+			       type.storage == StorageClassShaderRecordBufferKHR) &&
+			      (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock))) ||
+			     (type.storage == StorageClassTaskPayloadWorkgroupEXT &&
+			      struct_has_explicit_layout_decorations(var.basetype, type))))
 				mark_as_packable(type);
 		}
 
@@ -9504,6 +9970,18 @@ void CompilerMSL::emit_custom_templates()
 			begin_scope();
 			statement("return elements[pos];");
 			end_scope();
+			// Traversal-time stages view the incoming ray payload
+			// (and hit attributes) through the ray_data traversal payload, so
+			// arrays inside them need ray_data-qualified accessors.
+			statement("#ifdef __HAVE_RAYTRACING__");
+			statement("ray_data T& operator [] (size_t pos) ray_data");
+			begin_scope();
+			statement("return elements[pos];");
+			end_scope();
+			statement("constexpr const ray_data T& operator [] (size_t pos) const ray_data");
+			begin_scope();
+			statement("return elements[pos];");
+			end_scope();
 			if (is_ray_tracing_stage())
 			{
 				statement("volatile ray_data T& operator [] (size_t pos) volatile ray_data");
@@ -9515,6 +9993,7 @@ void CompilerMSL::emit_custom_templates()
 				statement("return elements[pos];");
 				end_scope();
 			}
+			statement("#endif");
 			if (get_execution_model() == ExecutionModelMeshEXT ||
 			    get_execution_model() == ExecutionModelTaskEXT)
 			{
@@ -9794,11 +10273,994 @@ void CompilerMSL::emit_custom_templates()
 // Emits any needed custom function bodies.
 // Metal helper functions must be static force-inline, i.e. static inline __attribute__((always_inline))
 // otherwise they will cause problems when linked together in a single Metallib.
+// Emits one flavor of the OpTraceRayKHR helper. use_ifb selects the Metal 4
+// intersection-function-buffer intersector with the ray_data traversal payload
+// (any-hit/intersection stages can run during traversal); the plain flavor is
+// also emitted as "spvTraceRayPlain" into ifb pipelines for trace sites whose
+// constant ray flags prove no traversal-time function can run
+// (rt_plain_trace_flags_mask): the traversal payload combined with the
+// closest-hit/miss table dispatch in one function is the dominant ifb-path
+// cost on AGX, and those sites skip it entirely.
+// Does this module's trace helper save the
+// CALLER's current-ray block on entry and restore it before returning?
+//
+// ⚠ ONE PREDICATE, READ BY THE SAVE SITE AND BY EVERY RESTORE SITE. The hardware and software
+// traversal flavours share emit_ctx_restore() for exactly the reason this function exists in one
+// piece: a field saved under one answer and put back under another is a recursion bug that no
+// gate could see. Never inline a second copy of this test.
+//
+// WHY RAY GENERATION IS SAFE TO SKIP. The block exists so a NESTED trace from a closest-hit or
+// miss stage is transparent to that stage's builtins. A raygen has no caller ray state to
+// protect: no raygen builtin reads a saved field (SPV_KHR_ray_tracing gives ray generation
+// LaunchID/LaunchSize and nothing from the current-ray block), the scheduler kernel never
+// initialises those fields before it dispatches the raygen, and every trace re-points
+// ctx.payload and ctx.hitAttributes on the way in — so nothing downstream can observe what the
+// previous trace left behind. What the raygen keeps is the fresh spvLocalHitAttrs buffer, the
+// ctx.<field> = <operand> set-up, and the shader-record / callable-data save-restores, none of
+// which are part of this block.
+//
+// Saving and restoring caller ray state across Metal's intersect() increases live register
+// pressure in ray-generation shaders, where no caller ray state exists to preserve.
+bool CompilerMSL::rt_trace_saves_caller_ray_state() const
+{
+	switch (msl_options.rt_trace_ctx_save)
+	{
+	case Options::RTTraceCtxSave::Always:
+		return true;
+	case Options::RTTraceCtxSave::Never:
+		return false;
+	case Options::RTTraceCtxSave::SkipRaygen:
+	default:
+		return get_execution_model() != ExecutionModelRayGenerationKHR;
+	}
+}
+
+// The app-payload capacity of
+// `ray_data spvTravPayload`.
+//
+// ⚠ THE 16-BYTE GRANULE IS AN ALIGNMENT REQUIREMENT, NOT A ROUNDING PREFERENCE. Traversal-time
+// stages bind a TYPED reference over this field —
+// `*reinterpret_cast<ray_data T*>(spvTrav.appPayload)` in the intersection-function stage
+// prologue — and an MSL vector member of T needs its natural alignment, up to 16. The field sits
+// at offset 32 (after `ulong, ulong, uint3`), so a 16-byte granule keeps it 16-aligned and keeps
+// every field AFTER it at a legal offset too.
+//
+// The minimum is 16 rather than 0: a pipeline that declares a 4-byte payload still binds a
+// reference over this field, and a zero-length array is not a shape the rest of the emitter is
+// written for.
+uint32_t CompilerMSL::rt_trav_payload_bytes() const
+{
+	uint32_t n = msl_options.rt_max_ray_payload_size;
+	if (n < 16u)
+		n = 16u;
+	return (n + 15u) & ~15u;
+}
+
+// The committed-hit-attribute capacity of `ray_data spvTravPayload`.
+//
+// 8-byte granule, minimum 8, capped at 32 (the advertised maxRayHitAttributeSize, and the value
+// the driver uses whenever the pipeline's real size is unknown — an unknown size must never
+// truncate). Unlike the payload above this field takes NO typed reference in ray_data storage:
+// every access to it is a byte copy (`spvReportIntersection` writes it, the committed-procedural
+// path copies it back out into the stage-owned `thread` buffer), so 8 is alignment enough. That
+// is what lets it be sized on an 8-byte granule while `appPayload` cannot be; it is placed AFTER
+// `appPayload` for the same reason.
+uint32_t CompilerMSL::rt_trav_hit_attribute_bytes() const
+{
+	uint32_t m = msl_options.rt_max_hit_attribute_size;
+	if (m < 8u)
+		m = 8u;
+	if (m > 32u)
+		m = 32u;
+	return (m + 7u) & ~7u;
+}
+
+bool CompilerMSL::rt_trace_ray_is_plain_folded(const uint32_t *ops) const
+{
+	if (!msl_options.rt_intersection_function_buffer || msl_options.rt_plain_trace_flags_mask == 0)
+		return false;
+	const auto *flags_const = maybe_get<SPIRConstant>(ops[1]);
+	return flags_const && !flags_const->specialization &&
+	       ((flags_const->scalar() | msl_options.rt_pipeline_trace_flags) &
+	        msl_options.rt_plain_trace_flags_mask) == msl_options.rt_plain_trace_flags_mask;
+}
+
+void CompilerMSL::analyze_rt_trace_slots(const SPIRFunction &func, bool &needs_trav_payload,
+                                         bool &needs_local_hit_attrs) const
+{
+	needs_trav_payload = false;
+	needs_local_hit_attrs = false;
+	if (!is_ray_tracing_stage())
+		return;
+	const auto cfg_itr = function_cfgs.find(func.self);
+	const CFG *cfg = (cfg_itr != end(function_cfgs)) ? cfg_itr->second.get() : nullptr;
+	for (uint32_t block_id : func.blocks)
+	{
+		if (cfg && !cfg->is_reachable(block_id))
+			continue;
+		const auto &block = get<SPIRBlock>(block_id);
+		for (const auto &i : block.ops)
+		{
+			if (static_cast<Op>(i.op) != OpTraceRayKHR || i.length < 2)
+				continue;
+			bool plain_fold = rt_trace_ray_is_plain_folded(stream(i));
+			if (msl_options.rt_intersection_function_buffer && !plain_fold)
+				needs_trav_payload = true;
+			if (true)
+				needs_local_hit_attrs = true;
+			if (needs_trav_payload && needs_local_hit_attrs)
+				return;
+		}
+	}
+}
+
+bool CompilerMSL::rt_entry_point_invokes_trace() const
+{
+	if (!is_ray_tracing_stage() || !ir.default_entry_point)
+		return false;
+	SmallVector<uint32_t> queue;
+	std::unordered_set<uint32_t> visited;
+	visited.insert(ir.default_entry_point);
+	queue.push_back(ir.default_entry_point);
+	for (size_t qi = 0; qi < queue.size(); qi++)
+	{
+		const auto *func = maybe_get<SPIRFunction>(queue[qi]);
+		if (!func)
+			continue;
+		const auto cfg_itr = function_cfgs.find(func->self);
+		const CFG *cfg = (cfg_itr != end(function_cfgs)) ? cfg_itr->second.get() : nullptr;
+		for (uint32_t block_id : func->blocks)
+		{
+			if (cfg && !cfg->is_reachable(block_id))
+				continue;
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &i : block.ops)
+			{
+				auto op = static_cast<Op>(i.op);
+				if (op == OpTraceRayKHR || op == OpExecuteCallableKHR)
+					return true;
+				if (op == OpFunctionCall && i.length >= 3)
+				{
+					uint32_t callee_id = stream(i)[2];
+					if (visited.insert(callee_id).second)
+						queue.push_back(callee_id);
+				}
+			}
+		}
+	}
+	return false;
+}
+
+const char *CompilerMSL::rt_sampler_records_base_expr(bool preload_leaf) const
+{
+	return is_intersection_function_stage()
+	           ? "reinterpret_cast<constant uint2*>(spvParams.samplerRecords)"
+	           : "reinterpret_cast<constant uint2*>(reinterpret_cast<device const "
+	             "spvSchedulerParams*>(spvCtx.schedulerParams)->samplerRecords)";
+}
 
 const char *CompilerMSL::rt_preamble_inline_attr(bool mark_unused) const
 {
 	return mark_unused ? "static inline __attribute__((always_inline, unused))" : force_inline;
 }
+
+void CompilerMSL::emit_rt_execute_callable_func(bool monolithic_stage)
+{
+	// OpExecuteCallableKHR lowering: index the callable SBT region, point the
+	// context's callable-data pointer at the caller's variable, and call the
+	// callable stage through the visible function table (or static ::spvDispatchCallable
+	// in rt_monolithic_stage mode), saving/restoring the context slots around the call.
+	statement(rt_preamble_inline_attr(true));
+	statement("void spvExecuteCallable(thread spvDispatchContext& ctx, uint sbtIndex, thread void* data)");
+	begin_scope();
+	statement("ulong spvRecAddr = ctx.callableSBTAddress + ctx.callableSBTStride * sbtIndex;");
+	statement("device const spvShaderGroupHandle* spvRec = reinterpret_cast<device const spvShaderGroupHandle*>(spvRecAddr);");
+	// NULL-RECORD SITE 4 of 5 (callable). The registry states NO null rule for
+	// callables — there is no NO_NULL_CALLABLE_SHADERS_BIT — so a zeroed callable
+	// record is not a case the spec blesses. It is guarded anyway, and for the
+	// reason the whole fix exists: whatever the app meant by a zeroed record, it
+	// cannot be "enter visible function slot 0", which here is some unrelated
+	// stage — in the field, a raygen that traces and re-enters until the GPU
+	// gives up. Refusing to dispatch is the only defined-ish thing available.
+	statement("if (ctx.callableSBTAddress != 0ul && spvRec->fnIndex[0] != 4294967295u && spvRecLive(spvRec))");
+	begin_scope();
+	statement("thread uchar* spvPrevData = ctx.callableData;");
+	statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
+	statement("ctx.callableData = static_cast<thread uchar*>(data);");
+	statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
+	statement(monolithic_stage
+	              ? "::spvDispatchCallable(spvRec->fnIndex[0], ctx);"
+	              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
+	statement("ctx.shaderRecord = spvPrevRecord;");
+	statement("ctx.callableData = spvPrevData;");
+	end_scope();
+	end_scope();
+	statement("");
+}
+
+void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool software, bool force_tier1_skip_chit)
+{
+	// Read ONCE here, so the save site below and every restore site downstream are
+	// answering the same question about the same module.
+	const bool save_ctx = rt_trace_saves_caller_ray_state();
+	const bool need_trav_payload = use_ifb && !software;
+	const bool need_local_hit_attrs = !software;
+	// OpTraceRayKHR lowering: trace with the Metal intersector, record the hit
+	// in the context, then dispatch closest-hit or miss through the visible
+	// function table using the spec's SBT indexing formulas. With
+	// rt_intersection_function_buffer, the intersector additionally reads
+	// per-record intersection-function handles embedded at +16 inside the
+	// app's hit SBT (the ifb mirrors the hit SBT region), so any-hit and
+	// intersection stages run during traversal; the traversal payload
+	// (spvTravPayload) carries what those stages need and returns the app
+	// payload, committed hit kind, and committed hit attributes.
+	auto emit_hit_dispatch = [this](uint32_t skip_chit_mask) {
+		statement("device const spvShaderGroupHandle* spvRec = reinterpret_cast<device const spvShaderGroupHandle*>(spvRecAddr);");
+		// NULL-RECORD SITE 1 of 5 (closest hit). spvRecLive: a zeroed hit record is a null
+		// closest-hit shader (VUID-vkCmdTraceRaysKHR-flags-03513) and must dispatch nothing;
+		// the 0xFFFFFFFF sentinel alone would read it as visible slot 0.
+		statement("if (ctx.hitSBTAddress != 0ul && (flags & ", skip_chit_mask, "u) == 0 && spvRec->fnIndex[0] != 4294967295u && spvRecLive(spvRec))");
+		begin_scope();
+		statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
+		statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
+		statement(false
+		              ? "::spvDispatchClosestHit(spvRec->fnIndex[0], ctx);"
+		              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
+		statement("ctx.shaderRecord = spvPrevRecord;");
+		end_scope();
+	};
+	// Phase 3: an acceleration structure IS its Vulkan DEVICE ADDRESS
+	// (`ulong vk_tlas`, the value every descriptor slot and every
+	// OpConvertUToAccelerationStructureKHR yields). The trace takes BOTH the typed Metal handle
+	// and that address: the handle feeds the intersector, the address indexes the per-instance
+	// SBT-offset table at vk_tlas + 16 for the hit-record formula (§4).
+	//
+	// The acceleration-structure handle is passed as a parameter and derived at the call site:
+	// placing a data-dependent null branch or indirect handle load immediately before intersect()
+	// causes significant traversal overhead on Apple Silicon. OpTraceRayKHR therefore derives
+	// the handle at the call site with
+	// ONE UNCONDITIONAL load and passes it in, and NOTHING in front of a trace handles null — a
+	// null descriptor holds the address of the driver's resident zeroed "null range" (§6.6),
+	// whose header word is resource ID 0, which the intersector reports as no intersection, so
+	// the miss shader is dispatched through the §4 miss formula. Reintroduce neither.
+	if (need_trav_payload)
+		statement("template <uint spvPayloadBytes>");
+	statement(rt_preamble_inline_attr(true));
+	statement("void ", fn_name, "(thread spvDispatchContext& ctx, instance_acceleration_structure as, ulong vk_tlas,");
+	statement("                 uint flags, uint cullMask, uint sbtOffset, uint sbtStride, uint missIdx,");
+	statement("                 float3 origin, float tmin, float3 dir, float tmax, thread void* payload",
+	          (need_trav_payload || need_local_hit_attrs) ? "," : ")");
+	if (need_trav_payload && need_local_hit_attrs)
+		statement("                 thread spvTravPayload& spvTP, thread uchar (&spvLocalHitAttrs)[32])");
+	else if (need_trav_payload)
+		statement("                 thread spvTravPayload& spvTP)");
+	else if (need_local_hit_attrs)
+		statement("                 thread uchar (&spvLocalHitAttrs)[32])");
+	begin_scope();
+	// Recursion support: a nested trace from closest-hit/miss overwrites the
+	// caller's current-ray/hit context block, so save all of it here and
+	// restore before returning. The hit-attribute pointer additionally gets a
+	// fresh local buffer: the calling stage's hitAttributeEXT variable is a
+	// reference through ctx.hitAttributes captured at stage entry, and the
+	// nested trace's attribute write would otherwise clobber it.
+	// Vulkan uses only the low bits of these trace operands (and the builtins
+	// read back the masked values): 8 cull mask bits, 4 SBT offset/stride bits,
+	// 16 miss index bits. Mask once here so every consumer sees Vulkan semantics.
+	statement("cullMask &= 255u;");
+	statement("sbtOffset &= 15u;");
+	statement("sbtStride &= 15u;");
+	statement("missIdx &= 65535u;");
+	// Pipeline-level skip flags steer traversal like ray flags, but they are NOT
+	// part of the trace operand: IncomingRayFlagsKHR must read back `flags` alone.
+	statement("uint spvEffFlags = flags | ", msl_options.rt_pipeline_trace_flags, "u;");
+	// Degenerate interval (tmax == tmin): Metal yields no AABB candidate, Vulkan
+	// requires one. Bump only the intersector's tmax (ULP, floored at FLT_MIN for
+	// AGX denormal flushing); RayTmaxKHR readbacks keep the operand value.
+	statement("float spvEffTMax = (tmax != tmin) ? tmax :");
+	statement("    ((tmax < 0x1p-126f) ? 0x1p-126f : as_type<float>(as_type<uint>(tmax) + 1u));");
+	// The caller's current-ray block. Emitted only when this module can HAVE a caller ray
+	// state to protect — see rt_trace_saves_caller_ray_state() above for why a ray-generation
+	// stage cannot, and for what it costs to save it anyway.
+	if (save_ctx)
+	{
+		statement("float3 spvPrevWRO = ctx.worldRayOrigin, spvPrevWRD = ctx.worldRayDirection;");
+		statement("float3 spvPrevORO = ctx.objectRayOrigin, spvPrevORD = ctx.objectRayDirection;");
+		statement("float spvPrevTMin = ctx.rayTMin, spvPrevTMax = ctx.rayTMax;");
+		statement("uint spvPrevFlags = ctx.incomingRayFlags, spvPrevCullMask = ctx.cullMask;");
+		statement("uint spvPrevHitKind = ctx.hitKind, spvPrevInstId = ctx.instanceId;");
+		statement("uint spvPrevInstCustom = ctx.instanceCustomIndex, spvPrevGeomIdx = ctx.geometryIndex;");
+		statement("uint spvPrevPrimId = ctx.primitiveId;");
+		statement("float2 spvPrevBary = ctx.barycentrics;");
+		statement("float4x3 spvPrevO2W = ctx.objectToWorld, spvPrevW2O = ctx.worldToObject;");
+		statement("uint spvPrevSbtOfs = ctx.sbtRecordOffset, spvPrevSbtStride = ctx.sbtRecordStride;");
+		statement("uint spvPrevMissIdx = ctx.missIndex;");
+		statement("thread uchar* spvPrevHitAttrs = ctx.hitAttributes;");
+	}
+	// ⚠ THE CALLER-OWNED BUFFER STAYS EVEN WHEN THE POINTER IS NOT SAVED. The callee's
+	// hitAttributeEXT has to land somewhere this invocation owns; only putting the CALLER's
+	// pointer back is what a raygen does not need. Hardware callers hoist one buffer per
+	// function and pass it by reference so sequential/loop traces reuse the same 32B slot.
+	if (need_local_hit_attrs)
+		statement("ctx.hitAttributes = spvLocalHitAttrs;");
+	statement("ctx.worldRayOrigin = origin;");
+	statement("ctx.worldRayDirection = dir;");
+	statement("ctx.rayTMin = tmin;");
+	statement("ctx.rayTMax = tmax;");
+	statement("ctx.incomingRayFlags = flags;");
+	statement("ctx.cullMask = cullMask;");
+	statement("ctx.sbtRecordOffset = sbtOffset;");
+	statement("ctx.sbtRecordStride = sbtStride;");
+	statement("ctx.missIndex = missIdx;");
+	// (No handle derivation here: `as` arrives from the call site — see the signature above.)
+	// Restoring the saved current-ray/hit block. Shared by the hardware and the software
+	// traversal flavors below so the two cannot drift: a field saved above and restored in
+	// only one of them is a recursion bug that no gate could see.
+	// And the same `save_ctx` answer gates the whole body, for that same reason — the
+	// restores can never outlive the saves or vice versa.
+	auto emit_ctx_restore = [this, save_ctx]() {
+		if (!save_ctx)
+			return;
+		statement("ctx.payload = spvPrevPayload;");
+		statement("ctx.hitAttributes = spvPrevHitAttrs;");
+		statement("ctx.worldRayOrigin = spvPrevWRO; ctx.worldRayDirection = spvPrevWRD;");
+		statement("ctx.objectRayOrigin = spvPrevORO; ctx.objectRayDirection = spvPrevORD;");
+		statement("ctx.rayTMin = spvPrevTMin; ctx.rayTMax = spvPrevTMax;");
+		statement("ctx.incomingRayFlags = spvPrevFlags; ctx.cullMask = spvPrevCullMask;");
+		statement("ctx.hitKind = spvPrevHitKind; ctx.instanceId = spvPrevInstId;");
+		statement("ctx.instanceCustomIndex = spvPrevInstCustom; ctx.geometryIndex = spvPrevGeomIdx;");
+		statement("ctx.primitiveId = spvPrevPrimId;");
+		statement("ctx.barycentrics = spvPrevBary;");
+		statement("ctx.objectToWorld = spvPrevO2W; ctx.worldToObject = spvPrevW2O;");
+		statement("ctx.sbtRecordOffset = spvPrevSbtOfs; ctx.sbtRecordStride = spvPrevSbtStride;");
+		statement("ctx.missIndex = spvPrevMissIdx;");
+	};
+	// Ray-flag setup shared by every intersector this lowering constructs.
+	auto emit_trav_flags = [this](const char *trav) {
+		statement("if ((spvEffFlags & ", RayFlagsOpaqueKHRMask, "u) != 0)");
+		statement("    ", trav, ".force_opacity(forced_opacity::opaque);");
+		statement("if ((spvEffFlags & ", RayFlagsNoOpaqueKHRMask, "u) != 0)");
+		statement("    ", trav, ".force_opacity(forced_opacity::non_opaque);");
+		statement(trav, ".accept_any_intersection((spvEffFlags & ", RayFlagsTerminateOnFirstHitKHRMask, "u) != 0);");
+		statement("if ((spvEffFlags & ", RayFlagsCullBackFacingTrianglesKHRMask, "u) != 0)");
+		statement("    ", trav, ".set_triangle_cull_mode(triangle_cull_mode::back);");
+		statement("if ((spvEffFlags & ", RayFlagsCullFrontFacingTrianglesKHRMask, "u) != 0)");
+		statement("    ", trav, ".set_triangle_cull_mode(triangle_cull_mode::front);");
+		statement("if ((spvEffFlags & ", RayFlagsCullOpaqueKHRMask, "u) != 0)");
+		statement("    ", trav, ".set_opacity_cull_mode(opacity_cull_mode::opaque);");
+		statement("if ((spvEffFlags & ", RayFlagsCullNoOpaqueKHRMask, "u) != 0)");
+		statement("    ", trav, ".set_opacity_cull_mode(opacity_cull_mode::non_opaque);");
+	};
+	// ---------------------------------------------------------------------------------
+	// SOFTWARE TRAVERSAL.
+	//
+	// Metal refuses every ray-traversal builtin reached from an intersection function, so a
+	// pipeline whose any-hit or intersection stage runs a ray query cannot express those
+	// stages as intersection functions at all. Here they
+	// are ordinary [[visible]] dispatch-context stage functions, and the trace walks an
+	// intersection_query loop that calls them per candidate.
+	//
+	// ⭐ THIS IS NOT A SOFTWARE BVH WALK. intersection_query IS the traversal hardware; only
+	// candidates that need shader evaluation — non-opaque triangles and bounding boxes —
+	// surface to next(). Opaque triangles are still committed by hardware and never enter
+	// the loop, which is both faster and exactly Vulkan's "any-hit is skipped for opaque
+	// geometry" rule, honoured here by construction rather than by a flag check.
+	//
+	// The design's foundation — that a ray query inside a table-dispatched visible function
+	// called from an OPEN outer query loop works, and leaves the outer walk bit-identical —
+	// is verified on Apple Silicon GPUs.
+	//
+	// ⚠ REACHED ONLY BY PIPELINES THAT CANNOT BE CREATED AT ALL TODAY. Anything Metal can
+	// traverse in hardware keeps the intersector paths below, byte for byte.
+	if (software)
+	{
+		// The payload POINTER is part of the caller's block (emit_ctx_restore puts it
+		// back); re-pointing it at this trace's payload is not, and always happens.
+		if (save_ctx)
+			statement("thread uchar* spvPrevPayload = ctx.payload;");
+		statement("ctx.payload = static_cast<thread uchar*>(payload);");
+		statement("uint spvPrevHitStatus = ctx.rtHitStatus;");
+		statement("ctx.rtHitStatus = 0u;");
+		// Hit attributes move into the context for the duration of this trace: the stages the
+		// loop calls cannot reach a buffer the context merely points at (see rtHitAttrs in the
+		// struct above). The previous 32 bytes are saved and restored exactly like the
+		// hit-attribute POINTER is on the hardware path, so a nested trace from a closest-hit
+		// or miss stage does not clobber the attributes its caller is still reading.
+		statement("uchar spvPrevAttrBytes[32];");
+		statement("for (uint i = 0; i < 32u; i++) { spvPrevAttrBytes[i] = ctx.rtHitAttrs[i]; }");
+		statement("ctx.hitAttributes = ctx.rtHitAttrs;");
+		statement("intersection_query<instancing, triangle_data> spvQ;");
+		statement("intersection_params spvQP;");
+		emit_trav_flags("spvQP");
+		statement("if ((spvEffFlags & ", RayFlagsSkipTrianglesKHRMask, "u) != 0u)");
+		statement("    spvQP.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+		statement("if ((spvEffFlags & ", RayFlagsSkipAABBsKHRMask, "u) != 0u)");
+		statement("    spvQP.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+		statement("spvQ.reset(ray(origin, dir, tmin, spvEffTMax), as, cullMask, spvQP);");
+		statement("while (spvQ.next())");
+		begin_scope();
+		// The candidate's hit record, by the same §4 formula Metal's entry selection uses on
+		// the hardware path: the traversed TLAS's own per-instance SBT-offset table at +16.
+		statement("uint spvCandInst = spvQ.get_candidate_instance_id();");
+		statement("uint spvCandGeom = spvQ.get_candidate_geometry_id();");
+		statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+		statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[spvCandInst] : 0u;");
+		statement("ulong spvCandRec = ctx.hitSBTAddress + ctx.hitSBTStride * "
+		          "(spvInstOfs + sbtOffset + sbtStride * spvCandGeom);");
+		statement("device const spvShaderGroupHandle* spvCandHandle = "
+		          "reinterpret_cast<device const spvShaderGroupHandle*>(spvCandRec);");
+		statement("bool spvIsTri = (spvQ.get_candidate_intersection_type() == intersection_type::triangle);");
+		// A zero hit-SBT region is legal and must not be dereferenced (same rule as the miss
+		// region below): no record means no any-hit and no intersection stage.
+		// NULL-RECORD SITE 5 of 5 (software traversal, any-hit / intersection). spvRecLive
+		// folds a zeroed record into the SAME 4294967295u arm the two lines already have, so
+		// a null record means "no any-hit: the candidate commits unconditionally"
+		// (VUID-vkCmdTraceRaysKHR-flags-03512) and "no intersection stage: no hit"
+		// (-03514) — which is what Vulkan says a null shader of each kind does.
+		statement("uint spvCandStage = (ctx.hitSBTAddress != 0ul && spvRecLive(spvCandHandle)) ? "
+		          "(spvIsTri ? spvCandHandle->fnIndex[1] : spvCandHandle->fnIndex[2]) : 4294967295u;");
+		// Builtins every traversal-time stage reads, in the Vulkan spelling. The object-space
+		// ray comes from the query rather than from a transform multiply: an intersection
+		// stage's gl_ObjectRayOriginEXT is exactly the candidate ray Metal hands it.
+		statement("ctx.instanceId = spvCandInst;");
+		statement("ctx.instanceCustomIndex = spvQ.get_candidate_user_instance_id();");
+		statement("ctx.geometryIndex = spvCandGeom;");
+		statement("ctx.primitiveId = spvQ.get_candidate_primitive_id();");
+		statement("ctx.objectToWorld = spvQ.get_candidate_object_to_world_transform();");
+		statement("ctx.worldToObject = spvQ.get_candidate_world_to_object_transform();");
+		statement("ctx.objectRayOrigin = spvQ.get_candidate_ray_origin();");
+		statement("ctx.objectRayDirection = spvQ.get_candidate_ray_direction();");
+		statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
+		// ShaderRecordBufferKHR for the stage about to run — and the way back to this
+		// candidate's 32-byte group handle from inside spvReportIntersectionSW, which needs
+		// fnIndex[1] to run the group's any-hit and has no other channel to reach it.
+		statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvCandRec + 32ul);");
+		statement("if (spvIsTri)");
+		begin_scope();
+		// Non-opaque triangle candidate: the group's any-hit decides. hitKind and the hit
+		// attributes are saved because they describe the CURRENT COMMITTED hit and a
+		// rejected candidate must not disturb it — for a committed procedural hit there is
+		// no get_committed_* to re-derive them from after the loop.
+		statement("uint spvSaveKind = ctx.hitKind;");
+		statement("uchar spvSaveAttrs[32];");
+		statement("bool spvSaveAttrsLive = (spvCandStage != 4294967295u && ctx.hitAttributes != nullptr);");
+		statement("if (spvSaveAttrsLive)");
+		statement("    for (uint i = 0; i < 32u; i++) { spvSaveAttrs[i] = ctx.hitAttributes[i]; }");
+		statement("ctx.rayTMax = spvQ.get_candidate_triangle_distance();");
+		statement("ctx.barycentrics = spvQ.get_candidate_triangle_barycentric_coord();");
+		statement("ctx.hitKind = spvQ.is_candidate_triangle_front_facing() ? 254u : 255u;");
+		statement("if (ctx.hitAttributes != nullptr)");
+		statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = ctx.barycentrics;");
+		// The candidate stands unless the any-hit clears the bit. A group with no any-hit
+		// commits unconditionally, which is what "no any-hit shader" means in Vulkan.
+		statement("ctx.rtHitStatus |= ", 1u, "u;");
+		statement("if (spvCandStage != 4294967295u) { ctx.stages[spvCandStage](ctx); }");
+		statement("if ((ctx.rtHitStatus & ", 1u, "u) != 0u)");
+		statement("    spvQ.commit_triangle_intersection();");
+		statement("else");
+		begin_scope();
+		statement("ctx.hitKind = spvSaveKind;");
+		statement("if (spvSaveAttrsLive)");
+		statement("    for (uint i = 0; i < 32u; i++) { ctx.hitAttributes[i] = spvSaveAttrs[i]; }");
+		end_scope();
+		end_scope();
+		statement("else");
+		begin_scope();
+		// Procedural candidate: the intersection stage reports hits through
+		// spvReportIntersectionSW, which tests each against ctx.rayTMax and shrinks it.
+		// RayTmaxKHR in an intersection shader is the current smallest committed t, which is
+		// the same value the report range is measured against — hence one field, not two.
+		statement("ctx.rayTMax = (spvQ.get_committed_intersection_type() != intersection_type::none) ?");
+		statement("    spvQ.get_committed_distance() : tmax;");
+		statement("ctx.barycentrics = float2(0.0);");
+		statement("ctx.rtHitStatus &= ~", (1u | 2u), "u;");
+		statement("if (spvCandStage != 4294967295u) { ctx.stages[spvCandStage](ctx); }");
+		// A procedural geometry whose group has no intersection stage yields no hits, and an
+		// intersection stage that reported nothing in range likewise commits nothing.
+		statement("if ((ctx.rtHitStatus & ", 2u, "u) != 0u)");
+		statement("    spvQ.commit_bounding_box_intersection(ctx.rayTMax);");
+		end_scope();
+		statement("ctx.shaderRecord = spvPrevRecord;");
+		// OpTerminateRayKHR accepts the current hit and stops the ray. The loop owns its own
+		// iteration, so unlike the intersection-function path — where Metal cannot be stopped
+		// per candidate and later candidates must reject themselves (ABI §3a's documented
+		// deviation) — the terminate is exact here.
+		statement("if ((ctx.rtHitStatus & ", 4u, "u) != 0u) { break; }");
+		end_scope();
+		statement("ctx.rtHitStatus = spvPrevHitStatus;");
+
+		statement("if (spvQ.get_committed_intersection_type() == intersection_type::triangle)");
+		begin_scope();
+		statement("ctx.rayTMax = spvQ.get_committed_distance();");
+		statement("ctx.instanceId = spvQ.get_committed_instance_id();");
+		statement("ctx.instanceCustomIndex = spvQ.get_committed_user_instance_id();");
+		statement("ctx.geometryIndex = spvQ.get_committed_geometry_id();");
+		statement("ctx.primitiveId = spvQ.get_committed_primitive_id();");
+		statement("ctx.barycentrics = spvQ.get_committed_triangle_barycentric_coord();");
+		statement("ctx.hitKind = spvQ.is_committed_triangle_front_facing() ? 254u : 255u;");
+		statement("ctx.objectToWorld = spvQ.get_committed_object_to_world_transform();");
+		statement("ctx.worldToObject = spvQ.get_committed_world_to_object_transform();");
+		statement("ctx.objectRayOrigin = ctx.worldToObject * float4(origin, 1.0);");
+		statement("ctx.objectRayDirection = ctx.worldToObject * float4(dir, 0.0);");
+		statement("if (ctx.hitAttributes != nullptr)");
+		statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = ctx.barycentrics;");
+		statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+		statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[ctx.instanceId] : 0u;");
+		statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * "
+		          "(spvInstOfs + sbtOffset + sbtStride * ctx.geometryIndex);");
+		emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+		end_scope();
+		statement("else if (spvQ.get_committed_intersection_type() == intersection_type::bounding_box)");
+		begin_scope();
+		// hitKind and the hit attributes are already the winning report's: every accepted
+		// report writes them and every rejected one puts them back, so what survives the
+		// loop describes the committed hit.
+		statement("ctx.rayTMax = spvQ.get_committed_distance();");
+		statement("ctx.instanceId = spvQ.get_committed_instance_id();");
+		statement("ctx.instanceCustomIndex = spvQ.get_committed_user_instance_id();");
+		statement("ctx.geometryIndex = spvQ.get_committed_geometry_id();");
+		statement("ctx.primitiveId = spvQ.get_committed_primitive_id();");
+		statement("ctx.barycentrics = float2(0.0);");
+		statement("ctx.objectToWorld = spvQ.get_committed_object_to_world_transform();");
+		statement("ctx.worldToObject = spvQ.get_committed_world_to_object_transform();");
+		statement("ctx.objectRayOrigin = ctx.worldToObject * float4(origin, 1.0);");
+		statement("ctx.objectRayDirection = ctx.worldToObject * float4(dir, 0.0);");
+		statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+		statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[ctx.instanceId] : 0u;");
+		statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * "
+		          "(spvInstOfs + sbtOffset + sbtStride * ctx.geometryIndex);");
+		emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+		end_scope();
+		statement("else");
+		begin_scope();
+		statement("ulong spvRecAddr = ctx.missSBTAddress + ctx.missSBTStride * missIdx;");
+		statement("device const spvShaderGroupHandle* spvRec = "
+		          "reinterpret_cast<device const spvShaderGroupHandle*>(spvRecAddr);");
+		// NULL-RECORD SITE 2 of 5 (miss, software-traversal flavour). A zeroed miss record is
+		// a null miss shader (VUID-vkCmdTraceRaysKHR-flags-03511): nothing runs, the payload
+		// keeps whatever the raygen left in it.
+		statement("if (ctx.missSBTAddress != 0ul && spvRec->fnIndex[0] != 4294967295u && spvRecLive(spvRec))");
+		begin_scope();
+		statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
+		statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
+		statement(false
+		              ? "::spvDispatchMiss(spvRec->fnIndex[0], ctx);"
+		              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
+		statement("ctx.shaderRecord = spvPrevRecord;");
+		end_scope();
+		end_scope();
+		statement("for (uint i = 0; i < 32u; i++) { ctx.rtHitAttrs[i] = spvPrevAttrBytes[i]; }");
+		emit_ctx_restore();
+		end_scope();
+		statement("");
+		return;
+	}
+	// ---------------------------------------------------------------------------------
+
+	bool dual_kind = use_ifb && msl_options.rt_procedural_hit_groups;
+	bool plain_tri_pass = dual_kind && false;
+	if (use_ifb && !dual_kind)
+	{
+		statement("intersector<triangle_data, instancing, world_space_data, intersection_function_buffer> spvTrav;");
+		emit_trav_flags("spvTrav");
+		statement("if ((spvEffFlags & ", RayFlagsSkipTrianglesKHRMask, "u) != 0)");
+		statement("    spvTrav.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+		statement("if ((spvEffFlags & ", RayFlagsSkipAABBsKHRMask, "u) != 0)");
+		statement("    spvTrav.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+	}
+	// Same split as the software flavour above — save the caller's pointer only when
+	// there is a caller to protect; always re-point it at this trace's payload.
+	if (save_ctx)
+		statement("thread uchar* spvPrevPayload = ctx.payload;");
+	statement("ctx.payload = static_cast<thread uchar*>(payload);");
+	if (use_ifb)
+	{
+		statement("intersection_function_buffer_arguments spvIfba;");
+		statement("spvIfba.intersection_function_stride = ctx.hitSBTStride;");
+		statement("spvTP.schedulerParams = ctx.schedulerParams;");
+		// §3a: the traversed TLAS's address rides the traversal payload so the intersection
+		// prologue (spvHitRecordAddr) can index that TLAS's own table at +16.
+		statement("spvTP.vk_tlas = vk_tlas;");
+		statement("spvTP.launchId = ctx.launchId;");
+		statement("spvTP.sbtRecordOffset = sbtOffset;");
+		statement("spvTP.sbtRecordStride = sbtStride;");
+		statement("spvTP.incomingRayFlags = flags;");
+		statement("spvTP.cullMask = cullMask;");
+		statement("spvTP.committedHitKind = 0u;");
+		statement("spvTP.terminated = 0u;");
+		// Fold payload copy size at compile time from the template parameter against the field's
+		// capacity (`rt_trav_payload_bytes()`) so LLVM eliminates min() and small copy loops.
+		statement("constexpr uint spvCopySize = (spvPayloadBytes < ", rt_trav_payload_bytes(), "u) ? spvPayloadBytes : ",
+		          rt_trav_payload_bytes(), "u;");
+		statement("thread uchar* spvPayloadPtr = static_cast<thread uchar*>(payload);");
+		statement("for (uint i = 0; i < spvCopySize; i++) { spvTP.appPayload[i] = spvPayloadPtr[i]; }");
+		statement("const constant spvSchedulerParams* spvSched = reinterpret_cast<const constant spvSchedulerParams*>(ctx.schedulerParams);");
+		statement("ulong spvCompactRawMax = spvSched->compactIFBMaxBytes;");
+		statement("ulong spvCompactMinStride = select(4096ul, 32ul, (spvCompactRawMax & 1ul) != 0ul);");
+		statement("ulong spvCompactBankBytes = (spvCompactRawMax & ~127ul) >> 1;");
+		statement("bool spvCompactZeroStride = ((spvCompactRawMax & 1ul) != 0ul) && (ctx.hitSBTStride == 0ul);");
+		auto emit_compact_ifb_override = [this](uint32_t bank_index, bool reset_stride) {
+			if (reset_stride)
+				statement("spvIfba.intersection_function_stride = ctx.hitSBTStride;");
+			statement("if (ctx.hitSBTStride >= spvCompactMinStride || spvCompactZeroStride)");
+			begin_scope();
+			statement("ulong spvCompactIFB = spvSched->compactIFBAddress;");
+			statement("if (spvCompactIFB != 0ul && spvCompactBankBytes >= 8ul && ctx.hitSBTAddress != 0ul && ctx.hitSBTSize >= 32ul)");
+			begin_scope();
+			statement("ulong spvCompactSize = spvCompactZeroStride ? 8ul : min((((ctx.hitSBTSize - 32ul) / max(ctx.hitSBTStride, 1ul)) + 1ul) * 8ul, spvCompactBankBytes);");
+			if (bank_index == 0u)
+				statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(spvCompactIFB);");
+			else
+				statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(spvCompactIFB + spvCompactBankBytes);");
+			statement("spvIfba.intersection_function_buffer_size = spvCompactSize;");
+			statement("spvIfba.intersection_function_stride = spvCompactZeroStride ? 0u : 8u;");
+			end_scope();
+			end_scope();
+			if (false)
+				statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(reinterpret_cast<ulong>(spvIfba.intersection_function_buffer) & ~63ul);");
+		};
+		if (!dual_kind)
+		{
+			// NULL-RECORD NON-SITE 2 of 3: the intersection-function-buffer handles at +0
+			// (and at +8 for the dual-kind triangle bank below) are NOT guarded, and need
+			// no guard. There is no call site of OURS here at all — Metal reads the handle
+			// out of the app hit SBT itself, per record. A zeroed record holds handle 0
+			// there, which is exactly what this driver already writes for a hit group with
+			// no traversal-time function, so Metal takes its own "no function" path.
+			// Placing the primary handle bank at +0 ensures the 64-byte-aligned hit SBT
+			// base (shaderGroupBaseAlignment = 64) satisfies Apple10+ hardware intersection function tables,
+			// which masks off low base-address alignment bits (& ~63).
+			statement("spvTrav.set_base_id(sbtOffset);");
+			statement("spvTrav.set_geometry_multiplier(sbtStride);");
+			statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(ctx.hitSBTAddress + 0ul);");
+			statement("spvIfba.intersection_function_buffer_size = (ctx.hitSBTSize > 0ul) ? (ctx.hitSBTSize - 0ul) : 0ul;");
+			emit_compact_ifb_override(0u, false);
+			statement("auto spvResult = spvTrav.intersect(ray(origin, dir, tmin, spvEffTMax), as, cullMask, spvIfba, spvTP);");
+		}
+		else
+		{
+			// Dual-role hit groups (any-hit + intersection) serve both geometry
+			// kinds from one record, but a function-buffer entry holds one handle
+			// of one kind and a mismatch is undefined (causes a GPU fault when mixing geometry types
+			// in one intersection call). Traverse per kind: triangles in Pass 1 (plain
+			// hardware intersector with zero IFB when plain_tri_pass, else per-kind
+			// triangle bank), procedural AABBs in Pass 2 from +0, closest commit wins.
+			statement("intersection_result<triangle_data, instancing, world_space_data, intersection_function_buffer> spvResult;");
+			statement("uint spvResSel = 0u;");
+			statement("float spvClampT = spvEffTMax;");
+			statement("if ((spvEffFlags & ", RayFlagsSkipTrianglesKHRMask, "u) == 0u)");
+			begin_scope();
+			if (plain_tri_pass)
+			{
+				// Case A (hasIsectStage && !hasAnyHitStage): no triangle hit group carries
+				// an any-hit stage, so Pass 1 needs no IFB and no spvTravPayload. Route
+				// opacity-cull rays through intersection_query (respecting per-geometry/instance
+				// opacity) and all other rays through plain HW intersector.
+				auto emit_plain_tri_pass = [this, &emit_trav_flags]() {
+					statement("intersector<triangle_data, instancing, world_space_data> spvPlainTrav;");
+					emit_trav_flags("spvPlainTrav");
+					statement("spvPlainTrav.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+					statement("auto spvPlainRes = spvPlainTrav.intersect(ray(origin, dir, tmin, spvEffTMax), as, cullMask);");
+					statement("if (spvPlainRes.type == intersection_type::triangle)");
+					begin_scope();
+					statement("spvResult.type = intersection_type::triangle;");
+					statement("spvResult.distance = spvPlainRes.distance;");
+					statement("spvResult.instance_id = spvPlainRes.instance_id;");
+					statement("spvResult.user_instance_id = spvPlainRes.user_instance_id;");
+					statement("spvResult.geometry_id = spvPlainRes.geometry_id;");
+					statement("spvResult.primitive_id = spvPlainRes.primitive_id;");
+					statement("spvResult.triangle_barycentric_coord = spvPlainRes.triangle_barycentric_coord;");
+					statement("spvResult.triangle_front_facing = spvPlainRes.triangle_front_facing;");
+					statement("spvResult.object_to_world_transform = spvPlainRes.object_to_world_transform;");
+					statement("spvResult.world_to_object_transform = spvPlainRes.world_to_object_transform;");
+					statement("spvResSel = 1u; spvClampT = spvPlainRes.distance;");
+					end_scope();
+				};
+				if (!is_intersection_function_stage())
+				{
+					statement("if ((spvEffFlags & ", (RayFlagsCullOpaqueKHRMask | RayFlagsCullNoOpaqueKHRMask), "u) != 0u)");
+					begin_scope();
+					statement("intersection_query<instancing, triangle_data> spvQ;");
+					statement("intersection_params spvQP;");
+					emit_trav_flags("spvQP");
+					statement("spvQP.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+					statement("spvQ.reset(ray(origin, dir, tmin, spvEffTMax), as, cullMask, spvQP);");
+					statement("while (spvQ.next())");
+					begin_scope();
+					statement("if (spvQ.get_candidate_intersection_type() == intersection_type::triangle)");
+					statement("    spvQ.commit_triangle_intersection();");
+					end_scope();
+					statement("if (spvQ.get_committed_intersection_type() == intersection_type::triangle)");
+					begin_scope();
+					statement("spvResult.type = intersection_type::triangle;");
+					statement("spvResult.distance = spvQ.get_committed_distance();");
+					statement("spvResult.instance_id = spvQ.get_committed_instance_id();");
+					statement("spvResult.user_instance_id = spvQ.get_committed_user_instance_id();");
+					statement("spvResult.geometry_id = spvQ.get_committed_geometry_id();");
+					statement("spvResult.primitive_id = spvQ.get_committed_primitive_id();");
+					statement("spvResult.triangle_barycentric_coord = spvQ.get_committed_triangle_barycentric_coord();");
+					statement("spvResult.triangle_front_facing = spvQ.is_committed_triangle_front_facing();");
+					statement("spvResult.object_to_world_transform = spvQ.get_committed_object_to_world_transform();");
+					statement("spvResult.world_to_object_transform = spvQ.get_committed_world_to_object_transform();");
+					statement("spvResSel = 1u; spvClampT = spvResult.distance;");
+					end_scope();
+					end_scope();
+					statement("else");
+					begin_scope();
+					emit_plain_tri_pass();
+					end_scope();
+				}
+				else
+				{
+					emit_plain_tri_pass();
+				}
+			}
+			else
+			{
+				statement("intersector<triangle_data, instancing, world_space_data, intersection_function_buffer> spvTrav;");
+				emit_trav_flags("spvTrav");
+				statement("spvTrav.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+				statement("spvTrav.set_base_id(sbtOffset);");
+				statement("spvTrav.set_geometry_multiplier(sbtStride);");
+				statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(ctx.hitSBTAddress + 8ul);");
+				statement("spvIfba.intersection_function_buffer_size = (ctx.hitSBTSize > 8ul) ? (ctx.hitSBTSize - 8ul) : 0ul;");
+				emit_compact_ifb_override(1u, false);
+				statement("spvResult = spvTrav.intersect(ray(origin, dir, tmin, spvEffTMax), as, cullMask, spvIfba, spvTP);");
+				statement("if (spvResult.type == intersection_type::triangle) { spvResSel = 1u; spvClampT = spvResult.distance; }");
+			}
+			end_scope();
+			statement("if ((spvEffFlags & ", RayFlagsSkipAABBsKHRMask, "u) == 0u && !(spvResSel != 0u && (spvEffFlags & ",
+			          RayFlagsTerminateOnFirstHitKHRMask, "u) != 0u))");
+			begin_scope();
+			statement("intersector<triangle_data, instancing, world_space_data, intersection_function_buffer> spvTrav;");
+			// Triangle CULLING alone applies only after entry consultation
+			// (probe-observed), so non-opaque triangle candidates would still
+			// call the +0 bbox-kind handle. Forcing triangles opaque prevents
+			// consultation, and the cull then drops their plain commits. With
+			// opacity-CULL ray flags the forced view would cull wrongly; keep
+			// the per-flag opacity there (narrow pre-existing hazard).
+			statement("if ((spvEffFlags & ", (RayFlagsCullOpaqueKHRMask | RayFlagsCullNoOpaqueKHRMask), "u) == 0u)");
+			statement("    spvTrav.force_opacity(forced_opacity::opaque);");
+			statement("else");
+			begin_scope();
+			emit_trav_flags("spvTrav");
+			end_scope();
+			statement("spvTrav.accept_any_intersection((spvEffFlags & ", RayFlagsTerminateOnFirstHitKHRMask, "u) != 0);");
+			statement("spvTrav.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+			statement("spvTrav.set_base_id(sbtOffset);");
+			statement("spvTrav.set_geometry_multiplier(sbtStride);");
+			statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(ctx.hitSBTAddress + 0ul);");
+			statement("spvIfba.intersection_function_buffer_size = (ctx.hitSBTSize > 0ul) ? (ctx.hitSBTSize - 0ul) : 0ul;");
+			emit_compact_ifb_override(0u, true);
+			statement("auto spvResult2 = spvTrav.intersect(ray(origin, dir, tmin, spvClampT), as, cullMask, spvIfba, spvTP);");
+			statement("if (spvResult2.type == intersection_type::bounding_box) { spvResult = spvResult2; spvResSel = 2u; }");
+			end_scope();
+		}
+		statement("for (uint i = 0; i < spvCopySize; i++) { spvPayloadPtr[i] = spvTP.appPayload[i]; }");
+		if (force_tier1_skip_chit)
+		{
+			// Constant RayFlagsSkipClosestHitShaderKHR on an IFB trace skips closest-hit
+			// dispatch, vk_tlas + 16 SBT offset loads, and hit-context matrix copies while
+			// preserving the empty hit guard so committed hits do not fall through to Miss.
+			if (dual_kind)
+				statement("if (spvResSel == 1u || spvResSel == 2u) {}");
+			else
+				statement("if (spvResult.type == intersection_type::triangle) {}");
+		}
+		else
+		{
+			if (dual_kind)
+				statement("if (spvResSel == 1u)");
+			else
+				statement("if (spvResult.type == intersection_type::triangle)");
+			begin_scope();
+			statement("ctx.rayTMax = spvResult.distance;");
+			statement("ctx.instanceId = spvResult.instance_id;");
+			statement("ctx.instanceCustomIndex = spvResult.user_instance_id;");
+			statement("ctx.geometryIndex = spvResult.geometry_id;");
+			statement("ctx.primitiveId = spvResult.primitive_id;");
+			statement("ctx.barycentrics = spvResult.triangle_barycentric_coord;");
+			statement("ctx.hitKind = spvResult.triangle_front_facing ? 254u : 255u;");
+			statement("ctx.objectToWorld = spvResult.object_to_world_transform;");
+			statement("ctx.worldToObject = spvResult.world_to_object_transform;");
+			statement("ctx.objectRayOrigin = spvResult.world_to_object_transform * float4(origin, 1.0);");
+			statement("ctx.objectRayDirection = spvResult.world_to_object_transform * float4(dir, 0.0);");
+			statement("if (ctx.hitAttributes != nullptr)");
+			statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = spvResult.triangle_barycentric_coord;");
+			statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+			statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[spvResult.instance_id] : 0u;");
+			statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * (spvInstOfs + sbtOffset + sbtStride * spvResult.geometry_id);");
+			emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+			end_scope();
+			if (dual_kind) // omit dead bounding_box committed-hit arm on triangle-only IFB
+			{
+				// Committed procedural hit: ids and transforms come from the
+				// intersector result; the reported hit kind and the winning
+				// OpReportIntersectionKHR's attribute snapshot come back in the
+				// traversal payload. Pruned when !dual_kind (triangle-only IFB).
+				statement("else if (spvResSel == 2u)");
+				begin_scope();
+				statement("ctx.rayTMax = spvResult.distance;");
+				statement("ctx.instanceId = spvResult.instance_id;");
+				statement("ctx.instanceCustomIndex = spvResult.user_instance_id;");
+				statement("ctx.geometryIndex = spvResult.geometry_id;");
+				statement("ctx.primitiveId = spvResult.primitive_id;");
+				statement("ctx.barycentrics = float2(0.0);");
+				statement("ctx.hitKind = spvTP.committedHitKind;");
+				statement("ctx.objectToWorld = spvResult.object_to_world_transform;");
+				statement("ctx.worldToObject = spvResult.world_to_object_transform;");
+				statement("ctx.objectRayOrigin = spvResult.world_to_object_transform * float4(origin, 1.0);");
+				statement("ctx.objectRayDirection = spvResult.world_to_object_transform * float4(dir, 0.0);");
+				statement("if (ctx.hitAttributes != nullptr)");
+				// Reads the ray_data field, so the bound is ITS capacity. The
+				// destination (spvLocalHitAttrs) stays a full 32 bytes — it is `thread` storage in
+				// the tracing stage's own frame, not part of the traversal record, and shrinking it
+				// would buy nothing the measurement found.
+				statement("    for (uint i = 0; i < ", rt_trav_hit_attribute_bytes(),
+				          "u; i++) { ctx.hitAttributes[i] = spvTP.hitAttributes[i]; }");
+				statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+				statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[spvResult.instance_id] : 0u;");
+				statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * (spvInstOfs + sbtOffset + sbtStride * spvResult.geometry_id);");
+				emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+				end_scope();
+			}
+		}
+	}
+	else
+	{
+		// 3-tier hardware intersector<> pruning on non-IFB hardware traces:
+		//   Tier 1 (spvConstSkipChit || !rt_has_closest_hit_stage): intersector<instancing> +
+		//     intersection_result<instancing>; omit all hit ctx.* writes, TLAS +16 load, and chit dispatch.
+		//   Tier 2 (!Tier1 && !rt_needs_world_space_data): intersector<triangle_data, instancing> +
+		//     omit world/object transform and object ray assignments.
+		//   Tier 3: full <triangle_data, instancing, world_space_data>.
+		//
+		// The function-less plain intersector treats EVERY candidate as opaque
+		// (nothing could reject a non-opaque one), so Metal-level opacity culling
+		// acts on the wrong opacity — CullOpaqueKHR culls even non-opaque
+		// geometry (hardware-verified for per-instance opacity/cull flags).
+		// An intersection_query respects true geometry/instance opacity, so
+		// opacity-cull rays walk one instead, committing every triangle
+		// candidate (there is no any-hit in a plain-path pipeline; procedural
+		// candidates have no intersection shader and are ignored).
+		// NOT in any-hit/intersection stages: AIR forbids allocating an
+		// intersection_query inside an intersection function (even dead code
+		// risks the verifier), and those stages cannot execute OpTraceRayKHR
+		// anyway — their helper emission keeps the bare intersector path.
+		bool emit_query_fallback = !is_intersection_function_stage();
+		auto emit_non_ifb_arm = [&](bool tier1_skip_chit) {
+			const bool need_world = !tier1_skip_chit && true;
+			const char *tag_list = tier1_skip_chit ? "instancing"
+			                                       : (need_world ? "triangle_data, instancing, world_space_data"
+			                                                     : "triangle_data, instancing");
+			statement("intersector<", tag_list, "> spvTrav;");
+			emit_trav_flags("spvTrav");
+			statement("if ((spvEffFlags & ", RayFlagsSkipTrianglesKHRMask, "u) != 0)");
+			statement("    spvTrav.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+			statement("if ((spvEffFlags & ", RayFlagsSkipAABBsKHRMask, "u) != 0)");
+			statement("    spvTrav.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+			statement("intersection_result<", tag_list, "> spvResult;");
+			if (emit_query_fallback)
+			{
+				statement("if ((spvEffFlags & ", (RayFlagsCullOpaqueKHRMask | RayFlagsCullNoOpaqueKHRMask), "u) != 0u)");
+				begin_scope();
+				statement("intersection_query<instancing, triangle_data> spvQ;");
+				statement("intersection_params spvQP;");
+				statement("if ((spvEffFlags & ", RayFlagsOpaqueKHRMask, "u) != 0)");
+				statement("    spvQP.force_opacity(forced_opacity::opaque);");
+				statement("if ((spvEffFlags & ", RayFlagsNoOpaqueKHRMask, "u) != 0)");
+				statement("    spvQP.force_opacity(forced_opacity::non_opaque);");
+				statement("spvQP.accept_any_intersection((spvEffFlags & ", RayFlagsTerminateOnFirstHitKHRMask, "u) != 0);");
+				statement("if ((spvEffFlags & ", RayFlagsCullBackFacingTrianglesKHRMask, "u) != 0)");
+				statement("    spvQP.set_triangle_cull_mode(triangle_cull_mode::back);");
+				statement("if ((spvEffFlags & ", RayFlagsCullFrontFacingTrianglesKHRMask, "u) != 0)");
+				statement("    spvQP.set_triangle_cull_mode(triangle_cull_mode::front);");
+				statement("if ((spvEffFlags & ", RayFlagsCullOpaqueKHRMask, "u) != 0)");
+				statement("    spvQP.set_opacity_cull_mode(opacity_cull_mode::opaque);");
+				statement("if ((spvEffFlags & ", RayFlagsCullNoOpaqueKHRMask, "u) != 0)");
+				statement("    spvQP.set_opacity_cull_mode(opacity_cull_mode::non_opaque);");
+				statement("if ((spvEffFlags & ", RayFlagsSkipTrianglesKHRMask, "u) != 0)");
+				statement("    spvQP.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+				statement("if ((spvEffFlags & ", RayFlagsSkipAABBsKHRMask, "u) != 0)");
+				statement("    spvQP.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+				statement("spvQ.reset(ray(origin, dir, tmin, spvEffTMax), as, cullMask, spvQP);");
+				statement("while (spvQ.next())");
+				begin_scope();
+				statement("if (spvQ.get_candidate_intersection_type() == intersection_type::triangle)");
+				statement("    spvQ.commit_triangle_intersection();");
+				end_scope();
+				statement("if (spvQ.get_committed_intersection_type() == intersection_type::triangle)");
+				begin_scope();
+				if (!tier1_skip_chit)
+				{
+					statement("ctx.rayTMax = spvQ.get_committed_distance();");
+					statement("ctx.instanceId = spvQ.get_committed_instance_id();");
+					statement("ctx.instanceCustomIndex = spvQ.get_committed_user_instance_id();");
+					statement("ctx.geometryIndex = spvQ.get_committed_geometry_id();");
+					statement("ctx.primitiveId = spvQ.get_committed_primitive_id();");
+					statement("ctx.barycentrics = spvQ.get_committed_triangle_barycentric_coord();");
+					statement("ctx.hitKind = spvQ.is_committed_triangle_front_facing() ? 254u : 255u;");
+					if (need_world)
+					{
+						statement("ctx.objectToWorld = spvQ.get_committed_object_to_world_transform();");
+						statement("ctx.worldToObject = spvQ.get_committed_world_to_object_transform();");
+						statement("ctx.objectRayOrigin = ctx.worldToObject * float4(origin, 1.0);");
+						statement("ctx.objectRayDirection = ctx.worldToObject * float4(dir, 0.0);");
+					}
+					statement("if (ctx.hitAttributes != nullptr)");
+					statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = ctx.barycentrics;");
+					statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+					statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[ctx.instanceId] : 0u;");
+					statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * (spvInstOfs + sbtOffset + sbtStride * ctx.geometryIndex);");
+					emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+				}
+				statement("spvResSel = 3u;");
+				end_scope();
+				end_scope();
+				statement("else");
+				begin_scope();
+				statement("spvResult = spvTrav.intersect(ray(origin, dir, tmin, spvEffTMax), as, cullMask);");
+				statement("if (spvResult.type == intersection_type::triangle) { spvResSel = 1u; }");
+				end_scope();
+			}
+			else
+			{
+				statement("spvResult = spvTrav.intersect(ray(origin, dir, tmin, spvEffTMax), as, cullMask);");
+				statement("if (spvResult.type == intersection_type::triangle) { spvResSel = 1u; }");
+			}
+			if (!tier1_skip_chit)
+			{
+				statement("if (spvResSel == 1u)");
+				begin_scope();
+				statement("ctx.rayTMax = spvResult.distance;");
+				statement("ctx.instanceId = spvResult.instance_id;");
+				statement("ctx.instanceCustomIndex = spvResult.user_instance_id;");
+				statement("ctx.geometryIndex = spvResult.geometry_id;");
+				statement("ctx.primitiveId = spvResult.primitive_id;");
+				statement("ctx.barycentrics = spvResult.triangle_barycentric_coord;");
+				statement("ctx.hitKind = spvResult.triangle_front_facing ? 254u : 255u;");
+				if (need_world)
+				{
+					statement("ctx.objectToWorld = spvResult.object_to_world_transform;");
+					statement("ctx.worldToObject = spvResult.world_to_object_transform;");
+					statement("ctx.objectRayOrigin = spvResult.world_to_object_transform * float4(origin, 1.0);");
+					statement("ctx.objectRayDirection = spvResult.world_to_object_transform * float4(dir, 0.0);");
+				}
+				statement("if (ctx.hitAttributes != nullptr)");
+				statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = spvResult.triangle_barycentric_coord;");
+				statement("uint spvInstOfs = (vk_tlas != 0ul) ?");
+				statement("    reinterpret_cast<device const uint*>(vk_tlas + 16ul)[spvResult.instance_id] : 0u;");
+				statement("ulong spvRecAddr = ctx.hitSBTAddress + ctx.hitSBTStride * (spvInstOfs + sbtOffset + sbtStride * spvResult.geometry_id);");
+				emit_hit_dispatch(RayFlagsSkipClosestHitShaderKHRMask);
+				end_scope();
+			}
+		};
+		const bool tier1_skip_chit = force_tier1_skip_chit || !true;
+		statement("uint spvResSel = 0u;");
+		emit_non_ifb_arm(tier1_skip_chit);
+	}
+	statement(!use_ifb ? "if (spvResSel == 0u)" : "else");	// 3u = the opacity-cull query path already dispatched its hit
+	begin_scope();
+	// A zero miss-SBT region is legal (no miss shader executes); dereferencing
+	// address 0 GPU-faults the invocation and loses all its prior writes.
+	statement("ulong spvRecAddr = ctx.missSBTAddress + ctx.missSBTStride * missIdx;");
+	statement("device const spvShaderGroupHandle* spvRec = reinterpret_cast<device const spvShaderGroupHandle*>(spvRecAddr);");
+	// NULL-RECORD SITE 3 of 5 (miss, hardware-traversal flavour — plain and ifb).
+	// Same rule as site 2: a zeroed miss record runs nothing.
+	statement("if (ctx.missSBTAddress != 0ul && spvRec->fnIndex[0] != 4294967295u && spvRecLive(spvRec))");
+	begin_scope();
+	statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
+	statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
+	statement(false
+	              ? "::spvDispatchMiss(spvRec->fnIndex[0], ctx);"
+	              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
+	statement("ctx.shaderRecord = spvPrevRecord;");
+	end_scope();
+	end_scope();
+	emit_ctx_restore();
+	end_scope();
+	statement("");
+}
+
 void CompilerMSL::emit_custom_functions()
 {
 	// Use when outputting overloaded functions to cover different address spaces.
@@ -9807,6 +11269,12 @@ void CompilerMSL::emit_custom_functions()
 
 	if (spv_function_implementations.count(SPVFuncImplArrayCopyMultidim))
 		spv_function_implementations.insert(SPVFuncImplArrayCopy);
+
+	// Inline AS header: every OpTraceRayKHR call site derives its Metal structure from the
+	// Vulkan address through spvTlasFromAddress and hands it to spvTraceRay (emitted by the
+	// dispatch-context case, every flavor), so the helper rides with the dispatch context.
+	if (spv_function_implementations.count(SPVFuncImplRayDispatchContext))
+		spv_function_implementations.insert(SPVFuncImplAccelerationStructureFromAddress);
 
 	if (spv_function_implementations.count(SPVFuncImplDynamicImageSampler))
 	{
@@ -12640,6 +14108,343 @@ void CompilerMSL::emit_custom_functions()
 			statement("       ((tmax < 0x1p-126f) ? 0x1p-126f : as_type<float>(as_type<uint>(tmax) + 1u));");
 			end_scope();
 			statement("");
+			break;
+
+		case SPVFuncImplAccelerationStructureFromAddress:
+			// The Metal structure behind a
+			// Vulkan acceleration-structure device address. The first 8 bytes of the AS range
+			// hold the Metal resource ID, written by the driver at the first build or copy in
+			// exactly the form an argument-buffer slot holds it, so the handle is read straight
+			// from device memory.
+			//
+			// Keep this as a single unconditional load with no null branch: a data-dependent
+			// check in front of intersect() causes severe traversal regression on Apple Silicon.
+			// For legal VK_NULL_HANDLE descriptors the driver binds the address of a resident
+			// zeroed null range whose header word is resource ID 0, so the unconditional load
+			// yields Metal's null acceleration structure (no intersection). A zero from
+			// OpConvertUToAccelerationStructureKHR is invalid usage (VUID-RuntimeSpirv-
+			// OpTraceRayKHR-06359, -OpRayQueryInitializeKHR-06352) and is not redirected.
+			statement(rt_preamble_inline_attr(is_ray_tracing_stage() ||
+			                                  is_intersection_function_stage()));
+			statement("raytracing::instance_acceleration_structure spvTlasFromAddress(ulong addr)");
+			begin_scope();
+			statement("return *reinterpret_cast<const device raytracing::instance_acceleration_structure*>(addr);");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplRaySchedulerParams:
+			// The scheduler-params mirror (CPU: MVKRayTracingSchedulerParams,
+			// append-only; the scheduler kernel binds it from a device buffer and
+			// paramsAddress is its own device address).
+			statement("struct spvSchedulerParams");
+			begin_scope();
+			statement("uint3 launchSize;");
+			statement("ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;");
+			statement("ulong missSBTAddress, missSBTStride, missSBTSize;");
+			statement("ulong hitSBTAddress, hitSBTStride, hitSBTSize;");
+			statement("ulong callableSBTAddress, callableSBTStride, callableSBTSize;");
+			statement("ulong descriptorSets[8];");
+			statement("ulong pushConstants;");
+			statement("ulong launchSizeAddress;");
+			statement("ulong indirectCommand2Address;");
+			statement("ulong paramsAddress;");
+			// 64-bit-atomics emulation lock table (emulate_device_atomic64), per-launch
+			// sampler reduction record table (emulate_sampler_reduction), compact
+			// 16B-stride IFB handle buffer for >= 4096B hit SBT strides on < Apple10,
+			// Leaf-RT device robust zero buffer address, and RT dynamic buffer
+			// offset table address:
+			// 16 + 12*8 + 64 + 10*8 = 256 (16-byte uint3 alignment).
+			statement("ulong atomic64LockTable;");
+			statement("ulong samplerRecords;");
+			statement("ulong compactIFBAddress;");
+			statement("ulong compactIFBMaxBytes;");
+			statement("ulong robustZeroAddress;");
+			statement("ulong dynamicOffsets;");
+			end_scope_decl();
+			statement("");
+			break;
+
+		case SPVFuncImplRayTravPayload:
+			// The traversal payload (RT pipeline ABI): the
+			// ray_data struct that rides through the Metal intersector so any-hit
+			// and intersection stages executing during traversal can reach what
+			// they need. ray_data storage is a direct traversal-throughput cost on
+			// Apple GPUs (measured ~1.8x -> ~3.3x of a payload-free intersect()
+			// going from 160 to 256 bytes), so all per-DISPATCH state lives behind
+			// one device address of the scheduler-params block (spvSchedulerParams
+			// below); only per-trace/per-thread state rides in the payload. The
+			// intersection-stage prologue re-derives the per-dispatch values —
+			// including the vkCmdTraceRaysIndirect(2)KHR on-GPU overrides — which
+			// runs once per traversal-time function invocation instead of taxing
+			// every trace. Emitted identically in every stage module of a pipeline
+			// (both capacities are per-pipeline constants), so the layouts always
+			// agree.
+			//
+			// Traversal payload size directly impacts ray-tracing throughput on Apple Silicon,
+			// so both appPayload and hitAttributes are sized from what the pipeline
+			// declares rather than from a fixed 64 / 32. The byte-by-byte copies below
+			// measured FLAT against word copies and stay exactly as they are.
+			//
+			// ORDER: appPayload FIRST, at offset 32, then hitAttributes. Only appPayload
+			// takes typed `ray_data` references (e.g. ray_data float3&), so only it needs
+			// a 16-byte-aligned offset and a 16-byte granule; hitAttributes is byte-copied
+			// at every one of its uses and can therefore be sized on an 8-byte granule.
+			// The old order put hitAttributes first, which is why it had to be a fixed 32:
+			// any byte-granular size there moves appPayload off its 16-byte offset (an
+			// 8-byte attribute size would have landed it at 40, not a legal home for a
+			// float4).
+			statement("struct spvTravPayload");
+			begin_scope();
+			statement("ulong schedulerParams;");
+			// Inline AS header ABI: the Vulkan device address of the TLAS
+			// being traversed, so the intersection prologue and the embedded any-hit reach
+			// its per-instance SBT-offset table at vk_tlas + 16 (§6.1). Offset 8: it fills
+			// the 8-byte alignment hole before launchId — sizeof is UNCHANGED (96 + N).
+			statement("ulong vk_tlas;");
+			statement("uint3 launchId;");
+			statement("uchar appPayload[", rt_trav_payload_bytes(), "];");
+			statement("uchar hitAttributes[", rt_trav_hit_attribute_bytes(), "];");
+			statement("uint sbtRecordOffset;");
+			statement("uint sbtRecordStride;");
+			statement("uint incomingRayFlags;");
+			statement("uint cullMask;");
+			statement("uint committedHitKind;");
+			statement("uint terminated;");
+			end_scope_decl();
+			statement("");
+			// Metal return convention for bounding-box intersection functions.
+			statement("struct spvIsectResult");
+			begin_scope();
+			statement("bool accept [[accept_intersection]];");
+			statement("float distance [[distance]];");
+			end_scope_decl();
+			statement("");
+			// The Vulkan hit-record address for the candidate being shaded, from
+			// the spec's SBT indexing formula (same formula Metal used to select
+			// the intersection function: the ifb mirrors the hit SBT region). The
+			// hit-SBT region arrives pre-resolved from the prologue (indirect2
+			// overrides applied there); the per-instance SBT offset is read from
+			// the traversed TLAS's own header table at trav.vk_tlas + 16 (ABI §6.1,
+			// §4) — the traversal payload carries that address (§3a).
+			statement(rt_preamble_inline_attr(true));
+			statement("ulong spvHitRecordAddr(ray_data spvTravPayload& trav, ulong hitSBTAddress, ulong hitSBTStride,");
+			statement("                       uint instanceId, uint geometryId)");
+			begin_scope();
+			statement("uint spvInstOfs = (trav.vk_tlas != 0ul) ?");
+			statement("    reinterpret_cast<device const uint*>(trav.vk_tlas + 16ul)[instanceId] : 0u;");
+			statement("return hitSBTAddress + hitSBTStride *");
+			statement("       (spvInstOfs + trav.sbtRecordOffset + trav.sbtRecordStride * geometryId);");
+			end_scope();
+			statement("");
+			// OpReportIntersectionKHR: accept if t lies within [tmin, committed t]
+			// (mirroring Metal's own commit rule so the snapshot below tracks the
+			// winning candidate), shrink the committed range, record the hit kind,
+			// and snapshot the stage's hit attributes.
+			//
+			// Call mode (this intersection module's procedural hit group has an
+			// any-hit stage): the any-hit is a separately compiled [[visible]]
+			// function with the frozen embedded signature, declared extern here and
+			// AIR-inlined at pipeline creation via MTLLinkedFunctions
+			// .privateFunctions (textual concatenation fails at PSO creation). It runs between the range
+			// check and the commit: a reject returns false WITHOUT snapshotting
+			// attributes or shrinking the committed range, but payload writes the
+			// any-hit made persist either way (Vulkan semantics — they live in the
+			// ray_data traversal payload). The terminated check stays first, so
+			// candidates after OpTerminateRayKHR never reach the any-hit.
+			{
+			bool call_embedded_ah = !rt_embedded_any_hit_name.empty() &&
+			                        get_execution_model() == ExecutionModelIntersectionKHR;
+			if (call_embedded_ah)
+			{
+				statement("[[visible]] bool ", rt_embedded_any_hit_name, "(", rt_embedded_any_hit_params(), ");");
+				statement("");
+			}
+			statement(rt_preamble_inline_attr(true));
+			statement("bool spvReportIntersection(ray_data spvTravPayload& trav, thread spvIsectResult& ret,");
+			statement("                           thread float& committedT, float tmin, float t, uint kind,");
+			if (call_embedded_ah)
+			{
+				statement("                           const thread void* attrs, uint attrsSize,");
+				statement("                           uint instanceId, uint userInstanceId, uint geometryId, uint primitiveId,");
+				statement("                           float3 worldRayOrigin, float3 worldRayDirection,");
+				statement("                           float3 objectRayOrigin, float3 objectRayDirection,");
+				statement("                           float4x3 objectToWorld, float4x3 worldToObject)");
+			}
+			else
+				statement("                           const thread void* attrs, uint attrsSize)");
+			begin_scope();
+			statement("if (trav.terminated != 0u || t < tmin || t > committedT)");
+			statement("    return false;");
+			if (call_embedded_ah)
+			{
+				// Opaque candidates skip the any-hit stage. OpaqueKHR (0x1) on the
+				// ray forces every candidate opaque (NoOpaqueKHR forces non-opaque,
+				// which is the default path here). Geometry- and instance-level
+				// opacity is not yet plumbed to this point, so those candidates
+				// conservatively run the any-hit.
+				statement("if ((trav.incomingRayFlags & 1u) != 0u)");
+				statement("    ;   // opaque: skip the any-hit, fall through to commit");
+				statement("else if (!", rt_embedded_any_hit_name, "(trav, t, kind, attrs, attrsSize, instanceId, userInstanceId,");
+				statement("     geometryId, primitiveId, worldRayOrigin, worldRayDirection, tmin,");
+				statement("     objectRayOrigin, objectRayDirection, objectToWorld, worldToObject))");
+				statement("    return false;");
+			}
+			statement("ret.accept = true;");
+			statement("ret.distance = t;");
+			statement("committedT = t;");
+			statement("trav.committedHitKind = kind;");
+			// The bound is the FIELD's capacity, not a literal 32. The
+			// reporting stage's own attribute size (attrsSize) is the other half of the
+			// min, and the driver sizes this field from the largest HitAttributeKHR
+			// declaration in the whole pipeline — so no legal report is truncated here,
+			// and an over-long one is clamped exactly as it was before.
+			statement("for (uint i = 0; i < attrsSize && i < ", rt_trav_hit_attribute_bytes(), "u; i++)");
+			statement("    trav.hitAttributes[i] = static_cast<const thread uchar*>(attrs)[i];");
+			// TerminateOnFirstHitKHR: the FIRST committed hit ends the ray — later
+			// OpReportIntersectionKHR calls in the SAME invocation must not replace
+			// it (the intersector's accept_any only stops traversal after the
+			// function returns). Reuse the OpTerminateRayKHR flag: every later
+			// report self-rejects at the terminated check above.
+			statement("if ((trav.incomingRayFlags & ", RayFlagsTerminateOnFirstHitKHRMask, "u) != 0u)");
+			statement("    trav.terminated = 1u;");
+			statement("return true;");
+			end_scope();
+			statement("");
+			}
+			break;
+
+		case SPVFuncImplRayDispatchContext:
+			if (true)
+			{
+			// The ray tracing dispatch context (RT pipeline ABI).
+			// Written by the per-pipeline scheduler kernel and by spvTraceRay below;
+			// both sides emit this identical struct, so the layouts always agree.
+			statement("struct spvShaderGroupHandle");
+			begin_scope();
+			statement("uint pad[4];");
+			statement("uint kind;");
+			statement("uint fnIndex[3];");
+			end_scope_decl();
+			statement("");
+			// THE NULL-RECORD RULE (RT pipeline ABI).
+			//
+			// An SBT record of all zeroes is a NULL SHADER and nothing may be dispatched for
+			// it. The registry makes a zeroed entry LEGAL unless the pipeline opts out:
+			// VUID-vkCmdTraceRaysKHR-flags-03511 .. -03514 require the accessed miss /
+			// any-hit / closest-hit / intersection entry to be non-zero ONLY under the
+			// matching VK_PIPELINE_CREATE_RAY_TRACING_NO_NULL_*_SHADERS_BIT_KHR.
+			//
+			// The "unused" sentinel alone cannot see this: it is 0xFFFFFFFF, so a zeroed
+			// record passes `fnIndex[0] != 4294967295u` and dispatches visible slot 0.
+			//
+			// NO VALID HANDLE READS AS NULL over these 16 bytes, so the test is exact rather
+			// than a heuristic: a hit group has a non-zero `kind`
+			// (VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR = 1,
+			// ..._PROCEDURAL_HIT_GROUP_KHR = 2), and a general group — `kind` 0 — always
+			// carries 0xFFFFFFFF in fnIndex[1] and fnIndex[2], because those two slots are
+			// the any-hit and intersection stages a general group by definition has not got.
+			// So every group this driver can hand out has at least one non-zero word here.
+			//
+			// The +0/+8 intersection-function handles are NOT covered by this and need no
+			// cover: a zeroed record holds handle 0 there, which is exactly what this driver
+			// already writes for a group with no traversal-time function.
+			statement(rt_preamble_inline_attr(true));
+			statement("bool spvRecLive(device const spvShaderGroupHandle* r)");
+			begin_scope();
+			// ⚠ ONE STATEMENT, TWO BODIES, written as a ternary so each body is a DISTINCT
+			// line of this file: `statement("return true;");` occurs elsewhere in this
+			// emitter.
+			// Disabling this guard preserves legacy emission for A/B comparison; shipping
+			// configurations always keep this enabled.
+			statement(msl_options.rt_null_record_guard
+			              ? "return (r->kind | r->fnIndex[0] | r->fnIndex[1] | r->fnIndex[2]) != 0u;"
+			              : "return true;");
+			end_scope();
+			statement("");
+			statement("struct spvDispatchContext;");
+			statement("using spvStageFn = void(thread spvDispatchContext&);");
+			statement("");
+			statement("struct spvDispatchContext");
+			begin_scope();
+			statement("uint3 launchId;");
+			statement("uint3 launchSize;");
+			statement("float3 worldRayOrigin;");
+			statement("float3 worldRayDirection;");
+			statement("float3 objectRayOrigin;");
+			statement("float3 objectRayDirection;");
+			statement("float rayTMin;");
+			statement("float rayTMax;");
+			statement("uint incomingRayFlags;");
+			statement("uint cullMask;");
+			statement("uint hitKind;");
+			statement("uint instanceId;");
+			statement("uint instanceCustomIndex;");
+			statement("uint geometryIndex;");
+			statement("uint primitiveId;");
+			statement("float2 barycentrics;");
+			statement("float4x3 objectToWorld;");
+			statement("float4x3 worldToObject;");
+			statement("ulong raygenSBTAddress, raygenSBTStride, raygenSBTSize;");
+			statement("ulong missSBTAddress, missSBTStride, missSBTSize;");
+			statement("ulong hitSBTAddress, hitSBTStride, hitSBTSize;");
+			statement("ulong callableSBTAddress, callableSBTStride, callableSBTSize;");
+			statement("device uchar* shaderRecord;");
+			statement("thread uchar* payload;");
+			statement("thread uchar* hitAttributes;");
+			statement("thread uchar* callableData;");
+			statement("uint sbtRecordOffset;");
+			statement("uint sbtRecordStride;");
+			statement("uint missIndex;");
+			statement("ulong descriptorSets[8];");
+			statement("ulong pushConstants;");
+			statement("visible_function_table<spvStageFn> stages;");
+			statement("ulong schedulerParams;");	// device address of the scheduler-params block
+			statement("ulong atomic64LockTable;");	// 64-bit-atomics emulation lock table (emulate_device_atomic64)
+			// Software-traversal status word shared between the traversal loop
+			// and the any-hit / intersection stages it calls use to talk to each other —
+			// accept / terminated / reported (kRTHitStatus* in this file). Four bytes, and
+			// emitted UNCONDITIONALLY so this struct keeps a single layout across both
+			// emitters and both traversal modes: the scheduler MTLFunction is cached per
+			// DEVICE and preferentially loaded from the build-time embedded metallib, so a
+			// mode-dependent layout would mean a second scheduler kernel and a second
+			// metallib entry to buy back four bytes on a ~450-byte thread-local struct.
+			// ⚠ It is NOT in the ray_data traversal payload, where size is a measured
+			// traversal-throughput cost (§3a); this struct is never passed to intersect().
+			// The two fields below are emitted ONLY in software traversal: adding 36 bytes and
+			// zero-initialization to the thread-local dispatch context degrades hardware traversal
+			// performance significantly, so
+			// the hardware layout stays byte-identical to what shipped before it.
+			// ⚠ MoltenVK emits a MATCHING scheduler variant for this mode
+			// (_MVKRTSchedulerCtxTailSW); the two layouts are per-pipeline and must move together.
+			end_scope_decl();
+			statement("");
+			// OpReportIntersectionKHR under software traversal.
+			//
+			// Accept a report that lands in [tmin, current committed t], run the group's
+			// any-hit so the opcode's RESULT still means "the hit was accepted", then shrink
+			// the range and record the hit kind and attributes. Emitted only for software
+			// traversal; the hardware path's equivalent rides the ray_data traversal payload
+			// (spvReportIntersection, SPVFuncImplRayTravPayload).
+			}
+			// OpTraceRayKHR lowering (both intersector flavors) lives in
+			// emit_rt_trace_ray_func; SPVFuncImplRayTraceRayPlainFold appends
+			// the constant-folded plain flavor after this case.
+			// With software traversal the pipeline has no intersection-function buffer
+			// (its any-hit/intersection stages are plain visible functions), so spvTraceRay
+			// walks an intersection_query loop and calls them per candidate. The
+			// constant-folded spvTraceRayPlain below is emitted unchanged and still takes
+			// the bare intersector — a trace whose constant flags prove no traversal-time
+			// function can run needs no loop, in a software-traversal pipeline exactly as in
+			// a hardware one.
+			emit_rt_trace_ray_func(msl_options.rt_intersection_function_buffer, "spvTraceRay",
+			                       false);
+			if (true)
+				emit_rt_execute_callable_func(false);
+			break;
+
+		case SPVFuncImplRayTraceRayPlainFold:
+			emit_rt_trace_ray_func(false, "spvTraceRayPlain");
 			break;
 
 		case SPVFuncImplVariableDescriptor:
@@ -19864,7 +21669,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		if (try_emit_lazy_per_vertex_load(instruction))
 			break;
 		if (try_emit_packed_vec4_load(instruction))
+		{
+			if (is_ray_tracing_stage())
+				track_rt_mutable_load(id, ptr);
 			break;
+		}
 		if (try_emit_unaligned_raw_psb_load(instruction))
 		{
 			if (is_ray_tracing_stage())
@@ -19917,6 +21726,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				CompilerGLSL::emit_instruction(instruction);
 			}
 		}
+		if (is_ray_tracing_stage())
+			track_rt_mutable_load(id, ptr);
 		if (!image_var_ids.empty() && expression_type(ptr).storage == StorageClassImage &&
 		    expression_is_forwarded(id))
 		{
@@ -20520,7 +22331,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 		expr += ")";
 
-		emit_op(rslt_type_id, id, expr, should_forward(img_id));
+		bool forward = should_forward(img_id) && (opcode != OpImageQuerySizeLod || should_forward(ops[3]));
+		emit_op(rslt_type_id, id, expr, forward);
+		inherit_expression_dependencies(id, img_id);
+		if (opcode == OpImageQuerySizeLod)
+			inherit_expression_dependencies(id, ops[3]);
 
 		break;
 	}
@@ -20583,6 +22398,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		string img_exp = to_expression(img_id);                                             \
 		string expr = type_to_glsl(rslt_type) + "(" + img_exp + ".get_num_" #qrytype "())"; \
 		emit_op(rslt_type_id, id, expr, should_forward(img_id));                            \
+		inherit_expression_dependencies(id, img_id);                                        \
 	} while (false)
 
 	case OpImageQueryLevels:
@@ -20628,6 +22444,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t arg = ops[2];
 		string exp = join("spvQuantizeToF16(", to_expression(arg), ")");
 		emit_op(result_type, id, exp, should_forward(arg));
+		inherit_expression_dependencies(id, arg);
 		break;
 	}
 
@@ -20984,7 +22801,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 		binary_op_bitcast_helper(cast_op0, cast_op1, input_type, op0, op1, false);
 		auto expr = join("spvMulExtended<", type_to_glsl(type), ", ", type_to_glsl(op_type), ">(", cast_op0, ", ", cast_op1, ")");
-		emit_op(result_type, result_id, expr, true);
+		emit_op(result_type, result_id, expr, false);
 		break;
 	}
 
@@ -21521,9 +23338,10 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		                  type_to_glsl(input_type2), "(", vec2input, ")), ",
 						  bitcast_expression(pre_saturate_type, acc), "))");
 
-		emit_op(result_type, id, exp, should_forward(vec1) && should_forward(vec2));
+		emit_op(result_type, id, exp, should_forward(vec1) && should_forward(vec2) && should_forward(acc));
 		inherit_expression_dependencies(id, vec1);
 		inherit_expression_dependencies(id, vec2);
+		inherit_expression_dependencies(id, acc);
 		break;
 	}
 
@@ -21575,7 +23393,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		auto exp_value = ops[3];
 
 		auto exp = join("SPV_EXPECT(", to_unpacked_expression(value), ", ", to_unpacked_expression(exp_value), ")");
-		emit_op(result_type, ret, exp, should_forward(value), should_forward(exp_value));
+		emit_op(result_type, ret, exp, should_forward(value) && should_forward(exp_value));
 		inherit_expression_dependencies(ret, value);
 		inherit_expression_dependencies(ret, exp_value);
 		break;
@@ -21802,6 +23620,92 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			if (is_ray_tracing_stage())
 				inherit_expression_dependencies(ops[1], ops[2]);
 		}
+		break;
+
+	case OpFunctionCall:
+		if (!image_var_ids.empty() && instruction.length >= 3 && !pending_image_dependee_vars.empty())
+			flush_image_dependees_for_call(ops[2], instruction.length > 3 ? &ops[3] : nullptr,
+			                               instruction.length > 3 ? instruction.length - 3u : 0u);
+		CompilerGLSL::emit_instruction(instruction);
+		if (!image_var_ids.empty() && instruction.length >= 3)
+		{
+			const uint32_t call_id = ops[1];
+			const uint32_t callee_id = ops[2];
+			if (get<SPIRType>(ops[0]).basetype != SPIRType::Void && expression_is_forwarded(call_id))
+			{
+				SmallVector<uint32_t, 8> seen_vids;
+				auto add_expr_img_deps = [&](uint32_t expr_id) {
+					if (auto *bv = maybe_get_backing_variable(expr_id))
+						add_image_dependee(bv->self, call_id, seen_vids);
+					auto pit = image_provenance_defs.find(expr_id);
+					if (pit != image_provenance_defs.end())
+						for (uint32_t vid : pit->second)
+							add_image_dependee(vid, call_id, seen_vids);
+				};
+				auto rgit = func_read_image_vars.find(callee_id);
+				if (rgit != func_read_image_vars.end())
+					for (uint32_t vid : rgit->second)
+						add_image_dependee(vid, call_id, seen_vids);
+				auto rpit = func_read_image_param_indices.find(callee_id);
+				bool callee_reads_param_img = (rpit != func_read_image_param_indices.end() && !rpit->second.empty());
+				for (uint32_t k = 3; k < instruction.length; k++)
+				{
+					uint32_t arg_idx = k - 3u;
+					if (callee_reads_param_img &&
+					    std::find(rpit->second.begin(), rpit->second.end(), arg_idx) != rpit->second.end())
+					{
+						add_expr_img_deps(ops[k]);
+						continue;
+					}
+					const auto &arg_t = expression_type(ops[k]);
+					if (type_has_image(arg_t) &&
+					    (arg_t.basetype != SPIRType::Image || arg_t.image.dim != DimSubpassData))
+					{
+						add_expr_img_deps(ops[k]);
+					}
+				}
+			}
+
+			if (!image_hazard_slots.empty())
+				apply_emit_image_func_call(callee_id, instruction.length > 3 ? &ops[3] : nullptr,
+				                           instruction.length > 3 ? instruction.length - 3u : 0u);
+		}
+		if (is_ray_tracing_stage() && instruction.length >= 3 &&
+		    get<SPIRType>(ops[0]).basetype != SPIRType::Void &&
+		    expression_is_forwarded(ops[1]))
+		{
+			uint32_t id = ops[1];
+			uint32_t func_id = ops[2];
+			for (uint32_t i = 3; i < instruction.length; i++)
+				inherit_expression_dependencies(id, ops[i]);
+			std::unordered_set<uint32_t> visiting;
+			bool needs_rt_flush = !rt_function_reads_only_immutable(func_id, visiting);
+			for (uint32_t i = 3; i < instruction.length && !needs_rt_flush; i++)
+			{
+				uint32_t arg_id = ops[i];
+				const auto &arg_t = expression_type(arg_id);
+				if (arg_t.pointer)
+				{
+					if (arg_t.storage == StorageClassFunction ||
+					    arg_t.storage == StorageClassUniformConstant ||
+					    arg_t.storage == StorageClassPushConstant ||
+					    arg_t.storage == StorageClassInput ||
+					    arg_t.storage == StorageClassShaderRecordBufferKHR)
+						continue;
+					if (arg_t.storage == StorageClassUniform)
+					{
+						const auto *bv = maybe_get_backing_variable(arg_id);
+						if (bv && false)
+							continue;
+					}
+					needs_rt_flush = true;
+				}
+			}
+			if (needs_rt_flush)
+				rt_mutable_load_dependees.push_back(id);
+		}
+		break;
+
 	default:
 	{
 		// Prevent GLSL cooperative matrix code from leaking into MSL output.
@@ -24592,9 +26496,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		// the base for the method call.
 		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
+		uint32_t index_expr = 0;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
-			uint32_t index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
+			index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
 			auto *c = maybe_get<SPIRConstant>(index_expr);
 			if (!c || c->specialization)
 				component = join("[", to_expression(index_expr), "]");
@@ -24604,7 +26509,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		emit_op(result_type, id,
 		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
 		             ".interpolate_at_centroid()", component),
-		        should_forward(args[0]));
+		        should_forward(args[0]) && (!index_expr || should_forward(index_expr)));
+		inherit_expression_dependencies(id, args[0]);
+		if (index_expr)
+			inherit_expression_dependencies(id, index_expr);
 		break;
 	}
 
@@ -24612,9 +26520,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 	{
 		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
+		uint32_t index_expr = 0;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
-			uint32_t index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
+			index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
 			auto *c = maybe_get<SPIRConstant>(index_expr);
 			if (!c || c->specialization)
 				component = join("[", to_expression(index_expr), "]");
@@ -24624,7 +26533,11 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		emit_op(result_type, id,
 		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
 		             ".interpolate_at_sample(", to_expression(args[1]), ")", component),
-		        should_forward(args[0]) && should_forward(args[1]));
+		        should_forward(args[0]) && should_forward(args[1]) && (!index_expr || should_forward(index_expr)));
+		inherit_expression_dependencies(id, args[0]);
+		inherit_expression_dependencies(id, args[1]);
+		if (index_expr)
+			inherit_expression_dependencies(id, index_expr);
 		break;
 	}
 
@@ -24632,9 +26545,10 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 	{
 		uint32_t interface_index = get_extended_decoration(args[0], SPIRVCrossDecorationInterfaceMemberIndex);
 		string component;
+		uint32_t index_expr = 0;
 		if (has_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr))
 		{
-			uint32_t index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
+			index_expr = get_extended_decoration(args[0], SPIRVCrossDecorationInterpolantComponentExpr);
 			auto *c = maybe_get<SPIRConstant>(index_expr);
 			if (!c || c->specialization)
 				component = join("[", to_expression(index_expr), "]");
@@ -24647,7 +26561,11 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		emit_op(result_type, id,
 		        join(to_name(stage_in_var_id), ".", to_member_name(get_stage_in_struct_type(), interface_index),
 		             ".interpolate_at_offset(", to_expression(args[1]), " + 0.4375)", component),
-		        should_forward(args[0]) && should_forward(args[1]));
+		        should_forward(args[0]) && should_forward(args[1]) && (!index_expr || should_forward(index_expr)));
+		inherit_expression_dependencies(id, args[0]);
+		inherit_expression_dependencies(id, args[1]);
+		if (index_expr)
+			inherit_expression_dependencies(id, index_expr);
 		break;
 	}
 
@@ -30022,6 +31940,9 @@ bool CompilerMSL::is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const
 	return false;
 }
 
+static bool is_atomic_spirv_op(Op op);
+static bool is_ray_query_spirv_op(Op op);
+
 static bool is_rt_mutable_storage_image_type(const SPIRType &t)
 {
 	return t.basetype == SPIRType::Image && t.image.sampled == 2 && t.image.dim != DimSubpassData;
@@ -30048,6 +31969,64 @@ static bool rt_type_contains_mutable_ptr(const ParsedIR &ir, const SPIRType &t, 
 		}
 	}
 	return false;
+}
+
+void CompilerMSL::flush_rt_call_state()
+{
+	flush_all_atomic_capable_variables();
+	// flush_all_atomic_capable_variables() skips StorageBuffer / BufferBlock variables with
+	// DecorationRestrict, yet callee RT stages can write the same (set, binding) SSBO. Also flush
+	// Function-local pointer/aggregate vars carrying SSBO/PSB/Uniform pointers, and any forwarded
+	// OpLoad / OpFunctionCall results recorded in rt_mutable_load_dependees (OpSelect/OpPhi/Function
+	// structs/helper BDA & SSBO calls) while keeping immutable !BufferBlock Uniform UBO CSE intact.
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+		const auto &dt = get_variable_data_type(var);
+		const bool var_is_ssbo = var.storage == StorageClassStorageBuffer ||
+		                         (var.storage == StorageClassUniform &&
+		                          has_decoration(dt.self, DecorationBufferBlock));
+		const uint32_t ptr_pointee_id = dt.pointer ? uint32_t(dt.parent_type) : uint32_t(dt.self);
+		const bool ref_is_ssbo = dt.storage == StorageClassStorageBuffer ||
+		                         (dt.storage == StorageClassUniform &&
+		                          has_decoration(ptr_pointee_id, DecorationBufferBlock));
+		if (var_is_ssbo || (var.storage == StorageClassFunction && (ref_is_ssbo || rt_type_contains_mutable_ptr(ir, dt, 0))))
+			flush_dependees(var);
+		const bool var_is_storage_img =
+		    (var.storage == StorageClassUniformConstant && is_rt_mutable_storage_image_type(dt)) ||
+		    var.storage == StorageClassImage;
+		bool var_is_rt_dirty_img = false;
+		if (!var_is_storage_img && !image_hazard_slots.empty() && var.storage == StorageClassUniformConstant)
+		{
+			auto check_rt_dirty_vid = [&](uint32_t vid) -> bool {
+				auto sit = image_scalar_var_slots.find(vid);
+				if (sit != image_scalar_var_slots.end() && image_hazard_rt_dirty_mask.get(sit->second) != 0u)
+					return true;
+				auto ait = image_array_wildcard_slots.find(vid);
+				if (ait != image_array_wildcard_slots.end() && image_hazard_rt_dirty_mask.get(ait->second) != 0u)
+					return true;
+				return false;
+			};
+			var_is_rt_dirty_img = check_rt_dirty_vid(var.self) || check_rt_dirty_vid(canonical_image_var_id(var.self));
+		}
+		if ((var_is_storage_img || var_is_rt_dirty_img) && !var.dependees.empty())
+			flush_dependees(var);
+	});
+	if (!pending_image_dependee_vars.empty())
+	{
+		SmallVector<uint32_t, 8> remaining;
+		for (uint32_t vid : pending_image_dependee_vars)
+		{
+			auto *v = maybe_get<SPIRVariable>(vid);
+			if (v && !v->dependees.empty())
+				remaining.push_back(vid);
+		}
+		pending_image_dependee_vars = std::move(remaining);
+	}
+	for (uint32_t expr_id : rt_mutable_load_dependees)
+		invalid_expressions.insert(expr_id);
+	rt_mutable_load_dependees.clear();
+	flush_physical_storage_buffer_dependees();
+	flush_control_dependent_expressions(current_emitting_block->self);
+	apply_emit_rt_cross_stage_dirty();
 }
 
 void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
@@ -30084,6 +32063,140 @@ void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
 	};
 	if (is_mutable_sc(eff_sc) || is_mutable_sc(expr_sc))
 		rt_mutable_load_dependees.push_back(id);
+}
+
+bool CompilerMSL::rt_function_reads_only_immutable(uint32_t func_id, std::unordered_set<uint32_t> &visiting)
+{
+	if (!visiting.insert(func_id).second)
+		return true;
+	const auto *fn = maybe_get<SPIRFunction>(func_id);
+	if (!fn)
+		return false;
+	std::unordered_map<uint32_t, uint32_t> type_of;
+	std::unordered_map<uint32_t, uint32_t> root_var_of;
+	for (const auto &arg : fn->arguments)
+	{
+		const auto &at = get<SPIRType>(arg.type);
+		if ((at.pointer && at.storage != StorageClassFunction) || is_physical_pointer(at))
+			return false;
+		type_of[arg.id] = arg.type;
+	}
+	for (uint32_t lv_id : fn->local_variables)
+	{
+		if (const auto *lv = maybe_get<SPIRVariable>(lv_id))
+		{
+			type_of[lv_id] = lv->basetype;
+			root_var_of[lv_id] = lv_id;
+		}
+	}
+	for (uint32_t block_id : fn->blocks)
+	{
+		const auto &blk = get<SPIRBlock>(block_id);
+		for (const auto &inst : blk.ops)
+		{
+			bool has_result = false;
+			bool has_result_type = false;
+			HasResultAndType(static_cast<Op>(inst.op), &has_result, &has_result_type);
+			if (has_result && has_result_type && inst.length >= 2)
+			{
+				const auto *iops = stream(inst);
+				type_of[iops[1]] = iops[0];
+			}
+		}
+	}
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t block_id : fn->blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				if ((op == OpAccessChain || op == OpInBoundsAccessChain || op == OpPtrAccessChain ||
+				     op == OpCopyObject || op == OpBitcast) &&
+				    inst.length >= 3)
+				{
+					const auto *iops = stream(inst);
+					uint32_t base = iops[2];
+					uint32_t resolved = 0;
+					auto rit = root_var_of.find(base);
+					if (rit != end(root_var_of))
+						resolved = rit->second;
+					else if (const auto *gv = maybe_get<SPIRVariable>(base))
+						resolved = gv->self;
+					if (resolved != 0 && root_var_of[iops[1]] != resolved)
+					{
+						root_var_of[iops[1]] = resolved;
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+	for (uint32_t block_id : fn->blocks)
+	{
+		const auto &blk = get<SPIRBlock>(block_id);
+		for (const auto &inst : blk.ops)
+		{
+			const auto *iops = stream(inst);
+			auto op = static_cast<Op>(inst.op);
+			if (is_atomic_spirv_op(op) || is_ray_query_spirv_op(op))
+				return false;
+			switch (op)
+			{
+			case OpFunctionCall:
+				if (inst.length < 3 || !rt_function_reads_only_immutable(iops[2], visiting))
+					return false;
+				break;
+			case OpImageRead:
+			case OpImageSparseRead:
+			case OpCopyMemory:
+			case OpCopyMemorySized:
+			case OpCooperativeMatrixLoadKHR:
+			case OpCooperativeVectorLoadNV:
+				return false;
+			case OpLoad:
+			{
+				if (inst.length < 3)
+					return false;
+				uint32_t ptr = iops[2];
+				uint32_t ptr_type_id = 0;
+				auto tit = type_of.find(ptr);
+				if (tit != end(type_of))
+					ptr_type_id = tit->second;
+				else if (const auto *gv = maybe_get<SPIRVariable>(ptr))
+					ptr_type_id = gv->basetype;
+				else if (const auto *uv = maybe_get<SPIRUndef>(ptr))
+					ptr_type_id = uv->basetype;
+				const auto *pt = ptr_type_id ? maybe_get<SPIRType>(ptr_type_id) : nullptr;
+				if (!pt || !pt->pointer || is_physical_pointer(*pt))
+					return false;
+				StorageClass sc = pt->storage;
+				if (sc == StorageClassFunction || sc == StorageClassUniformConstant ||
+				    sc == StorageClassPushConstant || sc == StorageClassInput ||
+				    sc == StorageClassShaderRecordBufferKHR)
+					break;
+				if (sc == StorageClassUniform)
+				{
+					uint32_t rv_id = 0;
+					auto rit = root_var_of.find(ptr);
+					if (rit != end(root_var_of))
+						rv_id = rit->second;
+					else if (const auto *gv = maybe_get<SPIRVariable>(ptr))
+						rv_id = gv->self;
+					if (rv_id != 0 && false)
+						break;
+				}
+				return false;
+			}
+			default:
+				break;
+			}
+		}
+	}
+	return true;
 }
 
 static bool is_atomic_spirv_op(Op op)
@@ -31532,7 +33645,7 @@ bool CompilerMSL::can_partial_extract_struct_load(const SPIRBlock &block, size_t
 		    opc == OpCopyMemory || opc == OpCopyMemorySized ||
 		    (true &&
 		     (opc == OpTraceRayKHR || opc == OpExecuteCallableKHR ||
-		      (opc == OpReportIntersectionKHR && (false)))) ||
+		      (opc == OpReportIntersectionKHR && (!rt_embedded_any_hit_name.empty())))) ||
 		    is_atomic_spirv_op(opc) || is_ray_query_spirv_op(opc))
 			return false;
 		if (opc == OpExtInst)
@@ -36447,7 +38560,80 @@ string CompilerMSL::convert_row_major_matrix(string exp_str, const SPIRType &exp
 	}
 }
 
+// The five ray-tracing stage-control ops -- OpTraceRayKHR,
+// OpExecuteCallableKHR, OpReportIntersectionKHR, OpIgnoreIntersectionKHR and OpTerminateRayKHR --
+// can only be lowered in the entry point. Each one reaches state that exists only there: the
+// dispatch context `spvCtx`, the traversal payload `spvTrav`, or the payload / hit-attribute /
+// callable-data views the entry materializes; and ignore and terminate must END THE STAGE
+// INVOCATION, which the `return` they lower to does only from the entry. Placed in a helper,
+// Observed on both the CLI and a library host configured like MoltenVK
+// software-traversal pipeline: every one converts and then Metal rejects the text -- `return false;`
+// from a void function, or an undeclared `spvTrav`, `spvCtx`, payload or attribute variable. Under
+// The software traversal too: that lowering names `spvCtx` as well, so the helper's `return;`
+// never gets the chance to leave only the helper and let the any-hit run on.
+//
+// MoltenVK never hands this converter such a module: mvk::inlineRTStageControlHelpers inlines
+// every call of an RT stage that holds one of these ops and FAILS the conversion if one survives
+// outside an entry function -- the same five ops -- so this cannot fire on anything the driver
+// converts. It is the named answer for every other consumer (the CLI, the corpus, a hand
+// conversion), in place of Metal's.
+void CompilerMSL::rt_stage_control_require_entry(const char *op) const
+{
+	if (current_function && current_function->self != ir.default_entry_point)
+		SPIRV_CROSS_THROW(join(op, " inside a helper function cannot be lowered to MSL: it "
+		                       "needs the entry point's dispatch state, and an ignore or terminate must end "
+		                       "the stage invocation, which a return from the helper does not. Inline the "
+		                       "module's function calls first, as MoltenVK's converter does."));
+}
+
 // Called automatically at the end of the entry point function
+// Any-hit stages are Metal triangle intersection functions returning bool:
+// OpIgnoreIntersectionKHR rejects the candidate, OpTerminateRayKHR accepts it
+// and flags the traversal payload so later candidates reject themselves
+// (Metal has no per-candidate traversal stop; opaque hits after a terminate
+// can still commit — a documented deviation).
+void CompilerMSL::emit_ignore_intersection()
+{
+	if (get_execution_model() != ExecutionModelAnyHitKHR)
+		SPIRV_CROSS_THROW("OpIgnoreIntersectionKHR is only supported in any-hit stages.");
+	rt_stage_control_require_entry("OpIgnoreIntersectionKHR");
+	// Software traversal: the stage is a void [[visible]] function, so the verdict
+	// travels in the context. Clearing the ACCEPT bit alone leaves the TERMINATE bit set
+	// if an earlier OpTerminateRayKHR raised it — which is the spec's ordering, not an
+	// accident: a terminate already ended traversal and an ignore cannot revive it.
+	statement("return false;");
+}
+
+void CompilerMSL::emit_terminate_ray()
+{
+	if (get_execution_model() != ExecutionModelAnyHitKHR)
+		SPIRV_CROSS_THROW("OpTerminateRayKHR is only supported in any-hit stages.");
+	rt_stage_control_require_entry("OpTerminateRayKHR");
+	// Software traversal: accept this candidate AND stop the walk. Unlike the Metal
+	// intersection-function path — where traversal cannot be stopped per candidate, so
+	// later candidates have to reject themselves and opaque ones can still commit
+	// (the documented deviation in ABI §3a) — the query loop owns its own iteration and
+	// simply stops, so the terminate is exact here.
+	statement("spvTrav.terminated = 1u;");
+	statement("return true;");
+}
+
+bool CompilerMSL::emit_entry_point_return()
+{
+	// Plain returns from an any-hit accept the candidate; from an intersection
+	// stage they surface the best accepted OpReportIntersectionKHR.
+	switch (get_execution_model())
+	{
+	case ExecutionModelAnyHitKHR:
+		statement("return true;");
+		return true;
+	case ExecutionModelIntersectionKHR:
+		statement("return spvRetVal;");
+		return true;
+	default:
+		return false;
+	}
+}
 
 void CompilerMSL::emit_position_transform_statements(const std::string &pos_expr,
                                                      const std::string &viewport_idx_expr)
@@ -37528,6 +39714,29 @@ string CompilerMSL::func_type_decl(SPIRType &type, uint32_t id)
 	case ExecutionModelTaskEXT:
 		entry_type = "[[object]]";
 		break;
+	case ExecutionModelRayGenerationKHR:
+	case ExecutionModelMissKHR:
+	case ExecutionModelClosestHitKHR:
+	case ExecutionModelCallableKHR:
+		// Ray tracing stages become visible functions dispatched by a per-pipeline
+		// scheduler kernel through a visible function table (RT scheduler ABI).
+		entry_type = "[[visible]]";
+		break;
+	case ExecutionModelAnyHitKHR:
+		// Any-hit stages become triangle intersection functions run during
+		// traversal; accepted-or-ignored is the bool return. In embedded mode
+		// (procedural hit groups) the same module becomes a plain [[visible]]
+		// helper instead, called by the group's intersection function.
+		entry_type = is_rt_embedded_any_hit_stage() ? "[[visible]]"
+		           : "[[intersection(triangle, triangle_data, instancing, world_space_data, intersection_function_buffer)]]";
+		return_type = "bool";
+		break;
+	case ExecutionModelIntersectionKHR:
+		// Intersection stages become bounding-box intersection functions; the
+		// result struct carries the best accepted OpReportIntersectionKHR.
+		entry_type = "[[intersection(bounding_box, triangle_data, instancing, world_space_data, intersection_function_buffer)]]";
+		return_type = "spvIsectResult";
+		break;
 	default:
 		entry_type = "unknown";
 		break;
@@ -38480,6 +40689,12 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 				else
 					addr_space = "device";
 			}
+			else if (is_ray_tracing_stage() && type.storage == StorageClassPushConstant)
+			{
+				// The ray tracing stage prologues bind push constants as `const device T &` over the scheduler-provided
+				// address; a non-inlined helper must take the same address space or the call cannot bind.
+				addr_space = "const device";
+			}
 			else
 				addr_space = "constant";
 		}
@@ -38506,6 +40721,25 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 
 	case StorageClassFunction:
 	case StorageClassGeneric:
+		break;
+
+	// Ray tracing storage classes: payloads and hit attributes live in
+	// scheduler-owned thread-local storage reached through the dispatch context;
+	// shader records are SBT bytes in device memory.
+	// In any-hit/intersection stages the incoming payload is the app-payload
+	// bytes inside the ray_data traversal payload.
+	case StorageClassIncomingRayPayloadKHR:
+		addr_space = is_intersection_function_stage() ? "ray_data" : "thread";
+		break;
+	case StorageClassRayPayloadKHR:
+	case StorageClassHitAttributeKHR:
+	case StorageClassCallableDataKHR:
+	case StorageClassIncomingCallableDataKHR:
+		addr_space = "thread";
+		break;
+
+	case StorageClassShaderRecordBufferKHR:
+		addr_space = "const device";
 		break;
 
 	case StorageClassInput:
@@ -39237,8 +41471,59 @@ bool CompilerMSL::is_intersection_function_stage() const
 	auto model = get_execution_model();
 	return model == ExecutionModelAnyHitKHR || model == ExecutionModelIntersectionKHR;
 }
+
+// Embedded any-hit mode (procedural hit groups): the any-hit is emitted as a
+// [[visible]] bool function with a fixed signature, AIR-inlined into the group's
+// bounding-box intersection function via MTLLinkedFunctions.privateFunctions.
+bool CompilerMSL::is_rt_embedded_any_hit_stage() const
+{
+	return !rt_embedded_any_hit_name.empty() && get_execution_model() == ExecutionModelAnyHitKHR;
+}
+
+// The embedded any-hit parameter list. FROZEN: the
+// any-hit module (definition) and the intersection module (extern declaration and
+// call) are compiled separately and must agree exactly. Everything not listed is
+// reached through the traversal payload; extend only if a builtin requires it, and
+// then unconditionally on both sides.
+const char *CompilerMSL::rt_embedded_any_hit_params()
+{
+	return "ray_data spvTravPayload& spvTrav, float spvHitT, uint spvHitKind, "
+	       "const thread void* spvAttrs, uint spvAttrsSize, uint spvInstanceId, uint spvUserInstanceId, "
+	       "uint spvGeometryId, uint spvPrimitiveId, float3 spvWorldRayOrigin, float3 spvWorldRayDirection, "
+	       "float spvRayTMin, float3 spvObjectRayOrigin, float3 spvObjectRayDirection, "
+	       "float4x3 spvObjectToWorld, float4x3 spvWorldToObject";
+}
+
+bool CompilerMSL::rt_var_in_entry_point(uint32_t var_id) const
+{
+	if (ir.entry_points.size() <= 1 || ir.is_library_module)
+		return true;
+	const auto &var = get<SPIRVariable>(var_id);
+	if (ir.get_spirv_version() < 0x10400 &&
+	    var.storage != StorageClassInput &&
+	    var.storage != StorageClassOutput &&
+	    var.storage != StorageClassUniformConstant)
+		return true;
+	return interface_variable_exists_in_entry_point(var_id);
+}
+
+uint32_t CompilerMSL::get_hit_attribute_variable_id() const
+{
+	uint32_t attr_id = 0;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, const SPIRVariable &var) {
+		if (rt_var_in_entry_point(var_id) && var.storage == StorageClassHitAttributeKHR)
+			attr_id = var_id;
+	});
+	return attr_id;
+}
+
 void CompilerMSL::entry_point_args_builtin(string &ep_args)
 {
+	// Ray tracing stage builtins are sourced from the dispatch context in the
+	// stage prologue, not from entry point attributes.
+	if (is_ray_tracing_stage())
+		return;
+
 	// Builtin variables
 	SmallVector<pair<SPIRVariable *, BuiltIn>, 8> active_builtins;
 	bool emitted_frag_coord = false;
@@ -39553,6 +41838,64 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 
 string CompilerMSL::entry_point_args_argument_buffer(bool append_comma)
 {
+	// Ray tracing stages reach their argument buffers through the stage prologue and return
+	// below, before entry_point_args_discrete_descriptors() runs, so their runtime-sized
+	// argument buffer arrays are registered for spvDescriptorArray wrappers here.
+	if (is_ray_tracing_stage())
+	{
+		entry_point_bindings.clear();
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+			if ((var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
+			     var.storage == StorageClassStorageBuffer) &&
+			    !is_hidden_variable(var) && is_supported_argument_buffer_type(get_variable_data_type(var), &var))
+			{
+				register_argument_buffer_runtime_array(var);
+			}
+		});
+	}
+
+	// Any-hit/intersection stages are Metal intersection functions: builtins
+	// arrive as intersection-function parameters and everything else through the
+	// ray_data traversal payload. The parameter list is fixed so all functions
+	// share one signature hash (see emit_intersection_function_stage_prologue()).
+	if (is_intersection_function_stage())
+	{
+		add_spv_func_and_recompile(SPVFuncImplRayTravPayload);
+		// Embedded any-hit: a plain [[visible]] function with the frozen embedded
+		// signature — no intersection-function parameter attributes; the caller
+		// (the group's intersection function) forwards its own parameters.
+		if (is_rt_embedded_any_hit_stage())
+		{
+			string ep_args = rt_embedded_any_hit_params();
+			if (append_comma)
+				ep_args += ", ";
+			return ep_args;
+		}
+		string ep_args =
+		    "uint spvPrimitiveId [[primitive_id]], "
+		    "uint spvInstanceId [[instance_id]], "
+		    "uint spvUserInstanceId [[user_instance_id]], "
+		    "uint spvGeometryId [[geometry_id]], ";
+		if (get_execution_model() == ExecutionModelAnyHitKHR)
+			ep_args +=
+			    "float2 spvBarycentrics [[barycentric_coord]], "
+			    "bool spvFrontFacing [[front_facing]], "
+			    "float spvHitT [[distance]], ";
+		else
+			ep_args += "float spvRayTMaxIn [[max_distance]], ";
+		ep_args +=
+		    "float3 spvObjectRayOrigin [[origin]], "
+		    "float3 spvObjectRayDirection [[direction]], "
+		    "float3 spvWorldRayOrigin [[world_space_origin]], "
+		    "float3 spvWorldRayDirection [[world_space_direction]], "
+		    "float spvRayTMin [[min_distance]], "
+		    "float4x3 spvObjectToWorld [[object_to_world_transform]], "
+		    "float4x3 spvWorldToObject [[world_to_object_transform]], "
+		    "ray_data spvTravPayload& spvTrav [[payload]]";
+		if (append_comma)
+			ep_args += ", ";
+		return ep_args;
+	}
 	string ep_args = entry_point_arg_stage_in();
 	Bitset claimed_bindings;
 
@@ -39632,6 +41975,21 @@ const MSLConstexprSampler *CompilerMSL::find_constexpr_sampler(uint32_t id) cons
 	return nullptr;
 }
 
+// A runtime-sized array in an argument buffer is accessed through an spvDescriptorArray wrapper,
+// which emit_entry_point_declarations() declares for each variable registered here.
+void CompilerMSL::register_argument_buffer_runtime_array(SPIRVariable &var)
+{
+	if (!descriptor_set_is_argument_buffer(get_decoration(var.self, DecorationDescriptorSet)) ||
+	    !is_var_runtime_size_array(var))
+		return;
+
+	// Runtime arrays need to be wrapped in spvDescriptorArray from argument buffer payload.
+	entry_point_bindings.push_back(&var);
+	// We'll wrap this, so to_name() will always use non-qualified name.
+	// We'll need the qualified name to create temporary variable instead.
+	ir.meta[var.self].decoration.qualified_alias_explicit_override = true;
+}
+
 void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 {
 	// Output resources, sorted by resource index & type
@@ -39666,14 +42024,7 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 			{
 				if (descriptor_set_is_argument_buffer(desc_set))
 				{
-					if (is_var_runtime_size_array(var))
-					{
-						// Runtime arrays need to be wrapped in spvDescriptorArray from argument buffer payload.
-						entry_point_bindings.push_back(&var);
-						// We'll wrap this, so to_name() will always use non-qualified name.
-						// We'll need the qualified name to create temporary variable instead.
-						ir.meta[var_id].decoration.qualified_alias_explicit_override = true;
-					}
+					register_argument_buffer_runtime_array(var);
 					return;
 				}
 			}
@@ -39989,6 +42340,11 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 // This is the "classic" method of MSL 1 when we don't have argument buffer support.
 string CompilerMSL::entry_point_args_classic(bool append_comma)
 {
+	// Ray tracing stages require argument buffers: their resources are reached
+	// through descriptor-set base addresses in the dispatch context.
+	if (is_ray_tracing_stage())
+		SPIRV_CROSS_THROW("Ray tracing stages require argument buffers in MSL.");
+
 	string ep_args = entry_point_arg_stage_in();
 	entry_point_args_discrete_descriptors(ep_args);
 	entry_point_args_builtin(ep_args);
@@ -41383,6 +43739,20 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	}
 	else if (type_storage == StorageClassUniformConstant)
 	{
+		constref = true;
+	}
+	else if (is_composite_input)
+	{
+		if (address_space != "constant" && address_space.compare(0, 6, "const ") != 0)
+			constref = true;
+	}
+	else if (arg.alias_global_variable && arg.write_count == 0 && is_ray_tracing_stage() &&
+	         type_storage == StorageClassInput && has_decoration(var.self, DecorationBuiltIn))
+	{
+		// The ray tracing stage prologues declare input builtins as `const` locals
+		// (emit_ray_tracing_stage_prologue), so a by-ref helper-function parameter
+		// binds only as a const reference. The alias shadow variable itself has
+		// Function storage; the original's Input storage lives on the pointer type.
 		constref = true;
 	}
 
@@ -47131,6 +49501,28 @@ string CompilerMSL::builtin_type_decl(BuiltIn builtin, uint32_t id)
 	case BuiltInPrimitiveTriangleIndicesEXT:
 		return "uint3";
 
+	// Ray tracing function in (RT pipeline). These reach here when a shader passes a ray
+	// tracing builtin to a NON-INLINED helper function: argument_decl() declares the
+	// parameter through this switch. The parameter binds the entry's variable by reference,
+	// so its type must be exactly the variable's declared type — including the frontend's
+	// int-vs-uint choice — which is also how the entry-side declaration is emitted.
+	case BuiltInLaunchIdKHR:
+	case BuiltInLaunchSizeKHR:
+	case BuiltInWorldRayOriginKHR:
+	case BuiltInWorldRayDirectionKHR:
+	case BuiltInObjectRayOriginKHR:
+	case BuiltInObjectRayDirectionKHR:
+	case BuiltInRayTminKHR:
+	case BuiltInRayTmaxKHR:
+	case BuiltInInstanceCustomIndexKHR:
+	case BuiltInRayGeometryIndexKHR:
+	case BuiltInObjectToWorldKHR:
+	case BuiltInWorldToObjectKHR:
+	case BuiltInHitKindKHR:
+	case BuiltInIncomingRayFlagsKHR:
+	case BuiltInCullMaskKHR:
+		return type_to_glsl(get_variable_data_type(get<SPIRVariable>(id)));
+
 	default:
 		return "unsupported-built-in-type";
 	}
@@ -47661,6 +50053,12 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		// Inline AS header: gates the per-query TLAS-address shadow lowering, in every
 		// execution model alike (see uses_ray_query_record_offset in spirv_msl.hpp).
 		self.uses_ray_query_record_offset = true;
+		break;
+
+	case OpRayQueryInitializeKHR:
+		// Gates the intersection-stage refusal below. Every valid live
+		// ray query passes through here, so this one opcode is the whole chokepoint.
+		self.uses_ray_query_init = true;
 		break;
 
 	case OpDemoteToHelperInvocationEXT:
