@@ -10490,6 +10490,26 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
 		SPIRV_CROSS_THROW("BindingTableRecordOffset is not supported in MSL.");
 
+	case OpReadClockKHR:
+	{
+		// Metal has no shader-visible clock (no MSL intrinsic at any language
+		// version), and VK_KHR_shader_clock is never advertised — a module carrying this op
+		// reached us outside the Vulkan contract (some titles emit clock-based profiling for
+		// certain desktop GPUs). The base GLSL lowering would leak `clockARB()`-family
+		// identifiers into MSL and fail the whole pipeline at the Metal frontend; a constant
+		// zero timestamp instead keeps the pass alive and only zeroes profiling deltas.
+		auto &type = get<SPIRType>(ops[0]);
+		const char *zero_clock;
+		if (type.basetype == SPIRType::UInt64)
+			zero_clock = "0ul";
+		else if (type.basetype == SPIRType::UInt && type.vecsize == 2)
+			zero_clock = "uint2(0u)";
+		else
+			SPIRV_CROSS_THROW("Unsupported result type for OpReadClockKHR opcode.");
+		emit_op(ops[0], ops[1], zero_clock, true);
+		break;
+	}
+
 	case OpRayQueryInitializeKHR:
 	{
 		flush_variable_declaration(ops[0]);
