@@ -408,6 +408,17 @@ public:
 		bool force_active_argument_buffer_resources = false;
 
 
+		// Elements [cull_clip_saturate_first, cull_clip_saturate_end) of the
+		// stage's ClipDistance output array are CULL-born (a cull->clip merge upstream).
+		// At the very end of main — after the raw values were copied to the clip user
+		// varyings, so fragment-side reads stay raw — each such element saturates to a
+		// sign-preserving extreme (d < 0 ? -1e-18 : 1e18). Interpolation then keeps a
+		// primitive with any non-negative vertex visible everywhere but a sub-pixel band
+		// (true cull keeps it whole), while an all-negative primitive still clips out
+		// entirely — Vulkan cull semantics at pixel granularity on Metal's clip-only HW.
+		uint32_t cull_clip_saturate_first = 0xFFFFFFFFu;
+		uint32_t cull_clip_saturate_end = 0;
+
 		// MeshEXT only: Metal drops a directly-dispatched mesh grid whose
 		// total threadgroup count reaches maxTotalThreadgroupsPerMeshGrid (2^20 on Apple silicon;
 		// the limit is EXCLUSIVE — exactly 2^20 already drops). The caller works around it by
@@ -2013,6 +2024,12 @@ protected:
 	std::string index_buffer_var_name = "spvIndices";
 	Op previous_instruction_opcode = OpNop;
 
+
+	// The MSL lvalue and length of the raster stage-out [[clip_distance]] array
+	// member, recorded where it is declared — consumed by the end-of-main cull saturation hook
+	// (Options::cull_clip_saturate_first/_end).
+	std::string cull_sat_clip_expr;
+	uint32_t cull_sat_clip_len = 0;
 	// Must be ordered since declaration is in a specific order.
 	std::map<uint32_t, MSLConstexprSampler> constexpr_samplers_by_id;
 	std::unordered_map<SetBindingPair, MSLConstexprSampler, InternalHasher> constexpr_samplers_by_binding;

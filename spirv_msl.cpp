@@ -1985,6 +1985,13 @@ string CompilerMSL::compile()
 	backend.supports_spec_constant_array_size = false;
 	backend.can_declare_opaque_call_temporaries = msl_options.supports_msl_version(2, 0);
 
+	if (msl_options.capture_output_to_buffer &&
+	    msl_options.cull_clip_saturate_first != 0xFFFFFFFFu)
+		SPIRV_CROSS_THROW("MSL: --msl-cull-clip-saturate cannot be combined with --msl-capture-output "
+		                  "(without --msl-capture-xfb): non-XFB buffer-capture stages do not feed "
+		                  "the hardware [[clip_distance]] rasterizer and saturating spvOut would "
+		                  "corrupt inter-stage data.");
+
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
 	synthesized_implicit_position = false;
@@ -4719,8 +4726,12 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 		ib_type.member_types.push_back(get_variable_data_type_id(var));
 		set_member_decoration(ib_type.self, clip_array_mbr_idx, DecorationBuiltIn, BuiltInClipDistance);
 
-		flatten_from_ib_mbr_name = builtin_to_glsl(BuiltInClipDistance, StorageClassOutput);
-		set_member_name(ib_type.self, clip_array_mbr_idx, flatten_from_ib_mbr_name);
+		flatten_from_ib_mbr_name = allocate_synthesized_struct_member_name(
+		    ib_type.self, clip_array_mbr_idx, builtin_to_glsl(BuiltInClipDistance, StorageClassOutput), true, true);
+
+		// Record the builtin member's lvalue for the cull saturation hook.
+		cull_sat_clip_expr = ib_var_ref + "." + flatten_from_ib_mbr_name;
+		cull_sat_clip_len = to_array_size_literal(get_variable_data_type(var));
 
 		// When we flatten, we flatten directly from the "out" struct,
 		// not from a function variable.
@@ -5042,8 +5053,12 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 		ib_type.member_types.push_back(mbr_type_id);
 		set_member_decoration(ib_type.self, clip_array_mbr_idx, DecorationBuiltIn, BuiltInClipDistance);
 
-		flatten_from_ib_mbr_name = builtin_to_glsl(BuiltInClipDistance, StorageClassOutput);
-		set_member_name(ib_type.self, clip_array_mbr_idx, flatten_from_ib_mbr_name);
+		flatten_from_ib_mbr_name = allocate_synthesized_struct_member_name(
+		    ib_type.self, clip_array_mbr_idx, builtin_to_glsl(BuiltInClipDistance, StorageClassOutput), true, true);
+
+		// Record the builtin member's lvalue for the cull saturation hook.
+		cull_sat_clip_expr = ib_var_ref + "." + flatten_from_ib_mbr_name;
+		cull_sat_clip_len = to_array_size_literal(get<SPIRType>(mbr_type_id));
 
 		// When we flatten, we flatten directly from the "out" struct,
 		// not from a function variable.
@@ -39203,6 +39218,27 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 		});
 	}
 
+	// Saturate the CULL-born tail of the merged [[clip_distance]] array to
+	// sign-preserving extremes (Options::cull_clip_saturate_first/_end). Pushed here — after
+	// interface construction — so it runs AFTER the flatten copies into the clip user
+	// varyings: fragment-side reads keep the raw values; only the hardware slot saturates.
+	// The MESH stage is excluded: its hardware clip slot lives in the meshlet copy-out's
+	// spvV.gl_ClipDistance twin store (emit_mesh_outputs), which saturates there — and the
+	// cull_sat_clip_expr captured during meshlet-block construction has no valid ib_var_ref.
+	if (get_execution_model() != ExecutionModelMeshEXT &&
+	    msl_options.cull_clip_saturate_first != 0xFFFFFFFFu && !cull_sat_clip_expr.empty())
+	{
+		entry_func.fixup_hooks_out.push_back([this]() {
+			uint32_t first = msl_options.cull_clip_saturate_first;
+			uint32_t end = std::min(msl_options.cull_clip_saturate_end, cull_sat_clip_len);
+			if (first < end)
+				statement("// Cull-distance emulation: saturate cull-born clip elements");
+			for (uint32_t k = first; k < end; k++)
+				statement(cull_sat_clip_expr, "[", k, "] = ", cull_sat_clip_expr, "[", k,
+				          "] < 0.0 ? -1.0e-18 : 1.0e18;");
+		});
+	}
+
 	// Look for sampled images and buffer. Add hooks to set up the swizzle constants or array lengths.
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
 		auto &type = get_variable_data_type(var);
@@ -56123,13 +56159,28 @@ void CompilerMSL::emit_direct_mesh_packet_slot(const MeshOutputDirectSlot &slot,
 		{
 			std::string hw_target = join(pkt_var, ".", mesh_direct_plan.vertex_clip_hw_member, "[", slot.clip_hw_elem, "]");
 			std::string raw_ref = join(pkt_var, ".", mbr_name);
+			if (msl_options.cull_clip_saturate_first != 0xFFFFFFFFu &&
+			    uint32_t(slot.clip_hw_elem) >= msl_options.cull_clip_saturate_first &&
+			    uint32_t(slot.clip_hw_elem) < msl_options.cull_clip_saturate_end)
+			{
+				statement(hw_target, " = ", raw_ref, " < 0.0 ? -1.0e-18 : 1.0e18;");
+			}
+			else
+			{
 				statement(hw_target, " = ", raw_ref, ";");
+			}
 		}
 	}
 	else if (!per_primitive && slot.clip_hw_elem >= 0 && !mesh_direct_plan.vertex_clip_hw_member.empty())
 	{
 		std::string hw_target = join(pkt_var, ".", mesh_direct_plan.vertex_clip_hw_member, "[", slot.clip_hw_elem, "]");
 		statement(hw_target, " = ", rhs_expr, ";");
+		if (msl_options.cull_clip_saturate_first != 0xFFFFFFFFu &&
+		    uint32_t(slot.clip_hw_elem) >= msl_options.cull_clip_saturate_first &&
+		    uint32_t(slot.clip_hw_elem) < msl_options.cull_clip_saturate_end)
+		{
+			statement(hw_target, " = ", hw_target, " < 0.0 ? -1.0e-18 : 1.0e18;");
+		}
 	}
 }
 
@@ -56480,6 +56531,12 @@ void CompilerMSL::emit_mesh_outputs()
 				if (has_member_decoration(type_vert.self, index, DecorationIndex) && builtin == BuiltInClipDistance)
 				{
 					const uint32_t orig_index = get_member_decoration(type_vert.self, index, DecorationIndex);
+					if (msl_options.cull_clip_saturate_first != 0xFFFFFFFFu &&
+					    orig_index >= msl_options.cull_clip_saturate_first &&
+					    orig_index < msl_options.cull_clip_saturate_end)
+						statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ",
+						          to_name(orig_var), "[spvVI]", access, " < 0.0 ? -1.0e-18 : 1.0e18;");
+					else
 						statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ",
 						          to_name(orig_var), "[spvVI]", access, ";");
 				}
@@ -56507,7 +56564,49 @@ void CompilerMSL::emit_mesh_outputs()
 					// Declare the Clip/CullDistance as [[user(clip/cullN)]].
 					const uint32_t orig_index = get_member_decoration(type_vert.self, index, DecorationIndex);
 					access += "[" + to_string(orig_index) + "]";
-					statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ", to_name(orig_var), "[spvVI]", access, ";");
+					// Only ClipDistance has a whole-array twin member ([[clip_distance]] is real
+					// hardware; there is no cull attribute, so spvPerVertex declares cull ONLY as
+					// the split user(cullN) members and a whole-array store would not compile).
+					// Cull-distance and mesh-slab interaction: a cull-born element (the cull->clip merge ran on this
+					// app-mesh module) saturates in the hardware slot here — the mesh stage has no
+					// raster epilogue — while the user(clipN) member below keeps the raw value.
+					if (builtin == BuiltInClipDistance)
+					{
+						if (msl_options.cull_clip_saturate_first != 0xFFFFFFFFu &&
+						    orig_index >= msl_options.cull_clip_saturate_first &&
+						    orig_index < msl_options.cull_clip_saturate_end)
+							statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ",
+							          to_name(orig_var), "[spvVI]", access, " < 0.0 ? -1.0e-18 : 1.0e18;");
+						else
+							statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ", to_name(orig_var), "[spvVI]", access, ";");
+					}
+				}
+				else if (builtin == BuiltInMax && orig_id < uint32_t(orig_type.member_types.size()))
+				{
+					// User struct member that is an array/matrix: split per element — index it.
+					auto &orig_mbr_type = get<SPIRType>(orig_type.member_types[orig_id]);
+					if (is_array(orig_mbr_type) || is_matrix(orig_mbr_type))
+					{
+						uint64_t key = (uint64_t(orig_var) << 32) | orig_id;
+						access += join("[", vert_mbr_elem_counters[key]++, "]");
+					}
+				}
+			}
+			else
+			{
+				if (has_decoration(orig.self, DecorationBuiltIn))
+					builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
+				else if (has_member_decoration(type_vert.self, index, DecorationBuiltIn))
+					builtin = BuiltIn(get_member_decoration(type_vert.self, index, DecorationBuiltIn));
+
+				if (has_extended_member_decoration(type_vert.self, index, SPIRVCrossDecorationInterfaceMemberIndex))
+				{
+					// A standalone (non-block) array or matrix output is SPLIT into one interface
+					// member per element, but the per-vertex source variable still holds the whole
+					// composite — so index it. Without this the copy-out emitted
+					// `spvV.m_X_0 = _X[spvVI];` for every element, i.e. `float = array<float,N>`,
+					// which does not compile (fragment_shading_barycentric.*.array2.*.mesh_shader).
+					access = "[" + to_string(orig_id) + "]";
 				}
 			}
 
