@@ -4975,6 +4975,39 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		break;
 	}
 
+	case OpImageTexelPointer:
+	case OpUntypedImageTexelPointerEXT:
+	{
+		bool untyped = (op == OpUntypedImageTexelPointerEXT);
+		uint32_t img_idx = untyped ? 3u : 2u;
+		if (length <= img_idx + 1u)
+			return false;
+
+		uint32_t ptr = args[img_idx];
+		auto *var = compiler.maybe_get<SPIRVariable>(ptr);
+		if (var)
+		{
+			accessed_variables_to_block[var->self].insert(current_block->self);
+			rvalue_forward_children[args[1]].insert(var->self);
+		}
+
+		for (uint32_t i = img_idx; i < length; i++)
+		{
+			notify_variable_access(args[i], current_block->self);
+			rvalue_forward_children[args[1]].insert(args[i]);
+		}
+
+		notify_variable_access(args[1], current_block->self);
+
+		auto &e = compiler.set<SPIRExpression>(args[1], "", args[0], true);
+		auto *backing_variable = compiler.maybe_get_backing_variable(ptr);
+		e.loaded_from = backing_variable ? VariableID(backing_variable->self) : VariableID(0);
+
+		compiler.ir.ids[args[1]].set_allow_type_rewrite();
+		access_chain_expressions.insert(args[1]);
+		break;
+	}
+
 	case OpCopyMemory:
 	{
 		if (length < 2)
@@ -5042,6 +5075,7 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 
 				auto &e = compiler.set<SPIRExpression>(args[1], "", args[0], true);
 				e.loaded_from = VariableID(var->self);
+				compiler.ir.ids[args[1]].set_allow_type_rewrite();
 				if (id_is_potential_temporary(args[2]))
 					notify_variable_access(args[2], current_block->self);
 			}
@@ -7428,7 +7462,7 @@ void Compiler::analyze_descriptor_heap_types()
 {
 	struct HeapHandler : OpcodeHandler
 	{
-		bool handle(Op opcode, const uint32_t *args, uint32_t) override
+		bool handle(Op opcode, const uint32_t *args, uint32_t length) override
 		{
 			switch (opcode)
 			{
@@ -7451,7 +7485,19 @@ void Compiler::analyze_descriptor_heap_types()
 					meta.is_volatile = compiler.has_decoration(args[1], DecorationVolatile);
 					add_unique_type(meta);
 				}
-				buffer_pointers[args[1]] = { args[0], hlsl_style_stride_access_chains.count(args[2]) != 0 };
+				buffer_pointers[args[1]] = { args[0], hlsl_style_stride_access_chains.count(args[2]) != 0, args[1] };
+				break;
+			}
+
+			case OpCopyObject:
+			{
+				if (length < 3)
+					break;
+				auto bp_it = buffer_pointers.find(args[2]);
+				if (bp_it != buffer_pointers.end())
+					buffer_pointers[args[1]] = bp_it->second;
+				if (hlsl_style_stride_access_chains.count(args[2]) != 0)
+					hlsl_style_stride_access_chains.insert(args[1]);
 				break;
 			}
 
@@ -7567,16 +7613,17 @@ void Compiler::analyze_descriptor_heap_types()
 					if (buffer_type.basetype == SPIRType::Void)
 					{
 						// This is where the pointer becomes typed, so register it here.
+						ID root_id = pointer_meta.root_id;
 						DescriptorHeapMeta meta = {};
 						meta.type = data_type.self;
 						meta.hlsl_style_stride = pointer_meta.hlsl_style_stride;
-						meta.buffer_pointer_id = args[3];
+						meta.buffer_pointer_id = root_id;
 						meta.storage = buffer_type.storage;
-						meta.nonreadable = compiler.has_decoration(args[3], DecorationNonReadable);
-						meta.nonwritable = compiler.has_decoration(args[3], DecorationNonWritable);
-						meta.coherent = compiler.has_decoration(args[3], DecorationCoherent);
-						meta.is_volatile = compiler.has_decoration(args[3], DecorationVolatile);
-						meta.is_restrict = compiler.has_decoration(args[3], DecorationRestrict);
+						meta.nonreadable = compiler.has_decoration(root_id, DecorationNonReadable);
+						meta.nonwritable = compiler.has_decoration(root_id, DecorationNonWritable);
+						meta.coherent = compiler.has_decoration(root_id, DecorationCoherent);
+						meta.is_volatile = compiler.has_decoration(root_id, DecorationVolatile);
+						meta.is_restrict = compiler.has_decoration(root_id, DecorationRestrict);
 						add_unique_type(meta);
 					}
 				}
@@ -7598,6 +7645,7 @@ void Compiler::analyze_descriptor_heap_types()
 		{
 			TypeID type;
 			bool hlsl_style_stride;
+			ID root_id;
 		};
 		std::unordered_map<uint32_t, BufferPointerMeta> buffer_pointers;
 		std::unordered_set<uint32_t> hlsl_style_stride_access_chains;

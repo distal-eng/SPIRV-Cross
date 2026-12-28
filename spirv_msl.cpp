@@ -65203,6 +65203,26 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		break;
 	}
 
+	case OpCopyObject:
+	{
+		if (length < 3)
+			break;
+
+		auto it = image_pointers_emulated.find(args[2]);
+		if (it != image_pointers_emulated.end())
+			image_pointers_emulated[args[1]] = it->second;
+
+		auto &result_type = self.get<SPIRType>(args[0]);
+		if (self.is_pointer(result_type))
+		{
+			uint32_t id = args[1];
+			set<SPIRExpression>(id, "", args[0], true);
+			self.register_read(id, args[2], true);
+			self.ir.ids[id].set_allow_type_rewrite();
+		}
+		break;
+	}
+
 	case OpExtInst:
 	{
 		uint32_t extension_set = args[2];

@@ -14411,16 +14411,18 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			auto &data_type = get<SPIRType>(ops[2]);
 			auto *ptr_expr = maybe_get<SPIRExpression>(ptr_id);
+			auto *bp_expr = maybe_get_backing_buffer_pointer(ptr_id);
+			bool is_bp_root = bp_expr && (!ptr_expr || ptr_expr->buffer_pointer || !ptr_expr->access_chain);
 			if (data_type.basetype == SPIRType::Image || data_type.basetype == SPIRType::Sampler ||
 				data_type.basetype == SPIRType::AccelerationStructure ||
-				(ptr_expr && ptr_expr->buffer_pointer))
+				is_bp_root)
 			{
 				// We can resolve this type now.
 				// For further buffer access chains, we don't do any fixups since we have resolved to proper types.
 				// For buffer types we only prepend when the access chain starts from a BufferPointerEXT base.
 				// Multi-stage access chains are not possible for image types.
-				if (ptr_expr && ptr_expr->buffer_pointer)
-					e = join(to_buffer_pointer_name_prefix(ptr_expr->self), e);
+				if (is_bp_root)
+					e = join(to_buffer_pointer_name_prefix(bp_expr->self), e);
 				else
 					e = join("spv", to_name(data_type.self), e);
 			}
@@ -14538,8 +14540,9 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		if (untyped)
 		{
 			auto *ptr_expr = maybe_get<SPIRExpression>(ptr_id);
-			if (ptr_expr && ptr_expr->buffer_pointer)
-				e = join(to_buffer_pointer_name_prefix(ptr_expr->self), e);
+			auto *bp_expr = maybe_get_backing_buffer_pointer(ptr_id);
+			if (bp_expr && (!ptr_expr || ptr_expr->buffer_pointer || !ptr_expr->access_chain))
+				e = join(to_buffer_pointer_name_prefix(bp_expr->self), e);
 		}
 
 		if (is_descriptor_non_uniform(ptr_id))
@@ -15334,12 +15337,19 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			// RHS expression is immutable, so just forward it.
 			// Copying these things really make no sense, but
 			// seems to be allowed anyways.
-			auto rhs_expr_str = (pointer && forced_temporaries.count(id)) ? to_pointer_expression(rhs) : to_expression(rhs);
+			bool image_texel_ptr = pointer && get<SPIRType>(result_type).storage == StorageClassImage;
+			auto rhs_expr_str = (pointer && !image_texel_ptr && forced_temporaries.count(id) && backend.native_pointers)
+				? to_pointer_expression(rhs) : to_expression(rhs);
 			auto &e = emit_op(result_type, id, rhs_expr_str, true, true);
 			if (pointer)
 			{
-				auto *var = maybe_get_backing_variable(rhs);
-				e.loaded_from = var ? var->self : ID(0);
+				if (auto *bp = maybe_get_backing_buffer_pointer(rhs))
+					e.loaded_from = bp->self;
+				else
+				{
+					auto *var = maybe_get_backing_variable(rhs);
+					e.loaded_from = var ? var->self : ID(0);
+				}
 			}
 
 			// If we're copying an access chain, need to inherit the read expressions.
@@ -20659,8 +20669,14 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		// There are some rare scenarios where we are asked to declare pointer types as hoisted temporaries.
 		// This should be ignored unless we're doing actual variable pointers and backend supports it.
 		// Access chains cannot normally be lowered to temporaries in GLSL and HLSL.
-		if (type.pointer && (!backend.native_pointers || type_is_opaque_value(get_pointee_type(type))))
+		if (type.pointer && ((!backend.native_pointers && !is_physical_pointer(type)) ||
+		                     type.storage == StorageClassImage ||
+		                     type_is_opaque_value(get_pointee_type(type))))
+		{
+			hoisted_temporaries.erase(tmp.second);
+			forced_temporaries.erase(tmp.second);
 			continue;
+		}
 
 		// Anything involving opaque objects cannot be lowered to temporaries unless backend allows hoisting call results.
 		bool opaque_call = can_hoist_opaque_call_temporary(type) && call_result_to_callee.count(tmp.second) != 0;
