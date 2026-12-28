@@ -11295,6 +11295,15 @@ void CompilerMSL::emit_custom_functions()
 
 			break;
 
+		case SPVFuncImplSubgroupArgBarrier:
+			statement("template<typename T>");
+			statement("[[clang::optnone]] inline T spvSgArg(T v)");
+			begin_scope();
+			statement("return v;");
+			end_scope();
+			statement("");
+			break;
+
 		case SPVFuncImplLaunderPtr:
 			statement("template<typename P>");
 			statement("[[clang::optnone]] inline P spvLaunderPtr(P p)");
@@ -24714,21 +24723,6 @@ void CompilerMSL::emit_hoisted_temporary_side_declarations(uint32_t, uint32_t id
 		sampler_record_expr_overrides[id] = std::move(name);
 	}
 }
-bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
-{
-	switch (op)
-	{
-	case OpGroupNonUniformInverseBallot:
-	case OpGroupNonUniformBallotBitExtract:
-	case OpGroupNonUniformBallotFindLSB:
-	case OpGroupNonUniformBallotFindMSB:
-	case OpGroupNonUniformBallotBitCount:
-		return true;
-	default:
-		return false;
-	}
-}
-
 bool CompilerMSL::sampler_function_returns_record(const SPIRFunction &) const
 {
 	return false;
@@ -42314,6 +42308,12 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 	// `op` (or `i.op`) inside its body would be token-substituted. This alias is
 	// what that macro reads the opcode from.
 	const Op group_opcode = op;
+	// Apple GPU MTLCompilerService keys subgroup CSE on (intrinsic, operand_SSA_value), so
+	// floating-point reductions/scans/ClusteredReduce>=4 also wrap their value operand in
+	// spvSgArg() when subgroup_op_barrier is enabled.
+	const bool wrap_fp_sg_arg = msl_options.subgroup_op_barrier &&
+	                            (group_opcode == OpGroupNonUniformFAdd || group_opcode == OpGroupNonUniformFMul ||
+	                             group_opcode == OpGroupNonUniformFMin || group_opcode == OpGroupNonUniformFMax);
 
 	if (msl_options.emulate_subgroups)
 	{
@@ -42716,18 +42716,57 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 case OpGroupNonUniform##op: \
 	{ \
 		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
-		if (operation == GroupOperationReduce) \
-			emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
+		if (msl_options.safe_subgroup_reduce && group_opcode == OpGroupNonUniformIAdd && \
+		    operation == GroupOperationReduce) \
+		{ \
+			require_subgroup_func(SPVFuncImplSubgroupSafeAddReduce); \
+			emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupSafeAddReduce"); \
+		} \
+		else if (msl_options.safe_subgroup_reduce && group_opcode == OpGroupNonUniformIAdd && \
+		         operation == GroupOperationExclusiveScan) \
+		{ \
+			require_subgroup_func(SPVFuncImplSubgroupSafeAddExclusiveScan); \
+			emit_op(result_type, id, \
+			        join("spvSubgroupSafeAddExclusiveScan(", to_unpacked_expression(ops[op_idx]), ", ", \
+			             subgroup_lane_uint_expr(), ")"), \
+			        should_forward(ops[op_idx])); \
+			inherit_expression_dependencies(id, ops[op_idx]); \
+		} \
+		else if (group_opcode == OpGroupNonUniformIAdd && integer_width == 64 && \
+		         operation != GroupOperationClusteredReduce) \
+		{ \
+			require_subgroup_func(SPVFuncImplSubgroupIAdd64); \
+			const char *fn64 = (operation == GroupOperationReduce) ? "spvSubgroupIAddReduce64" \
+			                 : (operation == GroupOperationInclusiveScan) ? "spvSubgroupIAddInclusiveScan64" \
+			                 : (operation == GroupOperationExclusiveScan) ? "spvSubgroupIAddExclusiveScan64" : nullptr; \
+			if (!fn64) \
+				SPIRV_CROSS_THROW("Invalid group operation."); \
+			emit_unary_func_op_cast(result_type, id, ops[op_idx], fn64, SPIRType::UInt64, SPIRType::UInt64); \
+		} \
+		else if (group_opcode == OpGroupNonUniformIMul && integer_width == 64 && \
+		         operation != GroupOperationClusteredReduce) \
+		{ \
+			require_subgroup_func(SPVFuncImplSubgroupWyllieMul); \
+			const char *fn64 = (operation == GroupOperationReduce) ? "spvSubgroupReduce64Mul" \
+			                 : (operation == GroupOperationInclusiveScan) ? "spvSubgroupPrefixInclusiveMul" \
+			                 : (operation == GroupOperationExclusiveScan) ? "spvSubgroupPrefixExclusiveMul" : nullptr; \
+			if (!fn64) \
+				SPIRV_CROSS_THROW("Invalid group operation."); \
+			emit_subgroup_binary_op_cast(result_type, id, ops[op_idx], subgroup_lane_uint_expr(), \
+			                             fn64, SPIRType::UInt64, SPIRType::UInt64); \
+		} \
+		else if (operation == GroupOperationReduce) \
+			emit_subgroup_unary_op(result_type, id, ops[op_idx], "simd_" #msl_op, wrap_fp_sg_arg); \
 		else if (operation == GroupOperationInclusiveScan) \
-			emit_unary_func_op(result_type, id, ops[op_idx], "simd_prefix_inclusive_" #msl_op); \
+			emit_subgroup_unary_op(result_type, id, ops[op_idx], "simd_prefix_inclusive_" #msl_op, wrap_fp_sg_arg); \
 		else if (operation == GroupOperationExclusiveScan) \
-			emit_unary_func_op(result_type, id, ops[op_idx], "simd_prefix_exclusive_" #msl_op); \
+			emit_subgroup_unary_op(result_type, id, ops[op_idx], "simd_prefix_exclusive_" #msl_op, wrap_fp_sg_arg); \
 		else if (operation == GroupOperationClusteredReduce) \
 		{ \
 			uint32_t cluster_size = evaluate_constant_u32(ops[op_idx + 1]); \
 			if (get_execution_model() != ExecutionModelFragment || msl_options.supports_msl_version(2, 2)) \
-				add_spv_func_and_recompile(SPVFuncImplSubgroupClustered##op); \
-			emit_subgroup_cluster_op(result_type, id, cluster_size, ops[op_idx], #msl_op); \
+				require_subgroup_func(SPVFuncImplSubgroupClustered##op); \
+			emit_subgroup_cluster_op(result_type, id, cluster_size, ops[op_idx], #msl_op, wrap_fp_sg_arg); \
 		} \
 		else \
 			SPIRV_CROSS_THROW("Invalid group operation."); \
@@ -42745,17 +42784,41 @@ case OpGroupNonUniform##op: \
 	{ \
 		auto operation = static_cast<GroupOperation>(ops[op_idx++]); \
 		if (operation == GroupOperationReduce) \
-			emit_unary_func_op(result_type, id, ops[op_idx], "simd_" #msl_op); \
-		else if (operation == GroupOperationInclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support InclusiveScan for OpGroupNonUniform" #op "."); \
-		else if (operation == GroupOperationExclusiveScan) \
-			SPIRV_CROSS_THROW("Metal doesn't support ExclusiveScan for OpGroupNonUniform" #op "."); \
+		{ \
+			if ((group_opcode == OpGroupNonUniformBitwiseAnd || group_opcode == OpGroupNonUniformBitwiseOr || \
+			     group_opcode == OpGroupNonUniformBitwiseXor) && integer_width == 64) \
+			{ \
+				require_subgroup_func(SPVFuncImplSubgroupBitwiseReduce64); \
+				emit_unary_func_op_cast(result_type, id, ops[op_idx], "spvSubgroupBitwise" #tag "Reduce64", \
+				                        SPIRType::UInt64, SPIRType::UInt64); \
+			} \
+			else \
+				emit_subgroup_unary_op(result_type, id, ops[op_idx], "simd_" #msl_op, wrap_fp_sg_arg); \
+		} \
+		else if (operation == GroupOperationInclusiveScan || operation == GroupOperationExclusiveScan) \
+		{ \
+			require_subgroup_func(SPVFuncImplSubgroupWyllie##tag); \
+			const char *scan_fn = (operation == GroupOperationInclusiveScan) ? "spvSubgroupPrefixInclusive" #tag \
+			                                                                 : "spvSubgroupPrefixExclusive" #tag; \
+			if (group_opcode == OpGroupNonUniformFMin || group_opcode == OpGroupNonUniformFMax) \
+			{ \
+				/* Shuffle-lowered FP scans skip spvSgArg (0 allocas) while retaining the scheduling fence. */ \
+				emit_op(result_type, id, \
+				        join(scan_fn, "(", to_subgroup_arg_expression(ops[op_idx], false), ", ", \
+				             subgroup_lane_uint_expr(), ")"), \
+				        should_forward(ops[op_idx])); \
+				inherit_expression_dependencies(id, ops[op_idx]); \
+			} \
+			else \
+				emit_subgroup_binary_op_cast(result_type, id, ops[op_idx], subgroup_lane_uint_expr(), \
+				                             scan_fn, uint_type, uint_type); \
+		} \
 		else if (operation == GroupOperationClusteredReduce) \
 		{ \
 			uint32_t cluster_size = evaluate_constant_u32(ops[op_idx + 1]); \
 			if (get_execution_model() != ExecutionModelFragment || msl_options.supports_msl_version(2, 2)) \
-				add_spv_func_and_recompile(SPVFuncImplSubgroupClustered##op); \
-			emit_subgroup_cluster_op(result_type, id, cluster_size, ops[op_idx], #msl_op); \
+				require_subgroup_func(SPVFuncImplSubgroupClustered##op); \
+			emit_subgroup_cluster_op(result_type, id, cluster_size, ops[op_idx], #msl_op, wrap_fp_sg_arg); \
 		} \
 		else \
 			SPIRV_CROSS_THROW("Invalid group operation."); \
@@ -42866,27 +42929,199 @@ case OpGroupNonUniform##op: \
 	}
 	}
 
-	register_control_dependent_expression(id);
+	for (const auto &stmt_str : captured_sg_stmts)
+		statement("[[maybe_unused]] ", stmt_str);
+
+	if (subgroup_id_has_uses)
+		register_control_dependent_expression(id);
+
+	if (force_subgroup_temp && forwarded_temporaries.count(id))
+	{
+		force_temporary_and_recompile(id);
+		return;
+	}
+
+	if (subgroup_id_has_uses && msl_options.subgroup_op_barrier && subgroup_op_needs_barrier(i))
+		emit_subgroup_op_barrier(id);
+}
+
+bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
+{
+	switch (op)
+	{
+	case OpGroupNonUniformInverseBallot:
+	case OpGroupNonUniformBallotBitExtract:
+	case OpGroupNonUniformBallotFindLSB:
+	case OpGroupNonUniformBallotFindMSB:
+	case OpGroupNonUniformBallotBitCount:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Does this operation need a subgroup separator to prevent macOS 27's Metal compiler from
+// common-subexpression-eliminating two calls across differing active-lane masks?
+// Cross-silicon probes proved integers, votes, ballots, bit-extractions, and ClusteredReduce < 4
+// (shuffle trees) are immune; ONLY FP reductions/scans/broadcast-first/all-equal (and ClusteredReduce >= 4
+// lowering via quad_*) require barriers, keeping in-loop ballot bit-extractions barrier-free.
+bool CompilerMSL::subgroup_op_needs_barrier(const Instruction &i) const
+{
+	const uint32_t *ops = stream(i);
+	Op op = static_cast<Op>(i.op);
+	if (op == OpFunctionCall || i.length < 3)
+		return false;
+
+	auto &res_type = get<SPIRType>(ops[0]);
+	auto is_fp = [](const SPIRType &t) {
+		return t.basetype == SPIRType::Float || t.basetype == SPIRType::Half || t.basetype == SPIRType::Double;
+	};
+
+	const uint32_t op_idx = 2;
+	switch (op)
+	{
+	case OpGroupNonUniformFAdd:
+	case OpGroupNonUniformFMul:
+	case OpGroupNonUniformFMin:
+	case OpGroupNonUniformFMax:
+	{
+		if (!is_fp(res_type) || i.length < 4)
+			return false;
+		auto operation = static_cast<GroupOperation>(ops[op_idx + 1]);
+		if (operation == GroupOperationClusteredReduce)
+		{
+			// On MSL 2.2+ or non-fragment, spvClustered_* uses shuffle trees ONLY for cluster_size < 4;
+			// cluster_size >= 4 lowers directly via quad_sum/quad_product/quad_min/quad_max.
+			uint32_t cluster_size = 0;
+			if ((get_execution_model() != ExecutionModelFragment || msl_options.supports_msl_version(2, 2)) &&
+			    i.length >= 6 && try_evaluate_constant_u32(ops[5], cluster_size) && cluster_size < 4)
+				return false;
+		}
+		return true;
+	}
+
+	case OpGroupNonUniformBroadcastFirst:
+	case OpGroupNonUniformAllEqual:
+		if (i.length < 4)
+			return false;
+		return is_fp(expression_type(ops[op_idx + 1]));
+
+	case OpSubgroupFirstInvocationKHR:
+	case OpSubgroupAllEqualKHR:
+		return is_fp(expression_type(ops[op_idx]));
+
+	default:
+		return false;
+	}
+}
+
+// Separate this subgroup operation from the next one so that Metal's compiler cannot fold the two
+// together. See Options::subgroup_op_barrier for the measured defect this exists for.
+//
+// ⚠ THE FORCED TEMPORARY IS LOAD-BEARING, NOT TIDINESS. A forwarded expression is emitted textually
+// at its USE site, which can be a different block under a different active-lane mask; a barrier
+// planted here would then sit nowhere near the call it is meant to separate. Forcing the value to
+// its own temporary makes the call materialise at the instruction's own position, which is also the
+// position whose active mask SPIR-V says the result is defined over.
+//
+// The recompile is how SPIRV-Cross retracts a forwarding decision: this pass's output is discarded,
+// and on the next pass the id is in forced_temporaries, so the op emits as a statement and the
+// `else` branch below plants the barrier after it. Guarding on forwarded_temporaries is what makes
+// that terminate — calling force_temporary_and_recompile() unconditionally would request a fresh
+// recompile on every pass and never converge.
+//
+// On MSL 3.2+ the separator is an atomic_thread_fence rather than simdgroup_barrier.
+// The separator lands at the op's own position, which may lie inside divergent control flow
+// (e.g. `if (gl_SubgroupInvocationID % 2 == 1)`), where simdgroup_barrier is not valid MSL
+// (MSL requires uniform execution of simdgroup_barrier) while atomic_thread_fence has no such
+// uniformity requirement and prevents active-lane CSE folding on Apple Silicon.
+// Below MSL 3.2, atomic_thread_fence cannot take memory_order_seq_cst with a thread scope,
+// so simdgroup_barrier is kept as the fallback. Note that thread_scope on atomic_thread_fence
+// in MSL 3.2+ targets Apple Silicon GPUs; callers targeting other GPUs should verify support.
+void CompilerMSL::emit_subgroup_op_barrier(uint32_t id)
+{
+	if (forwarded_temporaries.count(id))
+		force_temporary_and_recompile(id);
+	else if (msl_options.supports_msl_version(3, 2))
+		statement("atomic_thread_fence(mem_flags::mem_none, memory_order_seq_cst, thread_scope_simdgroup);");
+	else
+		statement("simdgroup_barrier(mem_flags::mem_none);");
+}
+
+string CompilerMSL::to_subgroup_arg_expression(uint32_t op0, bool wrap_arg)
+{
+	if (!wrap_arg)
+		return to_unpacked_expression(op0);
+	add_spv_func_and_recompile(SPVFuncImplSubgroupArgBarrier);
+	return join("spvSgArg(", to_unpacked_expression(op0), ")");
+}
+
+void CompilerMSL::emit_subgroup_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op,
+                                         bool wrap_arg)
+{
+	bool forward = should_forward(op0);
+	emit_op(result_type, result_id, join(op, "(", to_subgroup_arg_expression(op0, wrap_arg), ")"), forward);
+	inherit_expression_dependencies(result_id, op0);
+}
+
+void CompilerMSL::emit_subgroup_binary_op_cast(uint32_t result_type, uint32_t result_id, uint32_t op0,
+                                               const string &arg1_expr, const char *op,
+                                               SPIRType::BaseType input_type, SPIRType::BaseType expected_result_type)
+{
+	auto &out_type = get<SPIRType>(result_type);
+	auto &expr_type = expression_type(op0);
+	auto expected_type = out_type;
+	expected_type.basetype = input_type;
+	expected_type.width = expr_type.width;
+
+	string cast_op;
+	if (expr_type.basetype != input_type)
+	{
+		if (expr_type.basetype == SPIRType::Boolean)
+			cast_op = join(type_to_glsl(expected_type), "(", to_unpacked_expression(op0), ")");
+		else
+			cast_op = bitcast_glsl(expected_type, op0);
+	}
+	else
+		cast_op = to_unpacked_expression(op0);
+
+	string call = join(op, "(", cast_op, ", ", arg1_expr, ")");
+	string expr;
+	if (out_type.basetype != expected_result_type)
+	{
+		expected_type.basetype = expected_result_type;
+		expected_type.width = out_type.width;
+		if (out_type.basetype == SPIRType::Boolean)
+			expr = join(type_to_glsl(out_type), "(", call, ")");
+		else
+			expr = join(bitcast_glsl_op(out_type, expected_type), "(", call, ")");
+	}
+	else
+		expr = call;
+
+	emit_op(result_type, result_id, expr, should_forward(op0));
+	inherit_expression_dependencies(result_id, op0);
 }
 
 void CompilerMSL::emit_subgroup_cluster_op(uint32_t result_type, uint32_t result_id, uint32_t cluster_size,
-                                           uint32_t op0, const char *op)
+                                           uint32_t op0, const char *op, bool wrap_arg)
 {
+	const bool wrap_cluster_arg = wrap_arg && cluster_size >= 4;
 	if (get_execution_model() == ExecutionModelFragment && !msl_options.supports_msl_version(2, 2))
 	{
 		if (get<SPIRType>(result_type).width == 64)
 			SPIRV_CROSS_THROW("64-bit clustered reductions in fragment shaders require MSL 2.2.");
 		if (cluster_size == 4)
 		{
-			emit_unary_func_op(result_type, result_id, op0, join("quad_", op).c_str());
+			emit_subgroup_unary_op(result_type, result_id, op0, join("quad_", op).c_str(), wrap_cluster_arg);
 			return;
 		}
 		SPIRV_CROSS_THROW("Cluster sizes other than 4 in fragment shaders require MSL 2.2.");
 	}
 	bool forward = should_forward(op0);
 	emit_op(result_type, result_id,
-	        join("spvClustered_", op, "<", cluster_size, ">(", to_unpacked_expression(op0), ", ",
-	             to_expression(builtin_subgroup_invocation_id_id), ")"),
+	        join("spvClustered_", op, "<", cluster_size, ">(", to_subgroup_arg_expression(op0, wrap_cluster_arg), ", ",
+	             subgroup_lane_uint_expr(), ")"),
 	        forward);
 	inherit_expression_dependencies(result_id, op0);
 }

@@ -494,6 +494,33 @@ public:
 		// construction, so A/B-ing it isolates that class of defect in a real workload.
 		// It costs a 32-step fold per reduction — a diagnostic, not a shipping default.
 		bool safe_subgroup_reduce = false;
+
+		// If set, a scheduling separator is emitted after floating-point subgroup operations
+		// vulnerable to Metal's active-lane-mask CSE fold (see subgroup_op_needs_barrier:
+		// FP reductions, FP inclusive/exclusive scans, FP ClusteredReduce >= 4, and defensive
+		// FP BroadcastFirst/AllEqual — NOT integer/bitwise ops, ballots, votes, elect,
+		// bit extraction, find-LSB/MSB, bit-count, shuffles, ClusteredReduce < 4, or explicit
+		// Broadcast), and each separated operation is forced to its own temporary.
+		//
+		// WHY: macOS 27's Metal compiler treats simd_* floating-point reductions as a pure
+		// function of their value operand and CSEs identical calls across divergent active-lane
+		// masks. Hardware tests on Apple Silicon confirmed float/half simd_max and float
+		// simd_sum fold across divergent masks while integer simd_max and ballot do not;
+		// other FP ops are kept fenced defensively.
+		//
+		// The barrier is semantically a no-op — it constrains the compiler, not the program — so
+		// this is safe to leave on; it is an option because it costs a scheduling fence per
+		// subgroup op and should be switchable off once the platform is fixed.
+		//
+		// On MSL 3.2+ the separator is atomic_thread_fence(mem_none, seq_cst, simdgroup scope)
+		// rather than simdgroup_barrier: the separator can sit in divergent control flow, where
+		// MSL forbids a SIMD-group barrier. On Apple9 and
+		// Apple11, MTLCompilerService keys subgroup CSE on (intrinsic, operand_SSA_value), so
+		// floating-point reductions/scans/ClusteredReduce>=4 also wrap value operands in
+		// spvSgArg(T) ([[clang::optnone]]) so cached SSA values cannot be CSE'd across masks
+		//The option keeps its name so conversion options and serialization do not move.
+		bool subgroup_op_barrier = false;
+
 		// If set, extra checks will be emitted in fragment shaders to prevent writes
 		// from discarded fragments. Some Metal devices have a bug where writes to storage resources
 		// from discarded fragment threads continue to occur, despite the fragment being
@@ -1002,6 +1029,7 @@ protected:
 		SPVFuncImplMulExtended,
 		SPVFuncImplSetMeshOutputsEXT,
 		SPVFuncImplAssume,
+		SPVFuncImplSubgroupArgBarrier,
 		SPVFuncImplLaunderPtr,
 		SPVFuncImplGetVertexValue,
 		SPVFuncImplSanitizeInfPositionW,
@@ -1039,11 +1067,14 @@ protected:
 	std::string subgroup_size_uint_expr(bool prefer_static_size = false);
 	std::string subgroup_unsigned_delta_uint_expr(uint32_t id);
 	void emit_subgroup_op(const Instruction &i) override;
+	std::string to_subgroup_arg_expression(uint32_t op0, bool wrap_arg);
+	void emit_subgroup_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op,
+	                            bool wrap_arg);
 	void emit_subgroup_binary_op_cast(uint32_t result_type, uint32_t result_id, uint32_t op0,
 	                                  const std::string &arg1_expr, const char *op, SPIRType::BaseType input_type,
 	                                  SPIRType::BaseType expected_result_type);
 	void emit_subgroup_cluster_op(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
-	                              const char *op);
+	                              const char *op, bool wrap_arg = false);
 	void emit_subgroup_cluster_op_cast(uint32_t result_type, uint32_t result_id, uint32_t cluster_size, uint32_t op0,
 	                                   const char *op, SPIRType::BaseType input_type,
 	                                   SPIRType::BaseType expected_result_type);
@@ -1051,6 +1082,8 @@ protected:
 	void emit_subgroup_64bit_binary_overloads(const char *func_name, const char *arg1_type, const char *arg1_name);
 	void emit_subgroup_wyllie_helpers(const char *tag, const char *combine_op, const char *ident_expr,
 	                                  bool is_func_combine, bool emit_reduce64, bool emit_scans);
+	void emit_subgroup_op_barrier(uint32_t id);
+	bool subgroup_op_needs_barrier(const Instruction &i) const;
 	static bool subgroup_op_is_lane_local_pure(spv::Op op);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
