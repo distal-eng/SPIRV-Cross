@@ -1224,8 +1224,19 @@ protected:
 		return false;
 	}
 	std::unordered_map<uint32_t, uint32_t> call_result_to_callee;
+	struct LUTConstructCandidate
+	{
+		uint32_t block_id;
+		uint32_t store_rhs;
+		SmallVector<uint32_t> synth_ids;
+	};
 	void find_function_local_luts(SPIRFunction &function, const AnalyzeVariableScopeAccessHandler &handler,
-	                              bool single_function);
+	                              bool single_function,
+	                              SmallVector<LUTConstructCandidate> &lut_construct_candidates);
+	uint32_t try_synthesize_constant_from_block(const SPIRBlock &block, uint32_t expr_id,
+	                                            SmallVector<uint32_t> &synth_construct_ids);
+	std::unordered_set<uint32_t> elided_lut_constructs;
+	uint32_t proxy_wrapped_entry_point = 0;
 	bool may_read_undefined_variable_in_block(const SPIRBlock &block, uint32_t var);
 
 	struct GeometryEmitDisocveryHandler : OpcodeHandler

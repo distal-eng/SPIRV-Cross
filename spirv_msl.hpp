@@ -926,6 +926,7 @@ protected:
 		SPVFuncImplSetMeshOutputsEXT,
 		SPVFuncImplAssume,
 		SPVFuncImplLaunderPtr,
+		SPVFuncImplGetVertexValue,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -1953,6 +1954,8 @@ protected:
 	                                     uint32_t bound_var_id) const;
 	size_t try_emit_inout_copy_elision(SPIRBlock &block, size_t idx);
 	size_t try_emit_readonly_array_arg_copy_elision(SPIRBlock &block, size_t idx);
+	std::unordered_set<uint32_t> address_escaped_input_vars;
+	void analyze_address_escaped_input_vars();
 	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
 	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
@@ -2011,7 +2014,44 @@ protected:
 	std::unordered_set<uint32_t> psb_not_addr_only;
 	bool is_psb_address_only_value(uint32_t id);
 	std::unordered_set<uint32_t> pull_model_inputs;
+	std::unordered_set<uint32_t> lazy_per_vertex_inputs;
+	struct PerVertexLeafInfo
+	{
+		PerVertexLeafInfo() = default;
+		PerVertexLeafInfo(std::string expr, uint32_t ib_t, uint32_t orig_t, uint32_t ov)
+		    : ib_member_expr(std::move(expr))
+		    , ib_leaf_type_id(ib_t)
+		    , orig_leaf_type_id(orig_t)
+		    , orig_vecsize(ov)
+		{
+		}
+		std::string ib_member_expr;
+		std::string hi_ib_member_expr;
+		uint32_t ib_leaf_type_id = 0;
+		uint32_t hi_ib_leaf_type_id = 0;
+		uint32_t orig_leaf_type_id = 0;
+		uint32_t orig_vecsize = UINT32_MAX;
+	};
+	struct PerVertexChainInfo
+	{
+		uint32_t root_var_id = 0;
+		uint32_t vtx_idx_id = 0;
+		uint32_t pointee_type_id = 0;
+		std::vector<uint32_t> leaf_path;
+		SmallVector<uint32_t> vec_comp_ids;
+	};
+	std::unordered_map<uint32_t, std::map<std::vector<uint32_t>, PerVertexLeafInfo>> per_vertex_leaf_members;
+	std::vector<uint32_t> active_pv_path;
+	std::unordered_map<uint32_t, PerVertexChainInfo> lazy_per_vertex_chains;
 	std::unordered_set<uint32_t> recursive_inputs;
+	bool step_per_vertex_chain_type(uint32_t &cur_type_id, const uint32_t *indices, uint32_t count,
+	                                PerVertexChainInfo &info, bool stepping_from_root) const;
+	bool analyze_per_vertex_input_lazy_eligibility(const SPIRVariable &var) const;
+	void record_per_vertex_leaf_member(uint32_t var_id, const std::vector<uint32_t> &path,
+	                                   const PerVertexLeafInfo &info);
+	bool try_emit_lazy_per_vertex_access_chain(const Instruction &instruction);
+	bool try_emit_lazy_per_vertex_copy_object(const Instruction &instruction);
+	bool try_emit_lazy_per_vertex_load(const Instruction &instruction);
 
 	SmallVector<SPIRVariable *> entry_point_bindings;
 

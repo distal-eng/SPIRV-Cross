@@ -5029,6 +5029,18 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 				e.loaded_from = var ? VariableID(var->self) : VariableID(0);
 				compiler.ir.ids[args[1]].set_allow_type_rewrite();
 			}
+			else if (var != nullptr)
+			{
+				// Root OpVariable copies are not in access_chain_expressions; still attach
+				// loaded_from so maybe_get_backing_variable() tracks alias stores/access chains.
+				if (args[1] != args[2])
+					rvalue_forward_children[args[1]].insert(args[2]);
+
+				auto &e = compiler.set<SPIRExpression>(args[1], "", args[0], true);
+				e.loaded_from = VariableID(var->self);
+				if (id_is_potential_temporary(args[2]))
+					notify_variable_access(args[2], current_block->self);
+			}
 			else if (id_is_potential_temporary(args[2]))
 			{
 				notify_variable_access(args[2], current_block->self);
@@ -5289,20 +5301,48 @@ bool Compiler::StaticExpressionAccessHandler::handle(Op op, const uint32_t *args
 
 	case OpLoad:
 	case OpCooperativeMatrixLoadKHR:
+	{
 		if (length < 3)
 			return false;
-		if (args[2] == variable_id && static_expression == 0) // Tried to read from variable before it was initialized.
+		const auto *bv = compiler.maybe_get_backing_variable(args[2]);
+		if (bv && bv->self == variable_id && static_expression == 0) // Tried to read from variable before it was initialized.
 			return false;
 		break;
+	}
 
 	case OpAccessChain:
 	case OpInBoundsAccessChain:
 	case OpPtrAccessChain:
+	{
 		if (length < 3)
 			return false;
-		if (args[2] == variable_id) // If we try to access chain our candidate variable before we store to it, bail.
+		const auto *bv = compiler.maybe_get_backing_variable(args[2]);
+		if (bv && bv->self == variable_id) // If we try to access chain our candidate variable before we store to it, bail.
 			return false;
 		break;
+	}
+
+	case OpCopyObject:
+	{
+		if (length < 3)
+			return false;
+		const auto *bv = compiler.maybe_get_backing_variable(args[2]);
+		if (bv && bv->self == variable_id && static_expression == 0)
+			return false;
+		break;
+	}
+
+	case OpCopyMemory:
+	{
+		if (length < 2)
+			return false;
+		const auto *src_bv = compiler.maybe_get_backing_variable(args[1]);
+		const auto *dst_bv = compiler.maybe_get_backing_variable(args[0]);
+		if ((dst_bv && dst_bv->self == variable_id) ||
+		    (src_bv && src_bv->self == variable_id && static_expression == 0))
+			return false;
+		break;
+	}
 
 	default:
 		break;
@@ -5311,10 +5351,124 @@ bool Compiler::StaticExpressionAccessHandler::handle(Op op, const uint32_t *args
 	return true;
 }
 
+uint32_t Compiler::try_synthesize_constant_from_block(const SPIRBlock &block, uint32_t expr_id,
+                                                      SmallVector<uint32_t> &synth_construct_ids)
+{
+	if (expr_id == 0 || expr_id >= ir.ids.size())
+		return 0;
+	if (ir.ids[expr_id].get_type() == TypeConstant)
+		return get<SPIRConstant>(expr_id).specialization ? 0u : expr_id;
+
+	std::unordered_map<uint32_t, const Instruction *> constructs;
+	for (const auto &inst : block.ops)
+	{
+		if (static_cast<Op>(inst.op) == OpCompositeConstruct && inst.length >= 3)
+			constructs[stream(inst)[1]] = &inst;
+	}
+
+	std::unordered_map<uint32_t, uint32_t> memo;
+	SmallVector<uint32_t> created_constructs;
+	std::function<uint32_t(uint32_t)> synth = [&](uint32_t id) -> uint32_t {
+		if (id == 0 || id >= ir.ids.size())
+			return 0;
+		if (ir.ids[id].get_type() == TypeConstant)
+			return get<SPIRConstant>(id).specialization ? 0u : id;
+		auto mit = memo.find(id);
+		if (mit != end(memo))
+			return mit->second;
+		auto cit = constructs.find(id);
+		if (cit == end(constructs))
+			return 0;
+
+		const Instruction &inst = *cit->second;
+		const uint32_t *ops = stream(inst);
+		uint32_t type_id = ops[0];
+		uint32_t count = inst.length - 2;
+		const auto &out_type = get<SPIRType>(type_id);
+
+		SmallVector<uint32_t> sub_ids;
+		sub_ids.reserve(count);
+		for (uint32_t i = 0; i < count; i++)
+		{
+			uint32_t c_id = synth(ops[2 + i]);
+			if (c_id == 0)
+				return 0;
+			sub_ids.push_back(c_id);
+		}
+
+		uint32_t new_id = 0;
+		if (!out_type.array.empty() || out_type.basetype == SPIRType::Struct)
+		{
+			if (out_type.basetype == SPIRType::Struct && out_type.array.empty())
+			{
+				if (sub_ids.size() != out_type.member_types.size())
+					return 0;
+			}
+			else
+			{
+				if (out_type.array_size_literal.empty() || !out_type.array_size_literal.back() ||
+				    sub_ids.size() != out_type.array.back())
+					return 0;
+			}
+			new_id = ir.increase_bound_by(1);
+			set<SPIRConstant>(new_id, type_id, sub_ids.data(), uint32_t(sub_ids.size()), false);
+		}
+		else if (out_type.columns > 1)
+		{
+			if (sub_ids.size() != out_type.columns)
+				return 0;
+			SmallVector<const SPIRConstant *> cols;
+			cols.reserve(sub_ids.size());
+			for (uint32_t cid : sub_ids)
+			{
+				const auto &sc = get<SPIRConstant>(cid);
+				if (!sc.subconstants.empty() || sc.columns() != 1 || sc.vector_size() != out_type.vecsize)
+					return 0;
+				cols.push_back(&sc);
+			}
+			new_id = ir.increase_bound_by(1);
+			set<SPIRConstant>(new_id, type_id, cols.data(), uint32_t(cols.size()), false);
+		}
+		else if (out_type.vecsize > 1)
+		{
+			if (sub_ids.size() != out_type.vecsize)
+				return 0;
+			SmallVector<const SPIRConstant *> elems;
+			elems.reserve(sub_ids.size());
+			for (uint32_t cid : sub_ids)
+			{
+				const auto &sc = get<SPIRConstant>(cid);
+				if (!sc.subconstants.empty() || sc.columns() != 1 || sc.vector_size() != 1)
+					return 0;
+				elems.push_back(&sc);
+			}
+			new_id = ir.increase_bound_by(1);
+			set<SPIRConstant>(new_id, type_id, elems.data(), uint32_t(elems.size()), false);
+		}
+		else
+		{
+			return 0;
+		}
+
+		memo[id] = new_id;
+		created_constructs.push_back(id);
+		return new_id;
+	};
+
+	uint32_t res = synth(expr_id);
+	if (res == 0)
+		return 0;
+	for (uint32_t cid : created_constructs)
+		synth_construct_ids.push_back(cid);
+	return res;
+}
+
 void Compiler::find_function_local_luts(SPIRFunction &entry, const AnalyzeVariableScopeAccessHandler &handler,
-                                        bool single_function)
+                                        bool single_function,
+                                        SmallVector<LUTConstructCandidate> &lut_construct_candidates)
 {
 	auto &cfg = *function_cfgs.find(entry.self)->second;
+	std::unordered_set<uint32_t> local_var_set(entry.local_variables.begin(), entry.local_variables.end());
 
 	// For each variable which is statically accessed.
 	for (auto &accessed_var : handler.accessed_variables_to_block)
@@ -5331,10 +5485,12 @@ void Compiler::find_function_local_luts(SPIRFunction &entry, const AnalyzeVariab
 			                    handler.partial_write_variables_to_block.count(var.self) != 0;
 		}
 
-		// Only consider function local variables here.
+		// Only consider function local variables here. OpFunctionParameter variables live in
+		// entry.arguments (not entry.local_variables) and must never be promoted to a static LUT.
 		// If we only have a single function in our CFG, private storage is also fine,
 		// since it behaves like a function local variable.
-		bool allow_lut = var.storage == StorageClassFunction || (single_function && var.storage == StorageClassPrivate);
+		bool is_func_local = var.storage == StorageClassFunction && local_var_set.count(var.self) != 0;
+		bool allow_lut = is_func_local || (single_function && var.storage == StorageClassPrivate);
 		if (!allow_lut)
 			continue;
 
@@ -5348,6 +5504,9 @@ void Compiler::find_function_local_luts(SPIRFunction &entry, const AnalyzeVariab
 
 		// If the variable has an initializer, make sure it is a constant expression.
 		uint32_t static_constant_expression = 0;
+		uint32_t dominator = 0;
+		uint32_t store_rhs = 0;
+		SmallVector<uint32_t> synth_ids;
 		if (var.initializer)
 		{
 			if (ir.ids[var.initializer].get_type() != TypeConstant)
@@ -5381,7 +5540,7 @@ void Compiler::find_function_local_luts(SPIRFunction &entry, const AnalyzeVariab
 			DominatorBuilder builder(cfg);
 			for (auto &block : blocks)
 				builder.add_block(block);
-			uint32_t dominator = builder.get_dominator();
+			dominator = builder.get_dominator();
 
 			// The complete write happened in a branch or similar, cannot deduce static expression.
 			if (write_blocks.count(dominator) == 0)
@@ -5395,18 +5554,20 @@ void Compiler::find_function_local_luts(SPIRFunction &entry, const AnalyzeVariab
 			if (static_expression_handler.write_count != 1 || static_expression_handler.static_expression == 0)
 				continue;
 
-			// Is it a constant expression?
-			if (ir.ids[static_expression_handler.static_expression].get_type() != TypeConstant)
+			// Is it a constant expression (or a block-local composite construct of constants)?
+			store_rhs = static_expression_handler.static_expression;
+			static_constant_expression = try_synthesize_constant_from_block(
+			    get<SPIRBlock>(dominator), store_rhs, synth_ids);
+			if (static_constant_expression == 0)
 				continue;
-
-			// We found a LUT!
-			static_constant_expression = static_expression_handler.static_expression;
 		}
 
 		get<SPIRConstant>(static_constant_expression).is_used_as_lut = true;
 		var.static_expression = static_constant_expression;
 		var.statically_assigned = true;
 		var.remapped_variable = true;
+		if (!synth_ids.empty())
+			lut_construct_candidates.push_back(LUTConstructCandidate{ dominator, store_rhs, std::move(synth_ids) });
 	}
 }
 
@@ -6238,6 +6399,18 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 	function_cfgs = std::move(handler.function_cfgs);
 	call_result_to_callee.clear();
 	bool single_function = function_cfgs.size() <= 1;
+	elided_lut_constructs.clear();
+
+	std::unordered_set<uint32_t> written_in_helpers;
+	std::unordered_set<uint32_t> entry_partial_write_vars;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> entry_complete_write_blocks;
+	// Track OpCompositeConstruct nodes created exclusively to initialize a promoted LUT variable so
+	// dead stack temporaries can be elided.
+	SmallVector<LUTConstructCandidate> lut_construct_candidates;
+	uint32_t effective_entry_point =
+	    (proxy_wrapped_entry_point != 0 && function_cfgs.count(proxy_wrapped_entry_point) != 0) ?
+	        proxy_wrapped_entry_point :
+	        uint32_t(ir.default_entry_point);
 
 	for (auto &f : function_cfgs)
 	{
@@ -6245,7 +6418,21 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 		AnalyzeVariableScopeAccessHandler scope_handler(*this, func);
 		analyze_variable_scope(func, scope_handler);
 		call_result_to_callee.insert(begin(scope_handler.call_result_to_callee), end(scope_handler.call_result_to_callee));
-		find_function_local_luts(func, scope_handler, single_function);
+		find_function_local_luts(func, scope_handler, single_function, lut_construct_candidates);
+
+		if (f.first == effective_entry_point)
+		{
+			for (const auto &kv : scope_handler.partial_write_variables_to_block)
+				entry_partial_write_vars.insert(kv.first);
+			entry_complete_write_blocks = scope_handler.complete_write_variables_to_block;
+		}
+		else
+		{
+			for (const auto &kv : scope_handler.complete_write_variables_to_block)
+				written_in_helpers.insert(kv.first);
+			for (const auto &kv : scope_handler.partial_write_variables_to_block)
+				written_in_helpers.insert(kv.first);
+		}
 
 		// Check if we can actually use the loop variables we found in analyze_variable_scope.
 		// To use multiple initializers, we need the same type and qualifiers.
@@ -6277,25 +6464,178 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 		}
 	}
 
-	// Find LUTs which are not function local. Only consider this case if the CFG is multi-function,
-	// otherwise we treat Private as Function trivially.
-	// Needs to be analyzed from the outside since we have to block the LUT optimization if at least
-	// one function writes to it.
+	// Track OpCompositeConstruct nodes created exclusively to initialize a promoted LUT variable so
+	// dead stack temporaries can be elided.
 	if (!single_function)
 	{
 		for (auto &id : global_variables)
 		{
 			auto &var = get<SPIRVariable>(id);
 			auto &type = get_variable_data_type(var);
+			if (!is_array(type) || var.storage != StorageClassPrivate || var.phi_variable)
+				continue;
 
-			if (is_array(type) && var.storage == StorageClassPrivate &&
-			    var.initializer && !var.is_written_to &&
-			    ir.ids[var.initializer].get_type() == TypeConstant)
+			if (var.initializer)
 			{
-				get<SPIRConstant>(var.initializer).is_used_as_lut = true;
-				var.static_expression = var.initializer;
-				var.statically_assigned = true;
-				var.remapped_variable = true;
+				if (!var.is_written_to && ir.ids[var.initializer].get_type() == TypeConstant &&
+				    !get<SPIRConstant>(var.initializer).specialization)
+				{
+					get<SPIRConstant>(var.initializer).is_used_as_lut = true;
+					var.static_expression = var.initializer;
+					var.statically_assigned = true;
+					var.remapped_variable = true;
+				}
+				continue;
+			}
+
+			if (ir.is_library_module || effective_entry_point == 0)
+				continue;
+			if (written_in_helpers.count(var.self) || entry_partial_write_vars.count(var.self))
+				continue;
+
+			auto cw_itr = entry_complete_write_blocks.find(var.self);
+			if (cw_itr == end(entry_complete_write_blocks) || cw_itr->second.size() != 1)
+				continue;
+
+			const auto &entry_fn = get<SPIRFunction>(effective_entry_point);
+			if (entry_fn.blocks.empty())
+				continue;
+			uint32_t entry_block_id = entry_fn.blocks.front();
+			if (cw_itr->second.count(entry_block_id) == 0)
+				continue;
+
+			const auto &entry_block = get<SPIRBlock>(entry_block_id);
+			bool seen_store = false;
+			bool valid = true;
+			uint32_t store_rhs = 0;
+
+			for (const auto &inst : entry_block.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				if (!seen_store)
+				{
+					if (op == OpFunctionCall || op == OpTraceRayKHR || op == OpExecuteCallableKHR)
+					{
+						valid = false;
+						break;
+					}
+					if (op == OpStore && inst.length >= 2 && ops[0] == var.self)
+					{
+						if (maybe_get_backing_variable(ops[1]) == &var)
+						{
+							valid = false;
+							break;
+						}
+						seen_store = true;
+						store_rhs = ops[1];
+						continue;
+					}
+					uint32_t rt = 0, rid = 0;
+					uint32_t arg_start = instruction_to_result_type(rt, rid, op, ops, inst.length) ? 2u : 0u;
+					for (uint32_t a = arg_start; a < inst.length; a++)
+					{
+						if (ops[a] == var.self || maybe_get_backing_variable(ops[a]) == &var)
+						{
+							valid = false;
+							break;
+						}
+					}
+					if (!valid)
+						break;
+				}
+				else
+				{
+					if ((op == OpStore || op == OpCopyMemory) && inst.length >= 2 &&
+					    maybe_get_backing_variable(ops[0]) == &var)
+					{
+						valid = false;
+						break;
+					}
+				}
+			}
+
+			if (!valid || !seen_store || store_rhs == 0)
+				continue;
+
+			SmallVector<uint32_t> synth_ids;
+			uint32_t static_const_id = try_synthesize_constant_from_block(entry_block, store_rhs, synth_ids);
+			if (static_const_id == 0)
+				continue;
+
+			get<SPIRConstant>(static_const_id).is_used_as_lut = true;
+			var.static_expression = static_const_id;
+			var.statically_assigned = true;
+			var.remapped_variable = true;
+			if (!synth_ids.empty())
+				lut_construct_candidates.push_back(LUTConstructCandidate{ entry_block_id, store_rhs, std::move(synth_ids) });
+		}
+	}
+
+	if (!lut_construct_candidates.empty())
+	{
+		std::unordered_map<uint32_t, uint32_t> use_counts;
+		for (const auto &f : function_cfgs)
+		{
+			const auto &fn = get<SPIRFunction>(f.first);
+			for (uint32_t bid : fn.blocks)
+			{
+				const auto &b = get<SPIRBlock>(bid);
+				for (const auto &phi : b.phi_variables)
+					use_counts[phi.local_variable]++;
+				if (b.condition != 0)
+					use_counts[b.condition]++;
+				if (b.return_value != 0)
+					use_counts[b.return_value]++;
+				for (const auto &inst : b.ops)
+				{
+					uint32_t rt = 0, rid = 0;
+					auto op = static_cast<Op>(inst.op);
+					const uint32_t *ops = stream(inst);
+					uint32_t arg_start = instruction_to_result_type(rt, rid, op, ops, inst.length) ? 2u : 0u;
+					for (uint32_t a = arg_start; a < inst.length; a++)
+						use_counts[ops[a]]++;
+				}
+			}
+		}
+
+		std::unordered_set<uint32_t> synth_id_set;
+		std::unordered_map<uint32_t, uint32_t> elided_child_uses;
+		std::unordered_map<uint32_t, const Instruction *> inst_by_id;
+		SmallVector<uint32_t> worklist;
+		for (const auto &cand : lut_construct_candidates)
+		{
+			if (cand.block_id == 0)
+				continue;
+			for (uint32_t cid : cand.synth_ids)
+				synth_id_set.insert(cid);
+			for (const auto &inst : get<SPIRBlock>(cand.block_id).ops)
+			{
+				if (static_cast<Op>(inst.op) == OpCompositeConstruct && inst.length >= 3)
+					inst_by_id[stream(inst)[1]] = &inst;
+			}
+			if (++elided_child_uses[cand.store_rhs] == use_counts[cand.store_rhs])
+				worklist.push_back(cand.store_rhs);
+		}
+		while (!worklist.empty())
+		{
+			uint32_t cid = worklist.back();
+			worklist.pop_back();
+			if (!synth_id_set.count(cid) || elided_lut_constructs.count(cid))
+				continue;
+			if (use_counts[cid] != elided_child_uses[cid])
+				continue;
+			elided_lut_constructs.insert(cid);
+			auto it = inst_by_id.find(cid);
+			if (it != end(inst_by_id))
+			{
+				const uint32_t *cops = stream(*it->second);
+				for (uint32_t k = 2; k < it->second->length; k++)
+				{
+					uint32_t child = cops[k];
+					if (synth_id_set.count(child) && ++elided_child_uses[child] == use_counts[child])
+						worklist.push_back(child);
+				}
 			}
 		}
 	}

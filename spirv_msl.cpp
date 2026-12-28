@@ -1935,6 +1935,7 @@ string CompilerMSL::compile()
 	fixup_anonymous_struct_names();
 	fixup_type_alias();
 	replace_illegal_names();
+	proxy_wrapped_entry_point = 0;
 	if (get_execution_model() == ExecutionModelMeshEXT)
 	{
 		// Emit proxy entry-point for the sake of copy-pass
@@ -2013,6 +2014,8 @@ string CompilerMSL::compile()
 	// Create structs to hold input, output and uniform variables.
 	// Do output first to ensure out. is declared at top of entry function.
 	qual_pos_var_name = "";
+	lazy_per_vertex_inputs.clear();
+	per_vertex_leaf_members.clear();
 	qual_viewport_idx_var_name = "";
 	if (is_mesh_shader())
 	{
@@ -2047,6 +2050,7 @@ string CompilerMSL::compile()
 
 	// Convert the use of global variables to recursively-passed function parameters
 	localize_global_variables();
+	analyze_address_escaped_input_vars();
 	extract_global_variables_from_functions();
 
 	// Mark any non-stage-in structs to be tightly packed.
@@ -3079,6 +3083,658 @@ uint32_t CompilerMSL::build_msl_interpolant_type(uint32_t type_id, bool is_noper
 	if (is_noperspective)
 		set_decoration(new_type_id, DecorationNoPerspective);
 	return new_type_id;
+}
+
+
+void CompilerMSL::analyze_address_escaped_input_vars()
+{
+	address_escaped_input_vars.clear();
+	auto reachable_funcs = collect_reachable_functions();
+	unordered_map<uint32_t, SmallVector<uint32_t>> ptr_defs;
+	unordered_map<uint32_t, uint32_t> id_types;
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &func = get<SPIRFunction>(fn_id);
+		for (const auto &arg : func.arguments)
+		{
+			if (arg.id != 0 && arg.type != 0)
+				id_types[arg.id] = arg.type;
+		}
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				if (phi.function_variable != 0 && phi.local_variable != 0)
+					ptr_defs[phi.function_variable].push_back(phi.local_variable);
+			}
+			for (const auto &inst : block.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				uint32_t rt = 0, rid = 0;
+				if (instruction_to_result_type(rt, rid, op, ops, inst.length) && rid != 0 && rt != 0)
+					id_types[rid] = rt;
+				switch (op)
+				{
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpCopyObject:
+				case OpBitcast:
+					if (inst.length >= 3)
+						ptr_defs[ops[1]].push_back(ops[2]);
+					break;
+				case OpUntypedAccessChainKHR:
+				case OpUntypedInBoundsAccessChainKHR:
+					if (inst.length >= 4)
+						ptr_defs[ops[1]].push_back(ops[3]);
+					break;
+				case OpSelect:
+					if (inst.length >= 5)
+					{
+						ptr_defs[ops[1]].push_back(ops[3]);
+						ptr_defs[ops[1]].push_back(ops[4]);
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+	}
+
+	auto mark_input_roots = [&](uint32_t root_id) {
+		SmallVector<uint32_t> stack;
+		unordered_set<uint32_t> visited;
+		stack.push_back(root_id);
+		while (!stack.empty())
+		{
+			uint32_t cur = stack.back();
+			stack.pop_back();
+			if (cur == 0 || cur >= ir.ids.size() || !visited.insert(cur).second)
+				continue;
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+			{
+				if (v->storage == StorageClassInput)
+					address_escaped_input_vars.insert(v->self);
+			}
+			auto dit = ptr_defs.find(cur);
+			if (dit != end(ptr_defs))
+			{
+				for (uint32_t src : dit->second)
+					stack.push_back(src);
+			}
+		}
+	};
+
+	auto is_input_ptr_type_id = [&](uint32_t type_id) -> bool {
+		if (type_id == 0 || type_id >= ir.ids.size())
+			return false;
+		const auto *t = maybe_get<SPIRType>(type_id);
+		return t && t->pointer && t->storage == StorageClassInput;
+	};
+
+	auto is_input_ptr_id = [&](uint32_t id) -> bool {
+		if (id == 0 || id >= ir.ids.size())
+			return false;
+		uint32_t type_id = 0;
+		switch (ir.ids[id].get_type())
+		{
+		case TypeVariable:
+			type_id = get<SPIRVariable>(id).basetype;
+			break;
+		case TypeExpression:
+			type_id = get<SPIRExpression>(id).expression_type;
+			break;
+		case TypeConstant:
+			type_id = get<SPIRConstant>(id).constant_type;
+			break;
+		case TypeConstantOp:
+			type_id = get<SPIRConstantOp>(id).basetype;
+			break;
+		case TypeUndef:
+			type_id = get<SPIRUndef>(id).basetype;
+			break;
+		case TypeCombinedImageSampler:
+			type_id = get<SPIRCombinedImageSampler>(id).combined_type;
+			break;
+		case TypeAccessChain:
+			type_id = get<SPIRAccessChain>(id).basetype;
+			break;
+		default:
+		{
+			auto it = id_types.find(id);
+			if (it != end(id_types))
+				type_id = it->second;
+			break;
+		}
+		}
+		return is_input_ptr_type_id(type_id);
+	};
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &func = get<SPIRFunction>(fn_id);
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				if (is_input_ptr_id(phi.function_variable) || is_input_ptr_id(phi.local_variable))
+					mark_input_roots(phi.local_variable);
+			}
+			if (block.terminator == SPIRBlock::Return && block.return_value != 0 &&
+			    is_input_ptr_id(block.return_value))
+			{
+				mark_input_roots(block.return_value);
+			}
+			for (const auto &inst : block.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				switch (op)
+				{
+				case OpSelect:
+					if (inst.length >= 5 && is_input_ptr_type_id(ops[0]))
+					{
+						mark_input_roots(ops[3]);
+						mark_input_roots(ops[4]);
+					}
+					break;
+				case OpStore:
+					if (inst.length >= 2 && is_input_ptr_id(ops[1]))
+						mark_input_roots(ops[1]);
+					break;
+				case OpFunctionCall:
+					if (inst.length >= 3)
+					{
+						for (uint32_t a = 3; a < inst.length; a++)
+							if (is_input_ptr_id(ops[a]))
+								mark_input_roots(ops[a]);
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+	}
+}
+
+void CompilerMSL::record_per_vertex_leaf_member(uint32_t var_id, const std::vector<uint32_t> &path,
+                                                const PerVertexLeafInfo &info)
+{
+	per_vertex_leaf_members[var_id][path] = info;
+}
+
+bool CompilerMSL::step_per_vertex_chain_type(uint32_t &cur_type_id, const uint32_t *indices, uint32_t count,
+                                             PerVertexChainInfo &info, bool stepping_from_root) const
+{
+	uint32_t idx_i = 0;
+	if (stepping_from_root)
+	{
+		if (count < 1)
+			return false;
+		const auto &root_t = get<SPIRType>(cur_type_id);
+		if (root_t.array.empty())
+			return false;
+		info.vtx_idx_id = indices[0];
+		cur_type_id = root_t.parent_type;
+		idx_i = 1;
+	}
+
+	for (; idx_i < count; idx_i++)
+	{
+		if (!info.vec_comp_ids.empty())
+			return false;
+		uint32_t idx_id = indices[idx_i];
+		const auto &t = get<SPIRType>(cur_type_id);
+		if (t.basetype == SPIRType::Struct && t.array.empty())
+		{
+			const auto *c = maybe_get<SPIRConstant>(idx_id);
+			if (!c || c->specialization)
+				return false;
+			uint32_t cval = c->scalar();
+			if (cval >= t.member_types.size())
+				return false;
+			info.leaf_path.push_back(cval);
+			cur_type_id = t.member_types[cval];
+		}
+		else if (!t.array.empty())
+		{
+			const auto *c = maybe_get<SPIRConstant>(idx_id);
+			if (!c || c->specialization)
+				return false;
+			info.leaf_path.push_back(c->scalar());
+			cur_type_id = t.parent_type;
+		}
+		else if (t.columns > 1)
+		{
+			const auto *c = maybe_get<SPIRConstant>(idx_id);
+			if (!c || c->specialization)
+				return false;
+			uint32_t cval = c->scalar();
+			if (cval >= t.columns)
+				return false;
+			info.leaf_path.push_back(cval);
+			cur_type_id = t.parent_type;
+		}
+		else if (t.vecsize > 1)
+		{
+			info.vec_comp_ids.push_back(idx_id);
+			cur_type_id = t.parent_type;
+		}
+		else
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool CompilerMSL::analyze_per_vertex_input_lazy_eligibility(const SPIRVariable &var) const
+{
+	if (ir.default_entry_point == 0)
+		return false;
+
+	auto inst_uses_id = [&](const Instruction &inst, const unordered_map<uint32_t, PerVertexChainInfo> *chain_map) -> bool
+	{
+		auto matches = [&](uint32_t id) {
+			return id == var.self || (chain_map != nullptr && chain_map->count(id) != 0);
+		};
+		auto op = static_cast<Op>(inst.op);
+		const uint32_t *ops = stream(inst);
+		uint32_t rt = 0, rid = 0;
+		uint32_t arg_start = instruction_to_result_type(rt, rid, op, ops, inst.length) ? 2u : 0u;
+		uint32_t end = inst.length;
+		uint32_t skip_idx = UINT32_MAX;
+		switch (op)
+		{
+		case OpLine:
+		case OpNoLine:
+		case OpSelectionMerge:
+		case OpLoopMerge:
+			return false;
+		case OpExtInst:
+			if (inst.length > 2 && matches(ops[2]))
+				return true;
+			arg_start = 4;
+			break;
+		case OpCompositeExtract:
+		case OpArrayLength:
+		case OpLoad:
+		case OpCooperativeMatrixLoadKHR:
+			return inst.length >= 3 && matches(ops[2]);
+		case OpCompositeInsert:
+		case OpVectorShuffle:
+			return (inst.length >= 3 && matches(ops[2])) || (inst.length >= 4 && matches(ops[3]));
+		case OpStore:
+		case OpCopyMemory:
+		case OpCooperativeMatrixStoreKHR:
+			return (inst.length >= 1 && matches(ops[0])) || (inst.length >= 2 && matches(ops[1]));
+		case OpCopyMemorySized:
+			end = min<uint32_t>(inst.length, 3u);
+			break;
+		case OpBranchConditional:
+		case OpSwitch:
+		case OpLifetimeStart:
+		case OpLifetimeStop:
+			return inst.length >= 1 && matches(ops[0]);
+		case OpImageSampleImplicitLod:
+		case OpImageSampleExplicitLod:
+		case OpImageSampleProjImplicitLod:
+		case OpImageSampleProjExplicitLod:
+		case OpImageFetch:
+		case OpImageRead:
+		case OpImageSparseSampleImplicitLod:
+		case OpImageSparseSampleExplicitLod:
+		case OpImageSparseSampleProjImplicitLod:
+		case OpImageSparseSampleProjExplicitLod:
+		case OpImageSparseFetch:
+		case OpImageSparseRead:
+			skip_idx = 4;
+			break;
+		case OpImageSampleDrefImplicitLod:
+		case OpImageSampleDrefExplicitLod:
+		case OpImageSampleProjDrefImplicitLod:
+		case OpImageSampleProjDrefExplicitLod:
+		case OpImageGather:
+		case OpImageDrefGather:
+		case OpImageSparseSampleDrefImplicitLod:
+		case OpImageSparseSampleDrefExplicitLod:
+		case OpImageSparseSampleProjDrefImplicitLod:
+		case OpImageSparseSampleProjDrefExplicitLod:
+		case OpImageSparseGather:
+		case OpImageSparseDrefGather:
+			skip_idx = 5;
+			break;
+		case OpImageWrite:
+			skip_idx = 3;
+			break;
+		default:
+			break;
+		}
+		for (uint32_t k = arg_start; k < end; k++)
+			if (k != skip_idx && matches(ops[k]))
+				return true;
+		return false;
+	};
+
+	auto reachable_funcs = collect_reachable_functions();
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		if (fn_id == ir.default_entry_point)
+			continue;
+		const auto &func = get<SPIRFunction>(fn_id);
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				if (phi.local_variable == var.self || phi.function_variable == var.self)
+					return false;
+			}
+			if (block.return_value == var.self || block.condition == var.self)
+				return false;
+			for (const auto &inst : block.ops)
+			{
+				if (inst_uses_id(inst, nullptr))
+					return false;
+			}
+		}
+	}
+
+	const auto &entry_fn = get<SPIRFunction>(ir.default_entry_point);
+	unordered_map<uint32_t, PerVertexChainInfo> chains;
+	unordered_map<uint32_t, uint32_t> chain_block;
+
+	// Propagate access chains in entry_fn to convergence (acyclic SSA).
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t block_id : entry_fn.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &inst : block.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 4)
+				{
+					uint32_t res_id = ops[1];
+					uint32_t base_id = ops[2];
+					if (chains.count(res_id))
+						continue;
+					if (base_id == var.self)
+					{
+						PerVertexChainInfo info;
+						info.root_var_id = var.self;
+						uint32_t cur_type = get_variable_data_type_id(var);
+						if (!step_per_vertex_chain_type(cur_type, &ops[3], inst.length - 3, info, true))
+							return false;
+						info.pointee_type_id = get_pointee_type_id(ops[0]);
+						chains[res_id] = std::move(info);
+						chain_block[res_id] = block_id;
+						changed = true;
+					}
+					else
+					{
+						auto bit = chains.find(base_id);
+						if (bit != end(chains))
+						{
+							if (chain_block[base_id] != block_id)
+								return false;
+							PerVertexChainInfo info = bit->second;
+							uint32_t cur_type = info.pointee_type_id;
+							if (!step_per_vertex_chain_type(cur_type, &ops[3], inst.length - 3, info, false))
+								return false;
+							info.pointee_type_id = get_pointee_type_id(ops[0]);
+							chains[res_id] = std::move(info);
+							chain_block[res_id] = block_id;
+							changed = true;
+						}
+					}
+				}
+				else if (op == OpCopyObject && inst.length >= 3)
+				{
+					uint32_t res_id = ops[1];
+					uint32_t src_id = ops[2];
+					if (src_id == var.self)
+						return false;
+					if (!chains.count(res_id))
+					{
+						auto sit = chains.find(src_id);
+						if (sit != end(chains))
+						{
+							if (chain_block[src_id] != block_id)
+								return false;
+							chains[res_id] = sit->second;
+							chain_block[res_id] = block_id;
+							changed = true;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Verify every mention of `var.self` or any tracked chain ID is a safe OpLoad in the same block.
+	for (uint32_t block_id : entry_fn.blocks)
+	{
+		const auto &block = get<SPIRBlock>(block_id);
+		for (const auto &phi : block.phi_variables)
+		{
+			if (phi.local_variable == var.self || chains.count(phi.local_variable) ||
+			    phi.function_variable == var.self || chains.count(phi.function_variable))
+				return false;
+		}
+		if (block.return_value == var.self || chains.count(block.return_value) ||
+		    block.condition == var.self || chains.count(block.condition))
+			return false;
+
+		for (const auto &inst : block.ops)
+		{
+			auto op = static_cast<Op>(inst.op);
+			const uint32_t *ops = stream(inst);
+
+			if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 4 &&
+			    (ops[2] == var.self || chains.count(ops[2])))
+			{
+				for (uint32_t k = 3; k < inst.length; k++)
+					if (ops[k] == var.self || chains.count(ops[k]))
+						return false;
+				continue;
+			}
+			if (op == OpCopyObject && inst.length >= 3 && chains.count(ops[2]))
+				continue;
+			if (op == OpLoad && inst.length >= 3 && chains.count(ops[2]))
+			{
+				uint32_t ptr_id = ops[2];
+				if (chain_block[ptr_id] != block_id)
+					return false;
+				const auto &pt = get<SPIRType>(chains[ptr_id].pointee_type_id);
+				if (!pt.array.empty() || pt.basetype == SPIRType::Struct)
+					return false;
+				continue;
+			}
+
+			if (inst_uses_id(inst, &chains))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+bool CompilerMSL::try_emit_lazy_per_vertex_access_chain(const Instruction &instruction)
+{
+	if (instruction.length < 4)
+		return false;
+	const uint32_t *ops = stream(instruction);
+	uint32_t ptr_type_id = ops[0];
+	uint32_t result_id = ops[1];
+	uint32_t base_id = ops[2];
+
+	PerVertexChainInfo info;
+	uint32_t cur_type = 0;
+	bool from_root = false;
+
+	if (lazy_per_vertex_inputs.count(base_id))
+	{
+		from_root = true;
+		info.root_var_id = base_id;
+		cur_type = get_variable_data_type_id(get<SPIRVariable>(base_id));
+	}
+	else
+	{
+		auto it = lazy_per_vertex_chains.find(base_id);
+		if (it == end(lazy_per_vertex_chains))
+			return false;
+		info = it->second;
+		cur_type = info.pointee_type_id;
+	}
+
+	if (!step_per_vertex_chain_type(cur_type, &ops[3], instruction.length - 3, info, from_root))
+		return false;
+
+	info.pointee_type_id = get_pointee_type_id(ptr_type_id);
+	lazy_per_vertex_chains[result_id] = std::move(info);
+	return true;
+}
+
+bool CompilerMSL::try_emit_lazy_per_vertex_copy_object(const Instruction &instruction)
+{
+	if (instruction.length < 3)
+		return false;
+	const uint32_t *ops = stream(instruction);
+	auto it = lazy_per_vertex_chains.find(ops[2]);
+	if (it == end(lazy_per_vertex_chains))
+		return false;
+	PerVertexChainInfo copy = it->second;
+	lazy_per_vertex_chains[ops[1]] = std::move(copy);
+	return true;
+}
+
+bool CompilerMSL::try_emit_lazy_per_vertex_load(const Instruction &instruction)
+{
+	if (instruction.length < 3)
+		return false;
+	const uint32_t *ops = stream(instruction);
+	uint32_t result_type = ops[0];
+	uint32_t id = ops[1];
+	uint32_t ptr = ops[2];
+
+	auto cit = lazy_per_vertex_chains.find(ptr);
+	if (cit == end(lazy_per_vertex_chains))
+		return false;
+	const auto &chain = cit->second;
+
+	auto lit = per_vertex_leaf_members.find(chain.root_var_id);
+	if (lit == end(per_vertex_leaf_members))
+		return false;
+	const auto &leaf_map = lit->second;
+
+	static const char *const kVertexIndexNames[3] = { "first", "second", "third" };
+	static const char *const kVecComps[4] = { ".x", ".y", ".z", ".w" };
+
+	auto build_leaf_expr = [&](const std::vector<uint32_t> &lpath, bool include_vec_comps) -> string {
+		const auto &leaf = leaf_map.at(lpath);
+		const auto &orig_t = get<SPIRType>(leaf.orig_leaf_type_id);
+		const auto &ib_t = get<SPIRType>(leaf.ib_leaf_type_id);
+		auto get_vertex_value_expr = [&](const string &mbr_expr) -> string {
+			const auto *vc = maybe_get<SPIRConstant>(chain.vtx_idx_id);
+			if (vc && !vc->specialization && vc->scalar() < 3)
+				return join(mbr_expr, ".get(vertex_index::", kVertexIndexNames[vc->scalar()], ")");
+			add_spv_func_and_recompile(SPVFuncImplGetVertexValue);
+			string idx_expr;
+			if (vc && !vc->specialization)
+			{
+				idx_expr = join(vc->scalar(), "u");
+			}
+			else
+			{
+				idx_expr = to_unpacked_expression(chain.vtx_idx_id);
+				if (expression_type(chain.vtx_idx_id).basetype != SPIRType::UInt)
+					idx_expr = join("uint(", idx_expr, ")");
+			}
+			return join("spvGetVertexValue(", mbr_expr, ", ", idx_expr, ")");
+		};
+
+		string raw;
+		if (orig_t.width == 64 && (orig_t.basetype == SPIRType::Int64 || orig_t.basetype == SPIRType::UInt64))
+		{
+			string lo_raw = get_vertex_value_expr(leaf.ib_member_expr);
+			string hi_raw = leaf.hi_ib_member_expr.empty() ? string() : get_vertex_value_expr(leaf.hi_ib_member_expr);
+			uint32_t hi_vs = leaf.hi_ib_leaf_type_id ? get<SPIRType>(leaf.hi_ib_leaf_type_id).vecsize : 0u;
+			raw = format_i64_unpack_expr(orig_t, lo_raw, ib_t.vecsize, hi_raw, hi_vs);
+		}
+		else
+		{
+			raw = get_vertex_value_expr(leaf.ib_member_expr);
+			if (leaf.orig_vecsize != UINT32_MAX)
+				raw += vector_swizzle(leaf.orig_vecsize, 0);
+
+			if (orig_t.basetype != ib_t.basetype || orig_t.basetype == SPIRType::Boolean)
+			{
+				if (orig_t.basetype == SPIRType::Boolean && leaf.orig_vecsize == UINT32_MAX &&
+				    ib_t.basetype == SPIRType::Boolean)
+				{
+					// Matches emit_per_vertex_unflatten behavior for Boolean vertex_value.
+				}
+				else
+				{
+					raw = join(type_to_glsl(orig_t), "(", raw, ")");
+				}
+			}
+		}
+
+		if (include_vec_comps && !chain.vec_comp_ids.empty())
+		{
+			for (uint32_t cid : chain.vec_comp_ids)
+			{
+				const auto *cc = maybe_get<SPIRConstant>(cid);
+				if (cc && !cc->specialization && cc->scalar() < 4)
+					raw += kVecComps[cc->scalar()];
+				else
+					raw += join("[", to_unpacked_expression(cid), "]");
+			}
+		}
+		return raw;
+	};
+
+	const auto &pointee_t = get<SPIRType>(chain.pointee_type_id);
+	string expr;
+	if (pointee_t.columns > 1 && chain.vec_comp_ids.empty())
+	{
+		SmallVector<string> cols;
+		cols.reserve(pointee_t.columns);
+		for (uint32_t col = 0; col < pointee_t.columns; col++)
+		{
+			std::vector<uint32_t> col_path = chain.leaf_path;
+			col_path.push_back(col);
+			cols.push_back(build_leaf_expr(col_path, false));
+		}
+		expr = join(type_to_glsl(pointee_t), "(", merge(cols, ", "), ")");
+	}
+	else
+	{
+		expr = build_leaf_expr(chain.leaf_path, true);
+	}
+
+	bool forward = !options.force_temporary && forced_temporaries.find(id) == end(forced_temporaries);
+	auto &e = emit_op(result_type, id, expr, forward, false);
+	inherit_expression_dependencies(id, chain.vtx_idx_id);
+	add_implied_read_expression(e, chain.vtx_idx_id);
+	for (uint32_t cid : chain.vec_comp_ids)
+	{
+		inherit_expression_dependencies(id, cid);
+		add_implied_read_expression(e, cid);
+	}
+	return true;
 }
 
 bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage, const std::string &ib_var_ref,
@@ -4381,6 +5037,7 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 
 	if (var_type.basetype == SPIRType::Struct)
 	{
+		active_pv_path.clear();
 		bool block_requires_flattening =
 		    variable_storage_requires_stage_io(storage) || (is_block && var_type.array.empty());
 		bool needs_local_declaration = !is_builtin && block_requires_flattening && meta.allow_local_declaration;
@@ -10312,6 +10969,16 @@ void CompilerMSL::emit_custom_functions()
 			statement("[[clang::optnone]] inline P spvLaunderPtr(P p)");
 			begin_scope();
 			statement("return p;");
+			end_scope();
+			statement("");
+			break;
+
+		case SPVFuncImplGetVertexValue:
+			statement("template<typename T>");
+			statement("static inline __attribute__((always_inline))");
+			statement("T spvGetVertexValue(const thread vertex_value<T>& v, uint idx)");
+			begin_scope();
+			statement("return select(select(v.get(vertex_index::third), v.get(vertex_index::second), idx == 1u), v.get(vertex_index::first), idx == 0u);");
 			end_scope();
 			statement("");
 			break;
@@ -17248,6 +17915,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				break;
 			}
 		}
+		if (try_emit_lazy_per_vertex_load(instruction))
+			break;
 		if (try_emit_packed_vec4_load(instruction))
 			break;
 		if (try_emit_unaligned_raw_psb_load(instruction))
@@ -18003,6 +18672,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	case OpInBoundsAccessChain:
 	case OpAccessChain:
 	case OpPtrAccessChain:
+		if (opcode != OpPtrAccessChain &&
+		    (try_emit_direct_mesh_access_chain(instruction) || try_emit_lazy_per_vertex_access_chain(instruction)))
+			break;
 		if (is_tessellation_shader())
 		{
 			if (!emit_tessellation_access_chain(ops, instruction.length))
@@ -19049,6 +19721,17 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpCompositeConstruct:
+		if (elided_lut_constructs.count(ops[1]))
+			break;
+		CompilerGLSL::emit_instruction(instruction);
+		break;
+
+	case OpCopyObject:
+		if (try_emit_direct_mesh_copy_object(instruction))
+			break;
+		if (try_emit_lazy_per_vertex_copy_object(instruction))
+			break;
 		CompilerGLSL::emit_instruction(instruction);
 		if (instruction.length >= 3)
 		{
@@ -36590,11 +37273,34 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	// Allow Metal to use the array<T> template to make arrays a value type
 	string address_space = arg.alias_global_variable ? get_variable_address_space(var) : get_leaf_argument_address_space(var);
 
+	bool is_mutable_helper_inv =
+	    builtin && builtin_type == BuiltInHelperInvocation &&
+	    (has_decoration(orig_var_id, DecorationVolatile) ||
+	     needs_manual_helper_invocation_updates() ||
+	     needs_frag_discard_checks() ||
+	     msl_options.check_discarded_frag_stores);
+	bool is_stage_io_ptr =
+	    (orig_var_id == stage_in_var_id || orig_var_id == stage_in_ptr_var_id || orig_var_id == patch_stage_in_var_id);
+	bool is_readonly_input_alias =
+	    arg.alias_global_variable && arg.write_count == 0 &&
+	    type_storage == StorageClassInput &&
+	    !is_mutable_helper_inv && !is_stage_io_ptr &&
+	    !address_escaped_input_vars.count(orig_var_id);
+	bool is_composite_input =
+	    is_readonly_input_alias &&
+	    ((!data_type.array.empty() && !is_nonarray_builtin) ||
+	     data_type.columns > 1 ||
+	     data_type.basetype == SPIRType::Struct);
+	bool is_readonly_input_value = is_readonly_input_alias && !is_composite_input;
+	if (is_readonly_input_value)
+		address_space.clear();
+
 	bool constref = !arg.alias_global_variable && !passed_by_value && is_pointer(var_type) && arg.write_count == 0;
 	// Framebuffer fetch is plain value, const looks out of place, but it is not wrong.
 	// readonly coming from glslang is not reliable in all cases.
 	// For UBOs, readonly is implied, and for SSBOs we use global check.
-	if (type_is_msl_framebuffer_fetch(type) ||
+	if (is_readonly_input_value ||
+	    type_is_msl_framebuffer_fetch(type) ||
 	    type_storage == StorageClassStorageBuffer ||
 	    type_storage == StorageClassUniform ||
 	    type_storage == StorageClassPhysicalStorageBuffer)
@@ -36713,8 +37419,13 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		}
 	}
 
-	if (passed_by_value || (!builtin && !is_pointer(var_type) &&
-	                        (type_storage == StorageClassFunction || type_storage == StorageClassGeneric)))
+	const SPIRType *natarr_elem_ptr = &type;
+	while (type_is_array_of_pointers(*natarr_elem_ptr) && natarr_elem_ptr->parent_type)
+		natarr_elem_ptr = &get<SPIRType>(natarr_elem_ptr->parent_type);
+
+	if (passed_by_value || is_readonly_input_value || is_byval_array_of_ptrs ||
+	    (!builtin && !is_pointer(var_type) &&
+	     (type_storage == StorageClassFunction || type_storage == StorageClassGeneric)))
 	{
 		// If the argument is a pure value and not an opaque type, we will pass by value.
 		if ((type_is_non_assignable_array(type) || is_byval_array_of_ptrs) && is_array(type) && !is_nonarray_builtin)
@@ -36726,13 +37437,26 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			// If we happen to get a reference in constant address space, the caller must emit a copy and pass that.
 			// Thread const therefore becomes the only logical choice, since we cannot "create" a constant array from
 			// non-constant arrays, but we can create thread const from constant.
-			decl = string("thread const ") + decl;
-			decl += " (&";
-			const char *restrict_kw = to_restrict(name_id, true);
-			if (*restrict_kw)
+			if (type_is_array_of_pointers(type) && is_pointer_to_native_array(*natarr_elem_ptr))
 			{
-				decl += " ";
-				decl += restrict_kw;
+				const char *restrict_kw = to_restrict(name_id, true);
+				string inner = join("thread const (&", (*restrict_kw ? join(" ", restrict_kw) : string()),
+				                    to_expression(name_id), ")", type_to_array_glsl(type, name_id));
+				decl = format_pointer_to_native_array_decl(*natarr_elem_ptr, inner, forward_qual_id ? qual_id : 0u, false);
+			}
+			else
+			{
+				decl = type_is_array_of_pointers(data_type) ? join(decl, " thread const") : (string("thread const ") + decl);
+				decl += " (&";
+				const char *restrict_kw = to_restrict(name_id, true);
+				if (*restrict_kw)
+				{
+					decl += " ";
+					decl += restrict_kw;
+				}
+				decl += to_expression(name_id);
+				decl += ")";
+				decl += type_to_array_glsl(type, name_id);
 			}
 		}
 		else
@@ -36757,42 +37481,21 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	}
 	else if (is_array(type) && !type_is_image)
 	{
-		// Arrays of opaque types are special cased.
-		if (!address_space.empty())
-			decl = join(address_space, " ", decl);
-
-		// spvDescriptorArray absorbs the address space inside the template.
-		if (!is_var_runtime_size_array(var))
+		if (type_is_array_of_pointers(type) && is_pointer_to_native_array(*natarr_elem_ptr))
 		{
-			const char *argument_buffer_space = descriptor_address_space(name_id, type_storage, nullptr);
-			if (argument_buffer_space)
-			{
-				decl += " ";
-				decl += argument_buffer_space;
-			}
-		}
-
-		// Special case, need to override the array size here if we're using tess level as an argument.
-		if (is_tesc_shader() && builtin &&
-		    (builtin_type == BuiltInTessLevelInner || builtin_type == BuiltInTessLevelOuter))
-		{
-			uint32_t array_size = get_physical_tess_level_array_size(builtin_type);
-			if (array_size == 1)
-			{
-				decl += " &";
-				decl += to_expression(name_id);
-			}
-			else
-			{
-				decl += " (&";
-				decl += to_expression(name_id);
-				decl += ")";
-				decl += join("[", array_size, "]");
-			}
-		}
-		else if (is_var_runtime_size_array(var))
-		{
-			decl += " " + to_expression(name_id);
+			auto array_size_decl = type_to_array_glsl(type, name_id);
+			const char *restrict_kw = to_restrict(name_id, true);
+			string qual_pfx = join(cv_qualifier, address_space);
+			if (!qual_pfx.empty() && qual_pfx.back() == ' ')
+				qual_pfx.pop_back();
+			string inner = qual_pfx;
+			inner += array_size_decl.empty() ? "& " : (inner.empty() ? "(&" : " (&");
+			if (*restrict_kw)
+				inner += array_size_decl.empty() ? join(restrict_kw, " ") : join(" ", restrict_kw);
+			inner += to_expression(name_id);
+			if (!array_size_decl.empty())
+				inner += join(")", array_size_decl);
+			decl = format_pointer_to_native_array_decl(*natarr_elem_ptr, inner, forward_qual_id ? qual_id : 0u, false);
 		}
 		else
 		{
@@ -45876,6 +46579,7 @@ void CompilerMSL::emit_mesh_entry_point()
 	ir.meta[func_id] = ir.meta[ir.default_entry_point];
 	ir.meta[ir.default_entry_point].decoration.alias.clear();
 
+	proxy_wrapped_entry_point = ep.self;
 	ir.default_entry_point = func_id;
 }
 
