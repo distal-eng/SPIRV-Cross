@@ -114,6 +114,10 @@ void CompilerMSL::add_msl_resource_binding(const MSLResourceBinding &binding)
 			ADD_ARG_IDX_TO_BINDING_NUM_LOOKUP(texture);
 			ADD_ARG_IDX_TO_BINDING_NUM_LOOKUP(sampler);
 			break;
+		case SPIRType::AccelerationStructure:
+			// Acceleration structures consume the buffer resource index.
+			ADD_ARG_IDX_TO_BINDING_NUM_LOOKUP(buffer);
+			break;
 		default:
 			SPIRV_CROSS_THROW("Unexpected argument buffer resource base type. When padding argument buffer elements, "
 			                  "all descriptor set resources must be supplied with a base type by the app.");
@@ -20039,6 +20043,21 @@ void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &al
 		// Lower to temporary, so drop the qualification.
 		set_qualified_name(aliased_var.self, "");
 		statement(descriptor_storage, " auto &", to_name(aliased_var.self), " = ", name);
+
+		// A combined image sampler is emitted as TWO argument-buffer members: the texture (aliased
+		// just above) and a separate sampler (`<name>Smplr`). The sampler half of an overlapping
+		// CIS was never declared — its reference (`to_sampler_expression`) pointed at an undefined
+		// identifier, so any shader using an aliased shadow/depth sampler failed to compile (Metal:
+		// "use of undeclared identifier '..._shadowSmplr'"). A D3D9 depth-compare texture aliased
+		// onto the same binding as a regular texture (DXVK/Half-Life 2) is exactly this shape. The
+		// two CIS share the binding, hence the same Metal sampler object, so alias the base's
+		// sampler directly — identical type, no reinterpret_cast needed.
+		if (var_type.basetype == SPIRType::SampledImage && var_type.image.dim != Dim::DimBuffer &&
+		    !find_constexpr_sampler(aliased_var.self) && !find_constexpr_sampler(base_var.self))
+		{
+			statement(descriptor_storage, " auto &", to_sampler_expression(aliased_var.self), " = ",
+			          to_sampler_expression(base_var.self), ";");
+		}
 	}
 	else
 	{
@@ -20341,6 +20360,11 @@ void CompilerMSL::analyze_argument_buffers()
 							add_argument_buffer_padding_sampler_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
 						else
 							add_argument_buffer_padding_image_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
+						break;
+					case SPIRType::AccelerationStructure:
+						// An unused acceleration structure consumes one 8-byte buffer slot; pad it positionally like a buffer.
+						rez_bind.basetype = SPIRType::Void;
+						add_argument_buffer_padding_buffer_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
 						break;
 					default:
 						break;
