@@ -3825,19 +3825,19 @@ uint32_t Compiler::get_work_group_size_specialization_constants(SpecializationCo
 	{
 		auto &c = get<SPIRConstant>(execution.workgroup_size.constant);
 
-		if (c.m.c[0].id[0] != ID(0))
+		if (c.m.c[0].id[0] != ID(0) && has_decoration(c.m.c[0].id[0], DecorationSpecId))
 		{
 			x.id = c.m.c[0].id[0];
 			x.constant_id = get_decoration(c.m.c[0].id[0], DecorationSpecId);
 		}
 
-		if (c.m.c[0].id[1] != ID(0))
+		if (c.m.c[0].id[1] != ID(0) && has_decoration(c.m.c[0].id[1], DecorationSpecId))
 		{
 			y.id = c.m.c[0].id[1];
 			y.constant_id = get_decoration(c.m.c[0].id[1], DecorationSpecId);
 		}
 
-		if (c.m.c[0].id[2] != ID(0))
+		if (c.m.c[0].id[2] != ID(0) && has_decoration(c.m.c[0].id[2], DecorationSpecId))
 		{
 			z.id = c.m.c[0].id[2];
 			z.constant_id = get_decoration(c.m.c[0].id[2], DecorationSpecId);
@@ -3845,25 +3845,31 @@ uint32_t Compiler::get_work_group_size_specialization_constants(SpecializationCo
 	}
 	else if (execution.flags.get(ExecutionModeLocalSizeId))
 	{
-		auto &cx = get<SPIRConstant>(execution.workgroup_size.id_x);
-		if (cx.specialization)
+		if (const auto *cx = maybe_get<SPIRConstant>(execution.workgroup_size.id_x))
 		{
-			x.id = execution.workgroup_size.id_x;
-			x.constant_id = get_decoration(execution.workgroup_size.id_x, DecorationSpecId);
+			if (cx->specialization && has_decoration(execution.workgroup_size.id_x, DecorationSpecId))
+			{
+				x.id = execution.workgroup_size.id_x;
+				x.constant_id = get_decoration(execution.workgroup_size.id_x, DecorationSpecId);
+			}
 		}
 
-		auto &cy = get<SPIRConstant>(execution.workgroup_size.id_y);
-		if (cy.specialization)
+		if (const auto *cy = maybe_get<SPIRConstant>(execution.workgroup_size.id_y))
 		{
-			y.id = execution.workgroup_size.id_y;
-			y.constant_id = get_decoration(execution.workgroup_size.id_y, DecorationSpecId);
+			if (cy->specialization && has_decoration(execution.workgroup_size.id_y, DecorationSpecId))
+			{
+				y.id = execution.workgroup_size.id_y;
+				y.constant_id = get_decoration(execution.workgroup_size.id_y, DecorationSpecId);
+			}
 		}
 
-		auto &cz = get<SPIRConstant>(execution.workgroup_size.id_z);
-		if (cz.specialization)
+		if (const auto *cz = maybe_get<SPIRConstant>(execution.workgroup_size.id_z))
 		{
-			z.id = execution.workgroup_size.id_z;
-			z.constant_id = get_decoration(execution.workgroup_size.id_z, DecorationSpecId);
+			if (cz->specialization && has_decoration(execution.workgroup_size.id_z, DecorationSpecId))
+			{
+				z.id = execution.workgroup_size.id_z;
+				z.constant_id = get_decoration(execution.workgroup_size.id_z, DecorationSpecId);
+			}
 		}
 	}
 
@@ -3894,26 +3900,28 @@ uint32_t Compiler::get_execution_mode_argument(ExecutionMode mode, uint32_t inde
 			return 0;
 
 	case ExecutionModeLocalSize:
+	{
+		auto eval_local_dim = [&](uint32_t id, uint32_t fallback) -> uint32_t {
+			if (execution.flags.get(ExecutionModeLocalSizeId) && id != 0)
+			{
+				uint32_t val = 0;
+				if (try_evaluate_constant_u32(id, val))
+					return val;
+			}
+			return fallback;
+		};
 		switch (index)
 		{
 		case 0:
-			if (execution.flags.get(ExecutionModeLocalSizeId) && execution.workgroup_size.id_x != 0)
-				return get<SPIRConstant>(execution.workgroup_size.id_x).scalar();
-			else
-				return execution.workgroup_size.x;
+			return eval_local_dim(execution.workgroup_size.id_x, execution.workgroup_size.x);
 		case 1:
-			if (execution.flags.get(ExecutionModeLocalSizeId) && execution.workgroup_size.id_y != 0)
-				return get<SPIRConstant>(execution.workgroup_size.id_y).scalar();
-			else
-				return execution.workgroup_size.y;
+			return eval_local_dim(execution.workgroup_size.id_y, execution.workgroup_size.y);
 		case 2:
-			if (execution.flags.get(ExecutionModeLocalSizeId) && execution.workgroup_size.id_z != 0)
-				return get<SPIRConstant>(execution.workgroup_size.id_z).scalar();
-			else
-				return execution.workgroup_size.z;
+			return eval_local_dim(execution.workgroup_size.id_z, execution.workgroup_size.z);
 		default:
 			return 0;
 		}
+	}
 
 	case ExecutionModeInvocations:
 		return execution.invocations;

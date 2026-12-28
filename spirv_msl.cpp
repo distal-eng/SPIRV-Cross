@@ -957,12 +957,36 @@ void CompilerMSL::build_implicit_builtins()
 				// If we have LocalSize or LocalSizeId, use those to define the workgroup size.
 				if (execution.flags.get(ExecutionModeLocalSizeId))
 				{
-					const SPIRConstant *init[] = { &get<SPIRConstant>(execution.workgroup_size.id_x),
-						                           &get<SPIRConstant>(execution.workgroup_size.id_y),
-						                           &get<SPIRConstant>(execution.workgroup_size.id_z) };
-					bool specialized = init[0]->specialization || init[1]->specialization || init[2]->specialization;
-					set<SPIRConstant>(var_id, type_id, init, 3, specialized);
-					execution.workgroup_size.constant = var_id;
+					const auto *cx = maybe_get<SPIRConstant>(execution.workgroup_size.id_x);
+					const auto *cy = maybe_get<SPIRConstant>(execution.workgroup_size.id_y);
+					const auto *cz = maybe_get<SPIRConstant>(execution.workgroup_size.id_z);
+					if (cx && cy && cz)
+					{
+						const SPIRConstant *init[] = { cx, cy, cz };
+						bool specialized = init[0]->specialization || init[1]->specialization || init[2]->specialization;
+						set<SPIRConstant>(var_id, type_id, init, 3, specialized);
+						execution.workgroup_size.constant = var_id;
+					}
+					else
+					{
+						uint32_t offset = ir.increase_bound_by(3);
+						auto eval_dim = [&](uint32_t id, uint32_t slot) -> const SPIRConstant * {
+							if (const auto *c = maybe_get<SPIRConstant>(id))
+								return c;
+							uint32_t val = 1;
+							if (id)
+								try_evaluate_constant_u32(id, val);
+							return &set<SPIRConstant>(slot, get_uint_type_id(), val, false);
+						};
+						const SPIRConstant *init[] = {
+							eval_dim(execution.workgroup_size.id_x, offset),
+							eval_dim(execution.workgroup_size.id_y, offset + 1),
+							eval_dim(execution.workgroup_size.id_z, offset + 2)
+						};
+						bool specialized = init[0]->specialization || init[1]->specialization || init[2]->specialization;
+						set<SPIRConstant>(var_id, type_id, init, 3, specialized);
+						execution.workgroup_size.constant = var_id;
+					}
 				}
 				else if (execution.flags.get(ExecutionModeLocalSize))
 				{
@@ -2017,10 +2041,14 @@ void CompilerMSL::preprocess_op_codes()
 		needs_helper_invocation = true;
 
 	// OpKill is removed by the parser, so we need to identify those by inspecting
-	// blocks.
-	ir.for_each_typed_id<SPIRBlock>([&preproc](uint32_t, SPIRBlock &block) {
+	// blocks. Likewise OpEmitMeshTasksEXT (a terminator): its lowering guards the
+	// threadgroups-per-grid store to the FIRST invocation (Vulkan takes the first
+	// invocation's arguments), which needs gl_LocalInvocationIndex.
+	ir.for_each_typed_id<SPIRBlock>([&preproc, this](uint32_t, SPIRBlock &block) {
 		if (block.terminator == SPIRBlock::Kill)
 			preproc.uses_discard = true;
+		if (block.terminator == SPIRBlock::EmitMeshTasks)
+			needs_local_invocation_index = true;
 	});
 
 	// Fragment shaders that both write to storage resources and discard fragments
@@ -2062,8 +2090,13 @@ void CompilerMSL::localize_global_variables()
 	{
 		uint32_t v_id = *iter;
 		auto &var = get<SPIRVariable>(v_id);
-		if (var.storage == StorageClassPrivate || var.storage == StorageClassWorkgroup ||
-		    var.storage == StorageClassTaskPayloadWorkgroupEXT)
+		if (var.storage == StorageClassTaskPayloadWorkgroupEXT)
+		{
+			if (!is_hidden_variable(var, true))
+				entry_func.add_local_variable(v_id);
+			iter = global_variables.erase(iter);
+		}
+		else if (var.storage == StorageClassPrivate || var.storage == StorageClassWorkgroup)
 		{
 			if (!variable_is_lut(var))
 				entry_func.add_local_variable(v_id);
@@ -2550,7 +2583,12 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 		    global_var_ids.find(b.return_value) != global_var_ids.end())
 			added_arg_ids.insert(b.return_value);
 		if (b.terminator == SPIRBlock::EmitMeshTasks && builtin_task_grid_id != 0)
+		{
 			added_arg_ids.insert(builtin_task_grid_id);
+			// The lowering guards the grid store to the first invocation.
+			if (builtin_local_invocation_index_id != 0)
+				added_arg_ids.insert(builtin_local_invocation_index_id);
+		}
 	}
 
 	function_global_vars[func_id] = added_arg_ids;
@@ -5069,6 +5107,95 @@ uint32_t CompilerMSL::add_meshlet_block(bool per_primitive)
 		meta.strip_array = true;
 		meta.allow_local_declaration = false;
 		add_variable_to_interface_block(StorageClassOutput, "", type, *p_var, meta);
+	}
+
+	// Metal leaves the rasterized size of a mesh point UNDEFINED when the vertex struct has no
+	// [[point_size]] member (probe-measured: 11/12 reps rasterized, 1 did not), while
+	// VK_KHR_maintenance5 requires an unwritten PointSize to behave as 1.0. When the module
+	// never writes PointSize, synthesize the member here; the set_vertex copy-out stores
+	// msl_options.default_point_size into it (it has no origin variable to copy from).
+	if (!per_primitive && msl_options.enable_point_size_builtin && msl_options.enable_point_size_default &&
+	    get_execution_mode_bitset().get(ExecutionModeOutputPoints))
+	{
+		bool has_point_size = false;
+		for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+		{
+			if (has_member_decoration(type.self, i, DecorationBuiltIn) &&
+			    BuiltIn(get_member_decoration(type.self, i, DecorationBuiltIn)) == BuiltInPointSize)
+				has_point_size = true;
+		}
+
+		if (!has_point_size)
+		{
+			uint32_t float_type_id = ir.increase_bound_by(1);
+			SPIRType float_type { OpTypeFloat };
+			float_type.basetype = SPIRType::Float;
+			float_type.width = 32;
+			float_type.vecsize = 1;
+			set<SPIRType>(float_type_id, float_type);
+
+			uint32_t mbr_idx = uint32_t(type.member_types.size());
+			type.member_types.push_back(float_type_id);
+			allocate_synthesized_struct_member_name(type.self, mbr_idx, "gl_PointSize", true, true);
+			set_member_decoration(type.self, mbr_idx, DecorationBuiltIn, BuiltInPointSize);
+		}
+	}
+
+	// The per-primitive twin of the default-point-size gap (dEQP-VK.mesh_shader.ext.builtin.
+	// {layer,viewport_index}_no_write): a module that DECLARES gl_Layer / gl_ViewportIndex but
+	// never writes them loses the member to the inactive-builtin filter, and Metal leaves the
+	// corresponding [[render_target_array_index]] / [[viewport_array_index]] undefined, while
+	// Vulkan requires an unwritten-but-declared builtin to read as 0 downstream. Synthesize the
+	// member (no InterfaceOrigID); no default store is needed — the copy-out's "spvP = {}"
+	// zero-init is exactly the required value.
+	if (per_primitive)
+	{
+		const BuiltIn defaulted_builtins[] = { BuiltInLayer, BuiltInViewportIndex, BuiltInCullPrimitiveEXT };
+		for (BuiltIn bi : defaulted_builtins)
+		{
+			bool declared = false;
+			for (auto *p_var : vars)
+			{
+				auto &var_type = get_variable_data_type(*p_var);
+				if (var_type.basetype == SPIRType::Struct)
+				{
+					for (uint32_t i = 0; i < uint32_t(var_type.member_types.size()); i++)
+					{
+						if (has_member_decoration(var_type.self, i, DecorationBuiltIn) &&
+						    BuiltIn(get_member_decoration(var_type.self, i, DecorationBuiltIn)) == bi)
+							declared = true;
+					}
+				}
+				else if (has_decoration(p_var->self, DecorationBuiltIn) &&
+				         BuiltIn(get_decoration(p_var->self, DecorationBuiltIn)) == bi)
+					declared = true;
+			}
+			if (!declared)
+				continue;
+
+			bool present = false;
+			for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+			{
+				if (has_member_decoration(type.self, i, DecorationBuiltIn) &&
+				    BuiltIn(get_member_decoration(type.self, i, DecorationBuiltIn)) == bi)
+					present = true;
+			}
+			if (present)
+				continue;
+
+			uint32_t mbr_type_id = ir.increase_bound_by(1);
+			SPIRType mbr_type { (bi == BuiltInCullPrimitiveEXT) ? OpTypeBool : OpTypeInt };
+			mbr_type.basetype = (bi == BuiltInCullPrimitiveEXT) ? SPIRType::Boolean : SPIRType::UInt;
+			mbr_type.width = (bi == BuiltInCullPrimitiveEXT) ? 1 : 32;
+			mbr_type.vecsize = 1;
+			set<SPIRType>(mbr_type_id, mbr_type);
+
+			uint32_t mbr_idx = uint32_t(type.member_types.size());
+			type.member_types.push_back(mbr_type_id);
+			allocate_synthesized_struct_member_name(type.self, mbr_idx, builtin_to_glsl(bi, StorageClassOutput), true,
+			                                        true);
+			set_member_decoration(type.self, mbr_idx, DecorationBuiltIn, bi);
+		}
 	}
 
 	if (per_primitive)
@@ -16251,6 +16378,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		case OpConvertPtrToU:
 		case OpCompositeExtract:
 		case OpCompositeConstruct:
+		case OpReportIntersectionKHR:
 			return true;
 		default:
 			return false;
@@ -24003,7 +24131,21 @@ void CompilerMSL::emit_struct_member(const SPIRType &type, uint32_t member_type_
 	BuiltIn builtin = BuiltInMax;
 	if (is_mesh_shader() && is_member_builtin(type, index, &builtin))
 	{
-		if (!has_active_builtin(builtin, StorageClassOutput) && !has_active_builtin(builtin, StorageClassInput))
+		// The synthesized default-point-size member of the meshlet vertex block (see
+		// add_meshlet_block) exists precisely BECAUSE the module never uses the builtin, so
+		// the inactive-builtin pruning below must not eat it. It is identified by having no
+		// origin variable — every module-derived member carries InterfaceOrigID.
+		bool synthetic_default_point_size =
+		    mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) && builtin == BuiltInPointSize &&
+		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
+		// Per-primitive twin: synthesized zero-default Layer / ViewportIndex members
+		// (add_meshlet_block) likewise exist BECAUSE the module never writes the builtin.
+		bool synthetic_default_prim_builtin =
+		    mesh_out_per_primitive != 0 && type.self == ID(mesh_out_per_primitive) &&
+		    (builtin == BuiltInLayer || builtin == BuiltInViewportIndex) &&
+		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
+		if (!synthetic_default_point_size && !synthetic_default_prim_builtin &&
+		    !has_active_builtin(builtin, StorageClassOutput) && !has_active_builtin(builtin, StorageClassInput))
 		{
 			// Do not emit unused builtins in mesh-output blocks
 			return;
@@ -26323,8 +26465,21 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 				break;
 			case BuiltInDrawIndex:
 				entry_func.fixup_hooks_in.push_back([=]() {
-					statement(builtin_type_decl(bi_type), " ", to_expression(var_id), " = *",
-					          to_expression(draw_index_buffer_id), ";");
+					if (get_execution_model() == ExecutionModelMeshEXT)
+					{
+						// The mesh wrapper arg-lifts this local into the inner
+						// user function BY REFERENCE, so its declared type must match the SPIR-V
+						// variable's type exactly (DrawIndex is int in GLSL frontends, while
+						// builtin_type_decl says uint - "no matching function" otherwise).
+						auto &vtype = get_variable_data_type(get<SPIRVariable>(var_id));
+						statement(type_to_glsl(vtype), " ", to_expression(var_id), " = ",
+						          type_to_glsl(vtype), "(*", to_expression(draw_index_buffer_id), ");");
+					}
+					else
+					{
+						statement(builtin_type_decl(bi_type), " ", to_expression(var_id), " = *",
+						          to_expression(draw_index_buffer_id), ";");
+					}
 				});
 				break;
 			default:
@@ -35606,10 +35761,27 @@ void CompilerMSL::emit_mesh_outputs()
 		begin_scope();
 
 		statement("spvPerVertex spvV = {};");
+		// A struct-var member that is itself an array or matrix was flattened into one interface
+		// member PER ELEMENT (add_composite_member_variable_to_interface_block), all stamped with
+		// the SAME (OrigID, MemberIndex) pair in flattening order — so the element index is this
+		// pair's occurrence count. Without it the store assigns the whole composite to a vector
+		// member, which does not compile (mesh_shader.ext.properties.max_mesh_output_*).
+		std::unordered_map<uint64_t, uint32_t> vert_mbr_elem_counters;
 		for (uint32_t index = 0; index < uint32_t(type_vert.member_types.size()); ++index)
 		{
 			uint32_t orig_var = get_extended_member_decoration(type_vert.self, index, SPIRVCrossDecorationInterfaceOrigID);
 			uint32_t orig_id = get_extended_member_decoration(type_vert.self, index, SPIRVCrossDecorationInterfaceMemberIndex);
+
+			// The synthesized default-point-size member (add_meshlet_block) has no origin
+			// variable to copy from — store the default. Must precede the no-origin skip below.
+			if (orig_var == 0 && orig_id == (~0u) &&
+			    has_member_decoration(type_vert.self, index, DecorationBuiltIn) &&
+			    BuiltIn(get_member_decoration(type_vert.self, index, DecorationBuiltIn)) == BuiltInPointSize)
+			{
+				statement("spvV.", to_member_name(type_vert, index), " = ",
+				          format_float(msl_options.default_point_size), ";");
+				continue;
+			}
 
 			// Clip/cull distances are special-case
 			if (orig_var == 0 && orig_id == (~0u))
@@ -35699,12 +35871,20 @@ void CompilerMSL::emit_mesh_outputs()
 		{
 			auto &type_prim = get<SPIRType>(mesh_out_per_primitive);
 			statement("spvPerPrimitive spvP = {};");
+			// Element counters for per-element-flattened array/matrix members — same scheme as
+			// the per-vertex loop above.
+			std::unordered_map<uint64_t, uint32_t> prim_mbr_elem_counters;
 			for (uint32_t index = 0; index < uint32_t(type_prim.member_types.size()); ++index)
 			{
 				uint32_t orig_var =
 						get_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceOrigID);
 				uint32_t orig_id =
 						get_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceMemberIndex);
+				// Synthesized zero-default members (add_meshlet_block: declared-but-unwritten
+				// Layer / ViewportIndex) have no origin variable to copy from — the
+				// "spvP = {}" zero-init above already holds their required 0.
+				if (orig_var == 0 && orig_id == (~0u))
+					continue;
 				auto &orig = get<SPIRVariable>(orig_var);
 				auto &orig_type = get<SPIRType>(orig.basetype);
 
@@ -35727,6 +35907,24 @@ void CompilerMSL::emit_mesh_outputs()
 					default:
 						access = "." + to_member_name(orig_type, orig_id);
 					}
+
+					if (builtin == BuiltInMax && orig_id < uint32_t(orig_type.member_types.size()))
+					{
+						// User struct member that is an array/matrix: split per element — index it.
+						auto &orig_mbr_type = get<SPIRType>(orig_type.member_types[orig_id]);
+						if (is_array(orig_mbr_type) || is_matrix(orig_mbr_type))
+						{
+							uint64_t key = (uint64_t(orig_var) << 32) | orig_id;
+							access += join("[", prim_mbr_elem_counters[key]++, "]");
+						}
+					}
+				}
+				else if (has_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceMemberIndex))
+				{
+					// A standalone (non-block) array or matrix output was split into one interface
+					// member per element, with the element index in InterfaceMemberIndex — index the
+					// source composite (mirror of the per-vertex branch above).
+					access = join("[", orig_id, "]");
 				}
 				statement("spvP.", to_member_name(type_prim, index), " = ", to_name(orig_var), "[spvPI]", access, ";");
 			}
@@ -35742,8 +35940,15 @@ void CompilerMSL::emit_mesh_tasks(SPIRBlock &block)
 	// GLSL: Once this instruction is called, the workgroup must be terminated immediately, and the mesh shaders are launched.
 	// TODO: find relieble and clean of terminating shader.
 	flush_variable_declaration(builtin_task_grid_id);
+	// Vulkan takes the FIRST invocation's arguments (the args may be divergent per
+	// invocation; GLSL requires the call itself to sit in uniform control flow, so
+	// invocation 0 always reaches it). An unguarded per-invocation store is
+	// last-writer-wins — dEQP-VK.mesh_shader.ext.misc.first_invocation_task.
+	statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+	begin_scope();
 	statement("spvMgp.set_threadgroups_per_grid(uint3(", to_unpacked_expression(block.mesh.groups[0]), ", ",
 	          to_unpacked_expression(block.mesh.groups[1]), ", ", to_unpacked_expression(block.mesh.groups[2]), "));");
+	end_scope();
 	// This is correct if EmitMeshTasks is called in the entry function for shader.
 	// Only viable solutions would be:
 	// - Caller ensures the SPIR-V is inlined, then this always holds true.
