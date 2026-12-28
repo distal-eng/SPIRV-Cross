@@ -332,6 +332,13 @@ public:
 		uint32_t shader_patch_input_buffer_index = 20;
         uint32_t draw_id_buffer_index = 19;
 		uint32_t reversed_depth_viewport_buffer_index = 18;
+		// Slot 17 was the instance-SBT-offsets buffer index (the implicit
+		// `constant ulong&` table-address argument of non-RT stages using
+		// OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR). Removed by
+		// Phase 3 of the inline AS header: the per-instance SBT
+		// offset table now lives at +16 inside the acceleration structure's own range, and
+		// every ray query carries the TLAS device address it was initialized with in a
+		// per-query shadow, so no implicit argument exists in any stage.
 		uint32_t shader_input_wg_index = 0;
 		uint32_t device_index = 0;
 		uint32_t enable_frag_output_mask = 0xffffffff;
@@ -1126,6 +1133,9 @@ protected:
 		SPVFuncImplAssume,
 		SPVFuncImplSubgroupArgBarrier,
 		SPVFuncImplLaunderPtr,
+		// Emitted BEFORE the RT helpers below (std::set order is enum order) —
+		// spvTraceRay derives its Metal structure from the Vulkan AS address through it.
+		SPVFuncImplAccelerationStructureFromAddress,
 		SPVFuncImplGetVertexValue,
 		SPVFuncImplSanitizeInfPositionW,
 	};
@@ -1470,6 +1480,28 @@ protected:
 	// used outside the entry function) throw structured errors, never emit garbage.
 	bool uses_ray_query_get_flags = false;
 	std::unordered_set<uint32_t> declared_ray_query_shadows;
+
+	// The per-query TLAS ADDRESS shadow.
+	// OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR reads the
+	// per-instance SBT-offset table at +16 inside the range of the TLAS the QUERY was
+	// initialized with — the one value a query has, in every execution model alike — so
+	// OpRayQueryInitializeKHR stores that address in a `ulong <name>_spv_tlas` shadow
+	// co-declared with the query (the `_spv_flags` precedent above), and the getter
+	// derefs the shadow. Gated on the module containing the getter
+	// (uses_ray_query_record_offset, set during preprocessing) so every other ray-query
+	// module emits exactly as before. Unlike the flags shadow, this one FOLLOWS the
+	// query: a query held in a one-dimensional array gets a `ulong <name>_spv_tlas[N]`
+	// shadow indexed by the same subscript, and a query passed to a helper function gets
+	// a paired `thread ulong&` (or array reference) parameter appended right after it,
+	// supplied at every call site (emit_function_prototype / to_func_call_arg) — the
+	// shapes today's lowering accepts through the implicit-argument route keep converting
+	//The only shapes refused are multi-dimensional query arrays and
+	// a query reached through an access chain this compiler cannot rewrite; both throw a
+	// structured error naming the shape, never emit a table read of the wrong TLAS.
+	bool uses_ray_query_record_offset = false;
+	std::unordered_set<uint32_t> declared_ray_query_tlas_shadows;
+	std::string ray_query_tlas_shadow(uint32_t query_ptr_id, const char *op);
+	bool ray_query_param_needs_shadow(const SPIRFunction::Parameter &arg) const;
 	std::string ray_query_flags_shadow(uint32_t query_ptr_id, const char *op);
 	bool ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const;
 

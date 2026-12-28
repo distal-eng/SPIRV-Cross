@@ -1818,6 +1818,25 @@ void CompilerMSL::emit_entry_point_declarations()
 			end_scope_decl();
 			statement_no_indent("");
 		}
+		else if (type.basetype == SPIRType::AccelerationStructure &&
+		         !descriptor_set_is_argument_buffer(get_decoration(var.self, DecorationDescriptorSet)))
+		{
+			// The `ulong` alias of a discretely
+			// bound acceleration structure — the bound pointer IS the Vulkan device address
+			// (entry_point_args_discrete_descriptors). An array gathers one element per slot.
+			if (type.array.empty())
+				statement("const ulong ", name, " = reinterpret_cast<ulong>(", name, "_ptr);");
+			else
+			{
+				uint32_t array_size = get_resource_array_size(type, var.self);
+				statement("const ulong ", name, "[", array_size, "] =");
+				begin_scope();
+				for (uint32_t i = 0; i < array_size; ++i)
+					statement("reinterpret_cast<ulong>(", name, "_ptr", i, "),");
+				end_scope_decl();
+				statement_no_indent("");
+			}
+		}
 	}
 
 	if (has_runtime_array_declaration)
@@ -2967,9 +2986,19 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
 			case OpRayQueryGetIntersectionTypeKHR:
 			case OpRayQueryGetIntersectionTKHR:
+			case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+			{
+				// The table lives in the query's own TLAS (its address rides the
+				// per-query shadow, which follows a global query into helper functions as the
+				// paired parameter of the alias argument), so only the query itself is added.
+				uint32_t base_id = ops[2];
+				if (global_var_ids.find(base_id) != global_var_ids.end())
+					added_arg_ids.insert(base_id);
+				break;
+			}
+
 			case OpRayQueryGetIntersectionInstanceCustomIndexKHR:
 			case OpRayQueryGetIntersectionInstanceIdKHR:
-			case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
 			case OpRayQueryGetIntersectionGeometryIndexKHR:
 			case OpRayQueryGetIntersectionPrimitiveIndexKHR:
 			case OpRayQueryGetIntersectionBarycentricsKHR:
@@ -21102,11 +21131,103 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	{
 		flush_variable_declaration(ops[0]);
 		register_write(ops[0]);
-		add_spv_func_and_recompile(SPVFuncImplRayQueryIntersectionParams);
+		add_spv_func_and_recompile(SPVFuncImplRayQueryAdjustTMax);
+		add_spv_func_and_recompile(SPVFuncImplAccelerationStructureFromAddress);
 
-		statement(to_expression(ops[0]), ".reset(", "ray(", to_expression(ops[4]), ", ", to_expression(ops[6]), ", ",
-		          to_expression(ops[5]), ", ", to_expression(ops[7]), "), ", to_expression(ops[1]), ", ", to_expression(ops[3]),
-		          ", spvMakeIntersectionParams(", to_expression(ops[2]), "));");
+		// The AS operand is the TLAS's Vulkan
+		// device address. The Metal structure comes from its header word through
+		// spvTlasFromAddress — one unconditional load; a null descriptor is the address of the
+		// driver's zeroed null range, whose header word IS the null structure (inline AS header ABI) —
+		// and when the module
+		// reads BindingTableRecordOffset the address is kept in THIS query's own shadow so the
+		// getter indexes this query's table — no reflection, no driver state, every
+		// execution model alike. Written unconditionally: a query re-initialized against
+		// another TLAS follows it.
+		string tlas_expr = to_expression(ops[1]);
+		if (uses_ray_query_record_offset)
+		{
+			string shadow = ray_query_tlas_shadow(ops[0], "OpRayQueryInitializeKHR");
+			statement(shadow, " = ", tlas_expr, ";");
+			tlas_expr = shadow;
+		}
+		auto sq_it = stateless_ray_query_vars.find(ops[0]);
+		if (sq_it != end(stateless_ray_query_vars))
+		{
+			const auto &sq = sq_it->second;
+			string origin_expr = to_expression(ops[4]);
+			string tmin_expr = to_expression(ops[5]);
+			string dir_expr = to_expression(ops[6]);
+			string tmax_expr = to_expression(ops[7]);
+			string cull_expr = to_expression(ops[3]);
+			if (sq.needs_wro)
+			{
+				string wro_name = join(to_name(ops[0]), "_spv_wro");
+				statement(wro_name, " = ", origin_expr, ";");
+				origin_expr = wro_name;
+			}
+			if (sq.needs_wrd)
+			{
+				string wrd_name = join(to_name(ops[0]), "_spv_wrd");
+				statement(wrd_name, " = ", dir_expr, ";");
+				dir_expr = wrd_name;
+			}
+			if (sq.needs_tmin)
+			{
+				string tmin_name = join(to_name(ops[0]), "_spv_tmin");
+				statement(tmin_name, " = ", tmin_expr, ";");
+				tmin_expr = tmin_name;
+			}
+			uint32_t flags_val = get<SPIRConstant>(ops[2]).scalar();
+			begin_scope();
+			if (sq.needs_world_space_data)
+				statement("raytracing::intersector<raytracing::instancing, raytracing::triangle_data, raytracing::world_space_data> spvIntersector;");
+			else
+				statement("raytracing::intersector<raytracing::instancing, raytracing::triangle_data> spvIntersector;");
+			statement("spvIntersector.force_opacity(raytracing::forced_opacity::opaque);");
+			if ((flags_val & RayFlagsTerminateOnFirstHitKHRMask) != 0)
+				statement("spvIntersector.accept_any_intersection(true);");
+			if ((flags_val & RayFlagsCullBackFacingTrianglesKHRMask) != 0)
+				statement("spvIntersector.set_triangle_cull_mode(raytracing::triangle_cull_mode::back);");
+			if ((flags_val & RayFlagsCullFrontFacingTrianglesKHRMask) != 0)
+				statement("spvIntersector.set_triangle_cull_mode(raytracing::triangle_cull_mode::front);");
+			// Stateless promotion rejects OpRayQueryGenerateIntersectionKHR and RayFlagsSkipTrianglesKHR;
+			// always cull bounding boxes so function-less intersect() never visits procedural AABBs
+			// in mixed triangle+AABB TLASes (matching Vulkan SPV_KHR_ray_query semantics).
+			statement("spvIntersector.set_geometry_cull_mode(raytracing::geometry_cull_mode::bounding_box);");
+			statement("const float spvRayTMin = ", tmin_expr, ";");
+			statement("const float spvRayTMax = ", tmax_expr, ";");
+			statement(to_expression(ops[0]), " = spvIntersector.intersect(ray(", origin_expr, ", ", dir_expr,
+			          ", spvRayTMin, spvAdjustRayTMax(spvRayTMin, spvRayTMax)), spvTlasFromAddress(", tlas_expr, "), ",
+			          cull_expr, ");");
+			if (sq.needs_t_committed)
+			{
+				statement("if (", to_expression(ops[0]), ".type == raytracing::intersection_type::none)");
+				begin_scope();
+				statement(to_expression(ops[0]), ".distance = spvRayTMax;");
+				end_scope();
+			}
+			end_scope();
+		}
+		else
+		{
+			add_spv_func_and_recompile(SPVFuncImplRayQueryIntersectionParams);
+			statement(to_expression(ops[0]), ".reset(", "ray(", to_expression(ops[4]), ", ", to_expression(ops[6]), ", ",
+			          to_expression(ops[5]), ", spvAdjustRayTMax(", to_expression(ops[5]), ", ", to_expression(ops[7]),
+			          ")), spvTlasFromAddress(", tlas_expr, "), ", to_expression(ops[3]),
+			          ", spvMakeIntersectionParams(", to_expression(ops[2]), "));");
+		}
+		if (uses_ray_query_get_flags)
+		{
+			string flags_shadow = ray_query_flags_shadow(ops[0], "OpRayQueryInitializeKHR");
+			statement(flags_shadow, " = ", to_expression(ops[2]), ";");
+		}
+		break;
+	}
+	case OpRayQueryGetRayFlagsKHR:
+	{
+		flush_variable_declaration(ops[2]);
+		string flags_shadow = ray_query_flags_shadow(ops[2], "OpRayQueryGetRayFlagsKHR");
+		emit_op(ops[0], ops[1], flags_shadow, false);
 		break;
 	}
 	case OpRayQueryProceedKHR:
@@ -24849,6 +24970,21 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 
 		decl += argument_decl(arg);
 
+		// A ray-query parameter carries its
+		// TLAS-address shadow beside it — a `thread ulong&` (or array reference) appended right
+		// after the query, supplied by to_func_call_arg at every call site — so an
+		// OpRayQueryInitializeKHR or BindingTableRecordOffset inside the callee reads and
+		// writes the CALLER's query's own shadow. The `uint` bound below is the precedent.
+		if (ray_query_param_needs_shadow(arg))
+		{
+			auto &q_type = get<SPIRType>(arg.type);
+			if (q_type.array.empty())
+				decl += join(", thread ulong& ", to_name(name_id), "_spv_tlas");
+			else
+				decl += join(", thread ulong (&", to_name(name_id), "_spv_tlas)", type_to_array_glsl(q_type, name_id));
+			declared_ray_query_tlas_shadows.insert(arg.id);
+			declared_ray_query_tlas_shadows.insert(name_id);
+		}
 		if (ray_query_param_needs_flags_shadow(arg))
 		{
 			auto &q_type = get<SPIRType>(arg.type);
@@ -26086,12 +26222,80 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 		arg_str += ", " + to_expression(var_id) + "_atomic";
 	}
 
+
+	// The paired TLAS-address shadow of a ray-query parameter,
+	// matching the `thread ulong&` emit_function_prototype manufactures for it. A shape whose
+	// shadow cannot be named refuses HERE (structured), never passes a table of another TLAS.
+	if (ray_query_param_needs_shadow(arg))
+		arg_str += ", " + ray_query_tlas_shadow(id, "a ray-query function argument");
 	if (ray_query_param_needs_flags_shadow(arg))
 		arg_str += ", " + ray_query_flags_shadow(id, "a ray-query function argument");
 
 	return arg_str;
 }
 
+// Does this function parameter carry a paired
+// TLAS-address shadow? Every ray-query parameter does when the module reads
+// BindingTableRecordOffset — alias parameters (a global query passed down by
+// extract_global_variables_from_functions) included, because the global's shadow is a plain
+// entry-function local that must travel with it. Multi-dimensional query arrays cannot declare
+// a shadow and refuse at the use site.
+bool CompilerMSL::ray_query_param_needs_shadow(const SPIRFunction::Parameter &arg) const
+{
+	if (!uses_ray_query_record_offset)
+		return false;
+	auto &type = get<SPIRType>(arg.type);
+	return type.basetype == SPIRType::RayQuery;
+}
+
+// The shadow expression of the query behind `id` — the variable
+// itself, an alias parameter's global, or an array element of any rank (the subscript chain is
+// carried over verbatim). The only refusal is a query pointer whose expression is neither the
+// variable nor a subscript chain of it (a pointer OpSelect / OpPhi between queries, which no
+// lowering here ever accepted): this fork never emits a table read against a TLAS the query was
+// not initialized with.
+string CompilerMSL::ray_query_tlas_shadow(uint32_t id, const char *op)
+{
+	auto *var = maybe_get_backing_variable(id);
+	uint32_t base_id = var ? uint32_t(var->self) : 0u;
+	if (var && var->basevariable)
+		base_id = var->basevariable;
+	if (base_id == 0 || declared_ray_query_tlas_shadows.count(base_id) == 0)
+		SPIRV_CROSS_THROW(join(op, ": the ray-query TLAS shadow cannot follow this query shape (a query "
+		                       "pointer with no co-declared shadow — neither a variable, an alias of one, "
+		                       "nor a subscript chain of one); the per-instance SBT-offset table is read "
+		                       "from the query's own TLAS and there is no other source for it."));
+	string base_name = to_name(base_id);
+	string shadow = base_name + "_spv_tlas";
+	// While a recompile is pending, to_expression() yields the placeholder "_" for every
+	// expression (spirv_glsl.cpp, to_expression) and this pass's output is discarded — so no
+	// shape can be judged here; the pass that emits real text judges it.
+	if (is_forcing_recompilation())
+		return shadow;
+	// The variable itself: a local, an entry-point-hoisted global, or an alias parameter passed
+	// WHOLE to a callee. For the alias, to_func_call_arg names the ORIGINAL variable and never the
+	// parameter (spirv_glsl.cpp), and so must the shadow — with debug names stripped the two
+	// differ (`_114` for the parameter, `_58` for the global), which is how every CTS
+	// ray_query.builtin.*.{vert,frag,geom,tesc,tese} module reads; a text comparison fails whenever
+	// wrapper names diverge from the declared variable.
+	if (var && id == var->self)
+		return shadow;
+	string expr = to_expression(id);
+	if (expr == base_name)
+		return shadow;
+	if (expr.compare(0, base_name.size() + 1, base_name + "[") == 0)
+		return shadow + expr.substr(base_name.size());
+	// A subscript chain spelled through the parameter's own name rather than the global's.
+	if (var && var->basevariable)
+	{
+		string self_name = to_name(var->self);
+		if (expr.compare(0, self_name.size() + 1, self_name + "[") == 0)
+			return shadow + expr.substr(self_name.size());
+	}
+	SPIRV_CROSS_THROW(join(op, ": the ray-query TLAS shadow cannot follow the access chain `", expr,
+	                       "` of query variable `", base_name, "` (id ", id, ", base ", base_id,
+	                       "; expected the variable itself or a subscript chain of it)."));
+}
 
 bool CompilerMSL::ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const
 {
@@ -29812,6 +30016,34 @@ bool CompilerMSL::is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const
 		{
 			if (has_member_decoration(bt.self, m, DecorationVolatile) ||
 			    has_member_decoration(bt.self, m, DecorationCoherent))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool is_rt_mutable_storage_image_type(const SPIRType &t)
+{
+	return t.basetype == SPIRType::Image && t.image.sampled == 2 && t.image.dim != DimSubpassData;
+}
+
+static bool rt_type_contains_mutable_ptr(const ParsedIR &ir, const SPIRType &t, uint32_t depth)
+{
+	if (depth > 16)
+		return true;
+	if (t.pointer)
+		return t.storage == StorageClassStorageBuffer ||
+		       t.storage == StorageClassPhysicalStorageBuffer ||
+		       t.storage == StorageClassUniform ||
+		       t.storage == StorageClassImage ||
+		       (t.storage == StorageClassUniformConstant && is_rt_mutable_storage_image_type(t));
+	if (is_rt_mutable_storage_image_type(t))
+		return true;
+	if (t.basetype == SPIRType::Struct)
+	{
+		for (uint32_t m : t.member_types)
+		{
+			if (rt_type_contains_mutable_ptr(ir, ir.get<SPIRType>(m), depth + 1))
 				return true;
 		}
 	}
@@ -38253,8 +38485,16 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		}
 		else if (!argument)
 		{
-			// This is used for helper UBOs we insert ourselves.
-			addr_space = "constant";
+			// This is used for helper UBOs we insert ourselves. The 64-bit-atomics lock-table
+			// address is such a helper (a `constant ulong&` implicit argument), and it is the
+			// one that also travels into helper functions as a parameter — there the
+			// variable is an alias (basevariable points at the helper) and `argument` is
+			// true, but its address space must stay `constant`, or the call-site
+			// reference cannot bind.
+			if (is_ray_tracing_stage() && type.storage == StorageClassPushConstant)
+				addr_space = "const device";
+			else
+				addr_space = "constant";
 		}
 		else if (id != 0 ? id_is_msl_framebuffer_fetch(id) : type_is_msl_framebuffer_fetch(type))
 		{
@@ -39706,10 +39946,26 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 		}
 		case SPIRType::AccelerationStructure:
 		{
-			if (!ep_args.empty())
-				ep_args += ", ";
-			ep_args += type_to_glsl(type, var_id) + " " + r.name;
-			ep_args += " [[buffer(" + convert_to_string(r.index) + ")]]";
+			// The driver
+			// binds the acceleration structure's storage MTLBuffer at the structure's offset into
+			// this binding's buffer slot, so the bound POINTER is the Vulkan device address. The
+			// body reads the `ulong` alias emit_entry_point_declarations() declares from it. An
+			// array binding occupies one slot per element (the driver binds target + i), so it
+			// is one pointer argument per element, gathered into an array alias — the
+			// discrete buffer-array precedent below. Before this the array shape emitted an
+			// `spvUnsafeArray<acceleration_structure, N>` buffer argument, which Metal rejects.
+			if (!type.array.empty() && type.array.size() > 1)
+				SPIRV_CROSS_THROW("Arrays of arrays of acceleration structures are not supported.");
+			uint32_t array_size = type.array.empty() ? 1 : get_resource_array_size(type, var_id);
+			for (uint32_t i = 0; i < array_size; ++i)
+			{
+				if (!ep_args.empty())
+					ep_args += ", ";
+				ep_args += "const device ulong* " + r.name + "_ptr";
+				if (!type.array.empty())
+					ep_args += convert_to_string(i);
+				ep_args += " [[buffer(" + convert_to_string(r.index + i) + ")]]";
+			}
 			break;
 		}
 		default:
@@ -42269,12 +42525,16 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 		type_name = "bfloat";
 		break;
 	case SPIRType::AccelerationStructure:
-		if (msl_options.supports_msl_version(2, 4))
-			type_name = "raytracing::acceleration_structure<raytracing::instancing>";
-		else if (msl_options.supports_msl_version(2, 3))
-			type_name = "raytracing::instance_acceleration_structure";
-		else
+		// An acceleration structure IS its Vulkan
+		// device address — a `ulong` — in every context alike: descriptor slot, argument-buffer
+		// member, spvDescriptorArray element, discrete entry-point alias, helper-function
+		// parameter and OpConvertUToAccelerationStructureKHR result. The Metal structure is
+		// derived from the header word at that address (spvTlasFromAddress) at each trace and
+		// each ray-query reset, and the per-instance SBT-offset table sits at +16 behind it.
+		// The MSL 2.3 floor stays: that is where Metal ray tracing begins.
+		if (!msl_options.supports_msl_version(2, 3))
 			SPIRV_CROSS_THROW("Acceleration Structure Type is supported in MSL 2.3 and above.");
+		type_name = "ulong";
 		break;
 	case SPIRType::RayQuery:
 	{
@@ -45081,6 +45341,16 @@ std::string CompilerMSL::variable_decl(const SPIRVariable &variable)
 	// The TLAS-address shadow, co-declared the
 	// same way, and — unlike the flags shadow — following a one-dimensional query array with a
 	// parallel array indexed by the same subscript (ray_query_tlas_shadow rewrites the access).
+	if (uses_ray_query_record_offset && type.basetype == SPIRType::RayQuery)
+	{
+		// Arrays of any rank: a parallel `ulong` array of the same shape (RayQuery arrays are
+		// emitted as C arrays, so type_to_array_glsl yields the matching `[N]...` suffix).
+		if (type.array.empty())
+			decl += join("; ulong ", to_name(variable.self), "_spv_tlas = 0ul");
+		else
+			decl += join("; ulong ", to_name(variable.self), "_spv_tlas", type_to_array_glsl(type, variable.self), " = {}");
+		declared_ray_query_tlas_shadows.insert(variable.self);
+	}
 	if (type.basetype == SPIRType::RayQuery && type.array.empty())
 	{
 		auto sq_it = stateless_ray_query_vars.find(variable.self);
@@ -47387,6 +47657,12 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		self.uses_ray_query_get_flags = true;
 		break;
 
+	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+		// Inline AS header: gates the per-query TLAS-address shadow lowering, in every
+		// execution model alike (see uses_ray_query_record_offset in spirv_msl.hpp).
+		self.uses_ray_query_record_offset = true;
+		break;
+
 	case OpDemoteToHelperInvocationEXT:
 		uses_discard = true;
 		break;
@@ -48713,13 +48989,13 @@ void CompilerMSL::analyze_ray_query_scoping()
 				if (at.pointer)
 				{
 					const auto &pt = get_pointee_type(at);
-					if (at.storage != StorageClassFunction || pt.pointer || false)
+					if (at.storage != StorageClassFunction || pt.pointer || rt_type_contains_mutable_ptr(ir, pt, 0))
 					{
 						visiting.erase(callee_id);
 						return false;
 					}
 				}
-				else if (false)
+				else if (rt_type_contains_mutable_ptr(ir, at, 0))
 				{
 					visiting.erase(callee_id);
 					return false;
@@ -48735,7 +49011,7 @@ void CompilerMSL::analyze_ray_query_scoping()
 				    has_decoration(lvid, DecorationVolatile))
 					continue;
 				const auto &lvt = get_variable_data_type(*lv);
-				if (!lvt.pointer && !false)
+				if (!lvt.pointer && !rt_type_contains_mutable_ptr(ir, lvt, 0))
 					local_vars.insert(lvid);
 			}
 
@@ -49050,7 +49326,7 @@ void CompilerMSL::analyze_ray_query_scoping()
 				    has_decoration(lvid, DecorationVolatile))
 					continue;
 				const auto &lvt = get_variable_data_type(*lv);
-				if (!lvt.pointer && !false)
+				if (!lvt.pointer && !rt_type_contains_mutable_ptr(ir, lvt, 0))
 					fn_local_plain_vars.insert(lvid);
 			}
 
