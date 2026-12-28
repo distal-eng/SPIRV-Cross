@@ -16792,6 +16792,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			flush_all_active_variables();
 			if (semantics & (MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask))
 				flush_physical_storage_buffer_dependees();
+			on_memory_barrier_flush();
 		}
 
 		if (memory == ScopeWorkgroup) // Only need to consider memory within a group
@@ -17491,6 +17492,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			statement("SPIRV_Cross_beginInvocationInterlock();");
 			flush_all_active_variables();
 			flush_physical_storage_buffer_dependees();
+			on_memory_barrier_flush();
 			// Make sure forwarding doesn't propagate outside interlock region.
 		}
 		break;
@@ -17502,6 +17504,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			statement("SPIRV_Cross_endInvocationInterlock();");
 			flush_all_active_variables();
 			flush_physical_storage_buffer_dependees();
+			on_memory_barrier_flush();
 			// Make sure forwarding doesn't propagate outside interlock region.
 		}
 		break;
@@ -21750,7 +21753,14 @@ void CompilerGLSL::emit_non_semantic_shader_debug_info(uint32_t, uint32_t result
 void CompilerGLSL::emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id, uint32_t rhs_id, uint32_t rhs_type_id,
                                           SmallVector<uint32_t> chain)
 {
-	emit_copy_logical_subchain(lhs_id, lhs_type_id, chain, rhs_id, rhs_type_id, std::move(chain), nullptr);
+	emit_copy_logical_type_filtered(lhs_id, lhs_type_id, rhs_id, rhs_type_id, std::move(chain), nullptr);
+}
+
+void CompilerGLSL::emit_copy_logical_type_filtered(uint32_t lhs_id, uint32_t lhs_type_id, uint32_t rhs_id,
+                                                   uint32_t rhs_type_id, SmallVector<uint32_t> chain,
+                                                   const std::unordered_set<uint32_t> *top_members)
+{
+	emit_copy_logical_subchain(lhs_id, lhs_type_id, chain, rhs_id, rhs_type_id, std::move(chain), top_members);
 }
 
 bool CompilerGLSL::request_complex_continue_if_needed()

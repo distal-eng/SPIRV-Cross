@@ -23382,6 +23382,11 @@ bool CompilerMSL::sampler_function_returns_record(const SPIRFunction &) const
 	return false;
 }
 
+void CompilerMSL::reset(uint32_t iteration_count)
+{
+	CompilerGLSL::reset(iteration_count);
+}
+
 
 uint32_t CompilerMSL::canonical_image_var_id(uint32_t var_id) const
 {
@@ -26925,6 +26930,39 @@ static bool is_atomic_spirv_op(Op op)
 	}
 }
 
+static bool is_ray_query_spirv_op(Op op)
+{
+	switch (op)
+	{
+	case OpRayQueryInitializeKHR:
+	case OpRayQueryTerminateKHR:
+	case OpRayQueryGenerateIntersectionKHR:
+	case OpRayQueryConfirmIntersectionKHR:
+	case OpRayQueryProceedKHR:
+	case OpRayQueryGetRayTMinKHR:
+	case OpRayQueryGetRayFlagsKHR:
+	case OpRayQueryGetWorldRayOriginKHR:
+	case OpRayQueryGetWorldRayDirectionKHR:
+	case OpRayQueryGetIntersectionTypeKHR:
+	case OpRayQueryGetIntersectionTKHR:
+	case OpRayQueryGetIntersectionInstanceCustomIndexKHR:
+	case OpRayQueryGetIntersectionInstanceIdKHR:
+	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+	case OpRayQueryGetIntersectionGeometryIndexKHR:
+	case OpRayQueryGetIntersectionPrimitiveIndexKHR:
+	case OpRayQueryGetIntersectionBarycentricsKHR:
+	case OpRayQueryGetIntersectionFrontFaceKHR:
+	case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+	case OpRayQueryGetIntersectionObjectRayDirectionKHR:
+	case OpRayQueryGetIntersectionObjectRayOriginKHR:
+	case OpRayQueryGetIntersectionObjectToWorldKHR:
+	case OpRayQueryGetIntersectionWorldToObjectKHR:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void CompilerMSL::analyze_function_fusions(const SPIRFunction &func)
 {
 	analyzed_fusion_func_id = func.self;
@@ -28049,6 +28087,1554 @@ void CompilerMSL::analyze_function_fusions(const SPIRFunction &func)
 				func_sroa_dyn_struct_ro_members[mk] = true;
 		}
 	}
+}
+
+size_t CompilerMSL::try_emit_struct_copy_fusion(SPIRBlock &block, size_t idx)
+{
+	if ((!block_temporary_hoisting && current_continue_block) || idx + 1 >= block.ops.size())
+		return 0;
+	const auto &i0 = block.ops[idx];
+	const auto &i1 = block.ops[idx + 1];
+	if (static_cast<Op>(i0.op) != OpLoad || i0.length < 3 ||
+	    static_cast<Op>(i1.op) != OpCopyLogical || i1.length < 3)
+		return 0;
+	const auto *ops0 = stream(i0);
+	const auto *ops1 = stream(i1);
+	uint32_t phys_type_id = ops0[0], load_id = ops0[1], ptr = ops0[2];
+	uint32_t mem_access = (i0.length > 3) ? ops0[3] : 0;
+	uint32_t log_type_id = ops1[0], copy_id = ops1[1], copy_src = ops1[2];
+	if (copy_src != load_id || (mem_access & MemoryAccessVolatileMask))
+		return 0;
+	if (func_id_use_counts[load_id] != 1 || hoisted_temporaries.count(load_id) ||
+	    forced_temporaries.count(load_id) || temporary_to_mirror_precision_alias.count(load_id) ||
+	    temporary_to_mirror_precision_alias.count(copy_id))
+		return 0;
+
+	const auto &phys_type = get<SPIRType>(phys_type_id);
+	const auto &log_type = get<SPIRType>(log_type_id);
+	if (phys_type.basetype != SPIRType::Struct && phys_type.array.empty())
+		return 0;
+	if (maybe_get<SPIRAccessChain>(ptr) != nullptr || expression_is_non_value_type_array(phys_type_id, ptr))
+		return 0;
+
+	// Never multiply an unforced OpPtrAccessChain, BDA pointer, or mutable-loaded index chain
+	// across M member assignments before register_read().
+	if (!maybe_get<SPIRVariable>(ptr) && !forced_temporaries.count(ptr) && !hoisted_temporaries.count(ptr))
+	{
+		if (false)
+			return 0;
+		uint32_t walk = ptr;
+		bool simple_ac = false;
+		for (int step = 0; step < 32; step++)
+		{
+			if (maybe_get<SPIRVariable>(walk))
+			{
+				simple_ac = true;
+				break;
+			}
+			auto cit = func_chain_defs.find(walk);
+			if (cit == end(func_chain_defs))
+				break;
+			auto cop = static_cast<Op>(cit->second->op);
+			const auto *cops = stream(*cit->second);
+			if (cop == OpAccessChain || cop == OpInBoundsAccessChain)
+			{
+				bool safe_indices = true;
+				for (uint32_t k = 3; k < cit->second->length; k++)
+				{
+					uint32_t idx_id = cops[k];
+					if (auto *ie = maybe_get<SPIRExpression>(idx_id))
+					{
+						if (ie->loaded_from != 0 && !forced_temporaries.count(idx_id) && !hoisted_temporaries.count(idx_id))
+						{
+							if (auto *ibv = maybe_get_backing_variable_const(ie->loaded_from))
+							{
+								if (ibv->storage == StorageClassStorageBuffer || ibv->storage == StorageClassFunction ||
+								    ibv->storage == StorageClassPrivate || ibv->storage == StorageClassWorkgroup ||
+								    ibv->storage == StorageClassPhysicalStorageBuffer)
+								{
+									safe_indices = false;
+									break;
+								}
+							}
+						}
+					}
+				}
+				if (!safe_indices)
+					break;
+				walk = cops[2];
+			}
+			else if (cop == OpCopyObject && cit->second->length >= 3)
+			{
+				walk = cops[2];
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (!simple_ac)
+			return 0;
+	}
+
+	if (auto *ptr_expr = maybe_get<SPIRExpression>(ptr))
+	{
+		if (flattened_buffer_blocks.count(ptr_expr->loaded_from) != 0)
+			return 0;
+	}
+
+	bool has_store = false;
+	uint32_t target_id = copy_id;
+	SPIRVariable *dst_var = nullptr;
+	if (idx + 2 < block.ops.size())
+	{
+		const auto &i2 = block.ops[idx + 2];
+		if (static_cast<Op>(i2.op) == OpStore && i2.length >= 2)
+		{
+			const auto *ops2 = stream(i2);
+			auto *dv = maybe_get<SPIRVariable>(ops2[0]);
+			if (dv && dv->storage == StorageClassFunction && !dv->initializer &&
+			    ops2[1] == copy_id && func_id_use_counts[copy_id] == 1 &&
+			    get_variable_data_type_id(*dv) == log_type_id &&
+			    true &&
+			    !temporary_to_mirror_precision_alias.count(dv->self))
+			{
+				has_store = true;
+				dst_var = dv;
+				target_id = dv->self;
+			}
+		}
+	}
+	if (hoisted_temporaries.count(copy_id) || forced_temporaries.count(copy_id))
+		return 0;
+
+	std::unordered_set<uint32_t> used_members_storage;
+	const std::unordered_set<uint32_t> *used_members_ptr = nullptr;
+	if (has_store && log_type.array.empty() && log_type.basetype == SPIRType::Struct)
+	{
+		const auto &sum = func_var_access_summary[dst_var->self];
+		if (sum.store_count == 1 && !sum.has_whole_load && !sum.has_call_arg &&
+		    !sum.has_dynamic_chain && !sum.has_chain_store && !sum.has_volatile_access &&
+		    !sum.read_members.empty())
+		{
+			used_members_storage = sum.read_members;
+			used_members_ptr = &used_members_storage;
+		}
+	}
+	else if (!has_store && log_type.array.empty() && log_type.basetype == SPIRType::Struct)
+	{
+		uint32_t extract_count = 0;
+		std::unordered_set<uint32_t> ext_members;
+		bool all_ext = true;
+		for (auto bid : current_function->blocks)
+		{
+			for (const auto &op_b : get<SPIRBlock>(bid).ops)
+			{
+				if (static_cast<Op>(op_b.op) == OpCompositeExtract && op_b.length >= 4 &&
+				    stream(op_b)[2] == copy_id)
+				{
+					extract_count++;
+					ext_members.insert(stream(op_b)[3]);
+				}
+			}
+		}
+		if (extract_count == 0 || extract_count != func_id_use_counts[copy_id])
+			all_ext = false;
+		if (all_ext && !ext_members.empty())
+		{
+			used_members_storage = std::move(ext_members);
+			used_members_ptr = &used_members_storage;
+		}
+	}
+
+	const bool non_literal_arr = type_contains_non_literal_array_size(log_type);
+	if (has_store)
+	{
+		if (dst_var->deferred_declaration)
+		{
+			string initializer;
+			if (non_literal_arr && options.force_zero_initialized_variables &&
+			    !dst_var->initializer && variable_can_zero_initialize(*dst_var))
+			{
+				initializer = join(" = ", to_zero_initialized_expression(get_variable_data_type_id(*dst_var)));
+			}
+			statement(variable_decl_function_local(*dst_var), initializer, ";");
+			dst_var->deferred_declaration = false;
+			emit_variable_temporary_copies(*dst_var);
+		}
+	}
+	else
+	{
+		if (!non_literal_arr)
+			copy_logical_temporaries.insert(copy_id);
+		if (forced_temporaries.insert(copy_id).second)
+			batch_owned_forced_temporaries.insert(copy_id);
+		add_local_variable_name(copy_id);
+		auto &flags = get_decoration_bitset(copy_id);
+		string initializer;
+		if (options.force_zero_initialized_variables && temporary_can_zero_initialize(copy_id, log_type))
+			initializer = join(" = ", to_zero_initialized_expression(log_type_id));
+		uint32_t decl_id = should_forward_decl_id_for_type(log_type) ? copy_id : 0u;
+		statement(flags_to_qualifiers_glsl(log_type, copy_id, flags),
+		          variable_decl(log_type, to_name(copy_id), decl_id), initializer, ";");
+		auto &ce = set<SPIRExpression>(copy_id, to_name(copy_id), log_type_id, true);
+		ce.unpacked_array_temporary = is_array(log_type) && !log_type.pointer;
+	}
+
+	flush_variable_declaration(ptr);
+	emit_copy_logical_type_filtered(target_id, log_type_id, load_id, phys_type_id, {}, used_members_ptr);
+	register_read(load_id, ptr, false);
+	inherit_expression_dependencies(load_id, ptr);
+	return idx + (has_store ? 2 : 1);
+}
+
+bool CompilerMSL::can_partial_extract_struct_load(const SPIRBlock &block, size_t load_idx, uint32_t load_id,
+                                                  uint32_t bound_var_id) const
+{
+	if (bound_var_id == 0 || is_buffer_unsuitable_for_cse_or_pe(bound_var_id))
+		return false;
+	const auto *bv_self = maybe_get<SPIRVariable>(bound_var_id);
+	if (!bv_self)
+		return false;
+	auto is_ssbo_var = [&](const SPIRVariable &v) -> bool {
+		if (v.storage == StorageClassStorageBuffer)
+			return true;
+		if (v.storage == StorageClassUniform)
+		{
+			const auto &dt = get_variable_data_type(v);
+			return has_decoration(dt.self, DecorationBufferBlock) ||
+			       buffer_var_has_block_flag(v, DecorationBufferBlock);
+		}
+		return false;
+	};
+	const bool ssbo_could_alias =
+	    (is_ssbo_var(*bv_self) &&
+	     !has_decoration(bv_self->self, DecorationRestrict) &&
+	     !buffer_var_has_block_flag(*bv_self, DecorationRestrict));
+	const uint32_t total_uses = func_id_use_counts.count(load_id) ? func_id_use_counts.at(load_id) : 0;
+	if (total_uses == 0)
+		return false;
+	uint32_t seen_extracts = 0;
+	for (size_t j = load_idx + 1; j < block.ops.size(); j++)
+	{
+		const auto &inst = block.ops[j];
+		auto opc = static_cast<Op>(inst.op);
+		const auto *ops = stream(inst);
+		if (opc == OpCompositeExtract && inst.length >= 4 && ops[2] == load_id)
+		{
+			const auto &ext_t = get<SPIRType>(ops[0]);
+			if (!ext_t.array.empty() || ext_t.basetype == SPIRType::Struct || ext_t.columns > 1 ||
+			    ext_t.basetype == SPIRType::Boolean)
+				return false;
+			seen_extracts++;
+			if (seen_extracts == total_uses)
+				return true;
+			continue;
+		}
+		if (opc == OpControlBarrier || opc == OpMemoryBarrier || opc == OpFunctionCall ||
+		    opc == OpBeginInvocationInterlockEXT || opc == OpEndInvocationInterlockEXT ||
+		    opc == OpCopyMemory || opc == OpCopyMemorySized ||
+		    (true &&
+		     (opc == OpTraceRayKHR || opc == OpExecuteCallableKHR ||
+		      (opc == OpReportIntersectionKHR && (false)))) ||
+		    is_atomic_spirv_op(opc) || is_ray_query_spirv_op(opc))
+			return false;
+		if (opc == OpExtInst)
+		{
+			// Reject any OpExtInst with pointer side effects (Modf/Frexp/etc.).
+			if (inst.length >= 5 && (ops[3] == GLSLstd450Modf || ops[3] == GLSLstd450Frexp))
+				return false;
+		}
+		if (opc == OpStore && inst.length >= 1)
+		{
+			SmallVector<uint32_t> roots;
+			bool unresolved = false;
+			collect_static_root_vars(ops[0], func_chain_defs, roots, unresolved, &func_phi_defs);
+			if (unresolved || roots.empty())
+				return false;
+			for (uint32_t r : roots)
+			{
+				if (r == 0 || r == bound_var_id)
+					return false;
+				const auto *rv = maybe_get<SPIRVariable>(r);
+				if (!rv || rv->storage == StorageClassFunction || rv->storage == StorageClassPrivate ||
+				    rv->storage == StorageClassWorkgroup || rv->storage == StorageClassPhysicalStorageBuffer)
+					return false;
+				if (ssbo_could_alias && is_ssbo_var(*rv))
+					return false;
+			}
+		}
+	}
+	return false;
+}
+
+size_t CompilerMSL::try_emit_inout_copy_elision(SPIRBlock &block, size_t idx)
+{
+	// Generalized call-staging copy elision:
+	// Match pre-call staging sequences mixing (OpLoad src -> OpStore tmp), scalar/literal OpStore tmp,
+	// and pure address-forming OpAccessChain immediately before OpFunctionCall, followed by m >= 0
+	// post-call copy-backs (OpLoad tmp -> OpStore src).
+	// Elide:
+	//   1. Valid inout tmp_j (use_count == 3, matching post-call copy-back tmp_j -> src_j, disjoint src_j,
+	//      no aliasing with any other call argument or callee global alias), leaving non-elided stores intact.
+	//   2. Valid read-only array (when !force_native_arrays) or struct tmp_i (use_count == 2,
+	//      param.write_count == 0 / const thread T&), strictly guarded so src_i is never aliased by any
+	//      inout/writable call argument (e.g. fn(x, x) or fn(x, x.member)) or callee global alias.
+	enum class PreStepKind
+	{
+		Pair,
+		SingleStore,
+		SinglePure
+	};
+	struct PreStep
+	{
+		size_t op_idx = 0;
+		PreStepKind kind = PreStepKind::Pair;
+		uint32_t src_var = 0;
+		uint32_t tmp_var = 0;
+		uint32_t type_id = 0;
+		bool cand_inout = false;
+		bool cand_ro = false;
+		size_t matched_post_idx = SIZE_MAX;
+		bool elide = false;
+	};
+	struct PostStep
+	{
+		size_t op_idx = 0;
+		uint32_t ld_ptr = 0;
+		uint32_t st_ptr = 0;
+		size_t matched_pre_idx = SIZE_MAX;
+		bool elide = false;
+	};
+
+	auto check_pair_candidate = [&](const SPIRVariable *sv, const SPIRVariable *tv, uint32_t type_id,
+	                                bool &out_cand_inout, bool &out_cand_ro) {
+		out_cand_inout = false;
+		out_cand_ro = false;
+		if (!sv || !tv || sv == tv || sv->storage != StorageClassFunction || tv->storage != StorageClassFunction ||
+		    sv->phi_variable || sv->basevariable != 0 || variable_is_lut(*sv) ||
+		    (sv->parameter && sv->parameter->alias_global_variable) ||
+		    tv->initializer || !tv->deferred_declaration ||
+		    get_variable_data_type_id(*sv) != type_id || get_variable_data_type_id(*tv) != type_id ||
+		    false ||
+		    temporary_to_mirror_precision_alias.count(sv->self) ||
+		    temporary_to_mirror_precision_alias.count(tv->self) ||
+		    has_decoration(sv->self, DecorationVolatile) || has_decoration(tv->self, DecorationVolatile) ||
+		    has_decoration(sv->self, DecorationRelaxedPrecision) != has_decoration(tv->self, DecorationRelaxedPrecision))
+			return;
+		const auto &sv_ptr_type = get<SPIRType>(sv->basetype);
+		const auto &tv_ptr_type = get<SPIRType>(tv->basetype);
+		if (!sv_ptr_type.pointer || sv_ptr_type.storage != StorageClassFunction ||
+		    is_physical_or_buffer_pointer(sv_ptr_type) ||
+		    !tv_ptr_type.pointer || tv_ptr_type.storage != StorageClassFunction ||
+		    is_physical_or_buffer_pointer(tv_ptr_type))
+			return;
+
+		uint32_t uses = func_id_use_counts[tv->self];
+		if (uses == 3)
+		{
+			if (!sv->parameter || sv->parameter->write_count != 0)
+				out_cand_inout = true;
+		}
+		else if (uses == 2)
+		{
+			const auto &loaded_type = get<SPIRType>(type_id);
+			bool is_ro_array = !msl_options.force_native_arrays && is_array(loaded_type);
+			bool is_ro_struct = !loaded_type.pointer && loaded_type.basetype == SPIRType::Struct && loaded_type.array.empty();
+			if (is_ro_array || is_ro_struct)
+				out_cand_ro = true;
+		}
+	};
+
+	SmallVector<PreStep> pre_steps;
+	size_t pos = idx;
+	bool saw_candidate = false;
+
+	while (pos < block.ops.size())
+	{
+		const auto &op0 = block.ops[pos];
+		auto opc0 = static_cast<Op>(op0.op);
+		if (opc0 == OpFunctionCall)
+			break;
+
+		if (opc0 == OpLoad && op0.length >= 3 && pos + 1 < block.ops.size() &&
+		    static_cast<Op>(block.ops[pos + 1].op) == OpStore && block.ops[pos + 1].length >= 2)
+		{
+			const auto *ld_ops = stream(op0);
+			const auto *st_ops = stream(block.ops[pos + 1]);
+			if ((op0.length > 3 && (ld_ops[3] & MemoryAccessVolatileMask)) ||
+			    (block.ops[pos + 1].length > 2 && (st_ops[2] & MemoryAccessVolatileMask)) ||
+			    ld_ops[1] != st_ops[1] || func_id_use_counts[ld_ops[1]] != 1)
+				return 0;
+
+			auto *tv = maybe_get<SPIRVariable>(st_ops[0]);
+			if (!tv || tv->storage != StorageClassFunction)
+				return 0;
+			const auto &tv_pt = get<SPIRType>(tv->basetype);
+			if (!tv_pt.pointer || tv_pt.storage != StorageClassFunction || is_physical_or_buffer_pointer(tv_pt) ||
+			    has_decoration(tv->self, DecorationVolatile))
+				return 0;
+
+			auto *sv = maybe_get<SPIRVariable>(ld_ops[2]);
+			bool c_inout = false, c_ro = false;
+			check_pair_candidate(sv, tv, ld_ops[0], c_inout, c_ro);
+
+			if (!saw_candidate && !c_inout && !c_ro)
+				return 0;
+			if (c_inout || c_ro)
+				saw_candidate = true;
+
+			PreStep s;
+			s.op_idx = pos;
+			s.kind = PreStepKind::Pair;
+			s.src_var = sv ? uint32_t(sv->self) : 0u;
+			s.tmp_var = tv->self;
+			s.type_id = ld_ops[0];
+			s.cand_inout = c_inout;
+			s.cand_ro = c_ro;
+			pre_steps.push_back(s);
+			pos += 2;
+		}
+		else if (opc0 == OpStore && op0.length >= 2 && saw_candidate)
+		{
+			const auto *st_ops = stream(op0);
+			if (op0.length > 2 && (st_ops[2] & MemoryAccessVolatileMask))
+				return 0;
+			auto *tv = maybe_get<SPIRVariable>(st_ops[0]);
+			if (!tv || tv->storage != StorageClassFunction)
+				return 0;
+			const auto &tv_pt = get<SPIRType>(tv->basetype);
+			if (!tv_pt.pointer || tv_pt.storage != StorageClassFunction || is_physical_or_buffer_pointer(tv_pt) ||
+			    has_decoration(tv->self, DecorationVolatile))
+				return 0;
+
+			PreStep s;
+			s.op_idx = pos;
+			s.kind = PreStepKind::SingleStore;
+			s.tmp_var = tv->self;
+			pre_steps.push_back(s);
+			pos += 1;
+		}
+		else if ((opc0 == OpAccessChain || opc0 == OpInBoundsAccessChain) && saw_candidate)
+		{
+			PreStep s;
+			s.op_idx = pos;
+			s.kind = PreStepKind::SinglePure;
+			pre_steps.push_back(s);
+			pos += 1;
+		}
+		else
+		{
+			return 0;
+		}
+	}
+
+	if (!saw_candidate || pos >= block.ops.size())
+		return 0;
+
+	const auto &call_op = block.ops[pos];
+	if (static_cast<Op>(call_op.op) != OpFunctionCall || call_op.length < 3)
+		return 0;
+	const auto *c_ops = stream(call_op);
+	const auto &callee = get<SPIRFunction>(c_ops[2]);
+
+	SmallVector<const SPIRFunction::Parameter *> call_params;
+	std::unordered_set<uint32_t> callee_global_aliases;
+	for (const auto &arg : callee.arguments)
+	{
+		if (arg.alias_global_variable)
+		{
+			callee_global_aliases.insert(arg.id);
+			if (const auto *av = maybe_get<SPIRVariable>(arg.id))
+				if (av->basevariable)
+					callee_global_aliases.insert(av->basevariable);
+		}
+		else
+		{
+			call_params.push_back(&arg);
+		}
+	}
+	if (call_params.size() != call_op.length - 3)
+		return 0;
+
+	// Scan contiguous post-call (OpLoad -> OpStore) pairs to match inout copy-backs.
+	SmallVector<PostStep> post_steps;
+	size_t out_pos = pos + 1;
+	while (out_pos + 1 < block.ops.size())
+	{
+		const auto &o_ld = block.ops[out_pos];
+		const auto &o_st = block.ops[out_pos + 1];
+		if (static_cast<Op>(o_ld.op) != OpLoad || o_ld.length < 3 ||
+		    static_cast<Op>(o_st.op) != OpStore || o_st.length < 2)
+			break;
+		const auto *ld_ops = stream(o_ld);
+		const auto *st_ops = stream(o_st);
+		if ((o_ld.length > 3 && (ld_ops[3] & MemoryAccessVolatileMask)) ||
+		    (o_st.length > 2 && (st_ops[2] & MemoryAccessVolatileMask)) ||
+		    ld_ops[1] != st_ops[1] || func_id_use_counts[ld_ops[1]] != 1)
+			break;
+
+		PostStep ps;
+		ps.op_idx = out_pos;
+		ps.ld_ptr = ld_ops[2];
+		ps.st_ptr = st_ops[0];
+		for (size_t si = 0; si < pre_steps.size(); si++)
+		{
+			auto &pre = pre_steps[si];
+			if (pre.cand_inout && pre.matched_post_idx == SIZE_MAX && pre.tmp_var == ld_ops[2] &&
+			    pre.src_var == st_ops[0] && pre.type_id == ld_ops[0])
+			{
+				ps.matched_pre_idx = si;
+				ps.elide = true;
+				pre.matched_post_idx = post_steps.size();
+				break;
+			}
+		}
+		post_steps.push_back(ps);
+		out_pos += 2;
+	}
+	while (!post_steps.empty() && !post_steps.back().elide)
+		post_steps.pop_back();
+
+	// Count call-site occurrences of every argument.
+	std::unordered_map<uint32_t, uint32_t> tmp_call_param_idx;
+	std::unordered_map<uint32_t, uint32_t> tmp_call_count;
+	for (uint32_t a = 3; a < call_op.length; a++)
+	{
+		tmp_call_count[c_ops[a]]++;
+		tmp_call_param_idx[c_ops[a]] = a - 3;
+	}
+
+	auto src_written_later_in_pre = [&](size_t si, uint32_t src_var) -> bool {
+		const auto *sv = maybe_get<SPIRVariable>(src_var);
+		const bool src_is_param = (sv && sv->parameter != nullptr);
+		for (size_t sj = si + 1; sj < pre_steps.size(); sj++)
+		{
+			uint32_t dst_v = pre_steps[sj].tmp_var;
+			if (dst_v == src_var)
+				return true;
+			if (src_is_param && dst_v != 0)
+			{
+				const auto *dv = maybe_get<SPIRVariable>(dst_v);
+				if (dv && dv->parameter != nullptr)
+					return true;
+			}
+		}
+		return false;
+	};
+
+	auto ptr_may_alias_var = [&](uint32_t ptr_id, uint32_t var_id) -> bool {
+		if (ptr_id == var_id)
+			return true;
+		const auto *sv = maybe_get<SPIRVariable>(var_id);
+		const bool var_is_param = (sv && sv->parameter != nullptr);
+		SmallVector<uint32_t> roots;
+		bool unres = false;
+		collect_static_root_vars(ptr_id, func_chain_defs, roots, unres, &func_phi_defs);
+		if (unres)
+			return true;
+		for (uint32_t r : roots)
+		{
+			if (r == var_id)
+				return true;
+			if (var_is_param)
+			{
+				const auto *rv = maybe_get<SPIRVariable>(r);
+				if (rv && rv->parameter != nullptr)
+					return true;
+			}
+		}
+		return false;
+	};
+
+	// Phase 1: Qualify inout candidates (must have disjoint src_var across all inout copy-backs).
+	std::unordered_map<uint32_t, uint32_t> inout_src_freq;
+	for (const auto &s : pre_steps)
+		if (s.matched_post_idx != SIZE_MAX)
+			inout_src_freq[s.src_var]++;
+
+	std::unordered_map<uint32_t, uint32_t> tmp_to_src;
+	std::unordered_set<uint32_t> inout_srcs;
+	std::unordered_set<uint32_t> all_elided_srcs;
+
+	for (size_t si = 0; si < pre_steps.size(); si++)
+	{
+		auto &s = pre_steps[si];
+		if (s.matched_post_idx == SIZE_MAX)
+			continue;
+		bool ok = (inout_src_freq[s.src_var] == 1 && tmp_call_count[s.tmp_var] == 1 &&
+		           !callee_global_aliases.count(s.src_var) && !src_written_later_in_pre(si, s.src_var));
+		if (ok)
+		{
+			const auto &param = *call_params[tmp_call_param_idx[s.tmp_var]];
+			const auto &param_type = get<SPIRType>(param.type);
+			if (param.alias_global_variable || !param_type.pointer ||
+			    param_type.storage != StorageClassFunction ||
+			    is_physical_or_buffer_pointer(param_type) ||
+			    has_decoration(param.id, DecorationNonWritable) ||
+			    get_variable_data_type_id(get<SPIRVariable>(param.id)) != s.type_id)
+				ok = false;
+		}
+		if (ok)
+		{
+			s.elide = true;
+			inout_srcs.insert(s.src_var);
+			all_elided_srcs.insert(s.src_var);
+			tmp_to_src[s.tmp_var] = s.src_var;
+		}
+		else
+		{
+			post_steps[s.matched_post_idx].elide = false;
+		}
+	}
+
+	// Phase 2: Qualify read-only array/struct candidates (strictly forbidden from aliasing any inout src_var).
+	for (size_t si = 0; si < pre_steps.size(); si++)
+	{
+		auto &s = pre_steps[si];
+		if (!s.cand_ro || s.elide)
+			continue;
+		if (tmp_call_count[s.tmp_var] != 1 || callee_global_aliases.count(s.src_var) ||
+		    inout_srcs.count(s.src_var) || src_written_later_in_pre(si, s.src_var))
+			continue;
+
+		const auto &param = *call_params[tmp_call_param_idx[s.tmp_var]];
+		const auto &param_type = get<SPIRType>(param.type);
+		if (param.alias_global_variable || param.write_count != 0 ||
+		    !param_type.pointer || param_type.storage != StorageClassFunction ||
+		    is_physical_or_buffer_pointer(param_type) ||
+		    get_variable_data_type_id(get<SPIRVariable>(param.id)) != s.type_id)
+			continue;
+
+		s.elide = true;
+		all_elided_srcs.insert(s.src_var);
+		tmp_to_src[s.tmp_var] = s.src_var;
+	}
+
+	if (tmp_to_src.empty())
+		return 0;
+
+	auto cancel_elision_for_src = [&](uint32_t src_var) {
+		for (auto &s : pre_steps)
+		{
+			if (s.elide && s.src_var == src_var)
+			{
+				s.elide = false;
+				tmp_to_src.erase(s.tmp_var);
+				if (s.matched_post_idx != SIZE_MAX)
+					post_steps[s.matched_post_idx].elide = false;
+			}
+		}
+		inout_srcs.erase(src_var);
+		all_elided_srcs.erase(src_var);
+	};
+
+	// Phase 3: Ensure no other (non-elided) argument in OpFunctionCall aliases any elided src_var.
+	for (uint32_t a = 3; a < call_op.length; a++)
+	{
+		uint32_t arg_id = c_ops[a];
+		if (tmp_to_src.count(arg_id))
+			continue;
+
+		const auto &param = *call_params[a - 3];
+		const auto &param_type = get<SPIRType>(param.type);
+
+		if (all_elided_srcs.count(arg_id))
+		{
+			cancel_elision_for_src(arg_id);
+			continue;
+		}
+		SmallVector<uint32_t> roots;
+		bool unres = false;
+		collect_static_root_vars(arg_id, func_chain_defs, roots, unres, &func_phi_defs);
+		if (unres && param_type.pointer)
+		{
+			// Conservative: an unresolved pointer argument could alias any elided local variable.
+			SmallVector<uint32_t> to_cancel;
+			for (uint32_t src_v : all_elided_srcs)
+				if (inout_srcs.count(src_v) || param.write_count != 0)
+					to_cancel.push_back(src_v);
+			for (uint32_t src_v : to_cancel)
+				cancel_elision_for_src(src_v);
+			continue;
+		}
+		for (uint32_t r : roots)
+			if (all_elided_srcs.count(r))
+				cancel_elision_for_src(r);
+	}
+
+	// Phase 3b: Two distinct caller parameters (sv->parameter != nullptr) may alias each other if the
+	// enclosing function was called with the same variable in both slots. If an elided caller-parameter
+	// src_var shares a call site with any other caller-parameter argument and either slot is writable,
+	// cancel elision to preserve copy-in/copy-out isolation.
+	{
+		SmallVector<uint32_t> to_cancel;
+		for (uint32_t a = 3; a < call_op.length; a++)
+		{
+			uint32_t arg_a = c_ops[a];
+			auto it_a = tmp_to_src.find(arg_a);
+			if (it_a == end(tmp_to_src))
+				continue;
+			uint32_t src_a = it_a->second;
+			const auto *va = maybe_get<SPIRVariable>(src_a);
+			if (!va || !va->parameter)
+				continue;
+			bool a_writable = inout_srcs.count(src_a) || call_params[a - 3]->write_count != 0;
+			for (uint32_t b = 3; b < call_op.length; b++)
+			{
+				if (a == b)
+					continue;
+				bool b_writable = call_params[b - 3]->write_count != 0;
+				uint32_t arg_b = c_ops[b];
+				auto it_b = tmp_to_src.find(arg_b);
+				if (it_b != end(tmp_to_src))
+				{
+					uint32_t src_b = it_b->second;
+					b_writable = b_writable || inout_srcs.count(src_b);
+					if (!a_writable && !b_writable)
+						continue;
+					const auto *vb = maybe_get<SPIRVariable>(src_b);
+					if (vb && vb->parameter)
+					{
+						to_cancel.push_back(src_a);
+						to_cancel.push_back(src_b);
+					}
+					continue;
+				}
+				if (!a_writable && !b_writable)
+					continue;
+				SmallVector<uint32_t> roots_b;
+				bool unres_b = false;
+				collect_static_root_vars(arg_b, func_chain_defs, roots_b, unres_b, &func_phi_defs);
+				if (unres_b && get<SPIRType>(call_params[b - 3]->type).pointer)
+				{
+					to_cancel.push_back(src_a);
+					break;
+				}
+				for (uint32_t rb : roots_b)
+				{
+					const auto *vb = maybe_get<SPIRVariable>(rb);
+					if (vb && vb->parameter)
+					{
+						to_cancel.push_back(src_a);
+						break;
+					}
+				}
+			}
+		}
+		for (uint32_t src_v : to_cancel)
+			cancel_elision_for_src(src_v);
+	}
+
+	// Phase 4: Verify no earlier non-elided post-call step reads or writes an elided inout src_var.
+	bool post_changed = true;
+	while (post_changed)
+	{
+		post_changed = false;
+		for (auto &s : pre_steps)
+		{
+			if (!s.elide || s.matched_post_idx == SIZE_MAX)
+				continue;
+			for (size_t oj = 0; oj < s.matched_post_idx; oj++)
+			{
+				if (post_steps[oj].elide)
+					continue;
+				if (ptr_may_alias_var(post_steps[oj].ld_ptr, s.src_var) ||
+				    ptr_may_alias_var(post_steps[oj].st_ptr, s.src_var))
+				{
+					cancel_elision_for_src(s.src_var);
+					post_changed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	while (!post_steps.empty() && !post_steps.back().elide)
+		post_steps.pop_back();
+
+	if (tmp_to_src.empty())
+		return 0;
+
+	// Emit non-elided pre-call steps in original order.
+	for (const auto &s : pre_steps)
+	{
+		if (s.elide)
+			continue;
+		emit_block_instruction_with_precision(block.ops[s.op_idx]);
+		if (s.kind == PreStepKind::Pair)
+			emit_block_instruction_with_precision(block.ops[s.op_idx + 1]);
+	}
+
+	// If any elided source is a caller parameter and the callee returns a sink-live value,
+	// materialize the call result immediately so a pure call cannot be forwarded past a
+	// subsequent store through another (potentially aliased) caller parameter (while avoiding
+	// -Wunused-variable on dead pure consumers of the call result).
+	if (get<SPIRType>(callee.return_type).basetype != SPIRType::Void && func_sink_live_ids.count(c_ops[1]) != 0)
+	{
+		for (const auto &s : pre_steps)
+		{
+			if (!s.elide)
+				continue;
+			const auto *sv = maybe_get<SPIRVariable>(s.src_var);
+			if (sv && sv->parameter != nullptr)
+			{
+				forced_temporaries.insert(c_ops[1]);
+				batch_owned_forced_temporaries.insert(c_ops[1]);
+				break;
+			}
+		}
+	}
+
+	// Emit patched OpFunctionCall substituting elided temps with their source variables.
+	EmbeddedInstruction patched_call;
+	patched_call.op = call_op.op;
+	patched_call.length = call_op.length;
+	for (uint32_t a = 0; a < call_op.length; a++)
+	{
+		uint32_t w = c_ops[a];
+		if (a >= 3 && tmp_to_src.count(w))
+			w = tmp_to_src[w];
+		patched_call.ops.push_back(w);
+	}
+	emit_block_instruction_with_precision(patched_call);
+
+	// Emit any non-elided intervening post-call steps before the last elided copy-back.
+	for (const auto &ps : post_steps)
+	{
+		if (ps.elide)
+			continue;
+		emit_block_instruction_with_precision(block.ops[ps.op_idx]);
+		emit_block_instruction_with_precision(block.ops[ps.op_idx + 1]);
+	}
+
+	for (const auto &kv : tmp_to_src)
+		get<SPIRVariable>(kv.first).deferred_declaration = false;
+
+	return post_steps.empty() ? pos : (post_steps.back().op_idx + 1);
+}
+
+size_t CompilerMSL::try_emit_readonly_array_arg_copy_elision(SPIRBlock &, size_t)
+{
+	// Subsumed into try_emit_inout_copy_elision so inout and read-only array/struct call-staging
+	// candidates at the same call site are verified jointly against cross-argument aliasing.
+	return 0;
+}
+
+void CompilerMSL::emit_block_instructions(SPIRBlock &block)
+{
+	if (is_mesh_shader() && !mesh_direct_plan.diamond_merges.empty())
+		emit_direct_mesh_diamond_merge_entries(block.self);
+	if (current_function && analyzed_fusion_func_id != current_function->self)
+		analyze_function_fusions(*current_function);
+	bb_fenced_ssa_clean.clear();
+	bb_fenced_ssa_atomic_clean.clear();
+	fold_next_rt_image_fence = false;
+	if (!image_hazard_slots.empty())
+	{
+		auto hit = block_entry_image_hazards.find(block.self);
+		if (hit != block_entry_image_hazards.end())
+			current_image_hazard_state = hit->second;
+		else
+			current_image_hazard_state = image_hazard_all_dirty_mask;
+	}
+
+	if (false && !(!block_temporary_hoisting && current_continue_block))
+	{
+		auto is_signed_int_t = [](const SPIRType &t) -> bool {
+			return t.basetype == SPIRType::SByte || t.basetype == SPIRType::Short ||
+			       t.basetype == SPIRType::Int || t.basetype == SPIRType::Int64;
+		};
+		auto is_unsigned_int_t = [](const SPIRType &t) -> bool {
+			return t.basetype == SPIRType::UByte || t.basetype == SPIRType::UShort ||
+			       t.basetype == SPIRType::UInt || t.basetype == SPIRType::UInt64;
+		};
+		auto resolve_scalar_int_t = [&](uint32_t val_id) -> const SPIRType * {
+			if (val_id == 0 || val_id >= ir.ids.size())
+				return nullptr;
+			uint32_t tid = 0;
+			switch (ir.ids[val_id].get_type())
+			{
+			case TypeConstant:
+				tid = get<SPIRConstant>(val_id).constant_type;
+				break;
+			case TypeVariable:
+				tid = get<SPIRVariable>(val_id).basetype;
+				break;
+			case TypeExpression:
+				tid = get<SPIRExpression>(val_id).expression_type;
+				break;
+			case TypeConstantOp:
+				tid = get<SPIRConstantOp>(val_id).basetype;
+				break;
+			default:
+			{
+				auto tit = func_ssa_type_ids.find(val_id);
+				if (tit != end(func_ssa_type_ids))
+					tid = tit->second;
+				break;
+			}
+			}
+			if (!tid)
+				return nullptr;
+			const auto *t = maybe_get<SPIRType>(tid);
+			if (!t || t->pointer || t->vecsize != 1 || t->columns != 1 || !t->array.empty())
+				return nullptr;
+			if (!is_signed_int_t(*t) && !is_unsigned_int_t(*t))
+				return nullptr;
+			return t;
+		};
+		auto collect_fn_var_deps = [&](uint32_t idx_id, SmallVector<uint32_t> &out_fn_vars) {
+			SmallVector<uint32_t> work;
+			std::unordered_set<uint32_t> seen;
+			work.push_back(idx_id);
+			while (!work.empty())
+			{
+				uint32_t cur = work.back();
+				work.pop_back();
+				if (cur == 0 || !seen.insert(cur).second)
+					continue;
+				if (seen.size() > 32)
+				{
+					out_fn_vars.push_back(UINT32_MAX);
+					return;
+				}
+				if (auto *v = maybe_get<SPIRVariable>(cur))
+				{
+					if (v->storage == StorageClassFunction)
+						out_fn_vars.push_back(v->phi_variable ? uint32_t(UINT32_MAX) : uint32_t(v->self));
+					continue;
+				}
+				auto dit = func_ssa_defs.find(cur);
+				if (dit == end(func_ssa_defs))
+					continue;
+				const auto &dinst = *dit->second;
+				auto dop = static_cast<Op>(dinst.op);
+				const uint32_t *dops = stream(dinst);
+				if (dop == OpPhi)
+				{
+					out_fn_vars.push_back(UINT32_MAX);
+					return;
+				}
+				if (dop == OpLoad && dinst.length >= 3)
+				{
+					if (auto *lv = maybe_get<SPIRVariable>(dops[2]))
+					{
+						if (lv->storage == StorageClassFunction)
+							out_fn_vars.push_back(lv->phi_variable ? uint32_t(UINT32_MAX) : uint32_t(lv->self));
+					}
+					else
+					{
+						work.push_back(dops[2]);
+					}
+					continue;
+				}
+				uint32_t drt = 0, drid = 0;
+				uint32_t start = instruction_to_result_type(drt, drid, dop, dops, dinst.length) ? 2u : 0u;
+				uint32_t end_a = 0u;
+				if (dop == OpExtInst)
+					start = std::min<uint32_t>(end_a, 4u);
+				for (uint32_t a = start; a < end_a; a++)
+					work.push_back(dops[a]);
+			}
+		};
+
+		struct SegGroup
+		{
+			uint32_t var_id = 0;
+			uint32_t desc_idx_id = 0;
+			SmallVector<std::pair<uint32_t, uint32_t>> dyn_terms;
+			SmallVector<uint32_t> fn_vars;
+			SmallVector<uint32_t> load_ids;
+			struct ImmutSig
+			{
+				uint64_t delta;
+				uint32_t rt;
+				uint32_t expr_vecsize;
+				bool is_packed;
+				bool is_remapped;
+				bool untranspose_here;
+				bool relaxed;
+				bool operator==(const ImmutSig &o) const
+				{
+					return delta == o.delta && rt == o.rt && expr_vecsize == o.expr_vecsize &&
+					       is_packed == o.is_packed && is_remapped == o.is_remapped &&
+					       untranspose_here == o.untranspose_here && relaxed == o.relaxed;
+				}
+			};
+			SmallVector<ImmutSig> seen_immut;
+		};
+		std::vector<SegGroup> seg_groups;
+
+		auto flush_all_groups = [&]() {
+			for (const auto &g : seg_groups)
+			{
+				if (g.load_ids.size() >= 2)
+				{
+					for (uint32_t lid : g.load_ids)
+						(void)0;
+				}
+			}
+			seg_groups.clear();
+		};
+		auto flush_groups_for_fn_var = [&](uint32_t fv_id) {
+			for (size_t gi = seg_groups.size(); gi > 0; gi--)
+			{
+				auto &g = seg_groups[gi - 1];
+				bool hits = false;
+				for (uint32_t d : g.fn_vars)
+				{
+					if (d == fv_id || d == UINT32_MAX)
+					{
+						hits = true;
+						break;
+					}
+				}
+				if (hits)
+				{
+					if (g.load_ids.size() >= 2)
+					{
+						for (uint32_t lid : g.load_ids)
+						(void)0;
+					}
+					seg_groups.erase(begin(seg_groups) + ptrdiff_t(gi - 1));
+				}
+			}
+		};
+
+		for (size_t op_i = 0; op_i < block.ops.size(); op_i++)
+		{
+			const auto &op_i_inst = block.ops[op_i];
+			auto opc = static_cast<Op>(op_i_inst.op);
+			const uint32_t *ops_i = stream(op_i_inst);
+
+			if (opc == OpStore && op_i_inst.length >= 2)
+			{
+				auto *fv = maybe_get<SPIRVariable>(ops_i[0]);
+				if (fv && fv->storage == StorageClassFunction && !fv->phi_variable && !fv->parameter &&
+				    !has_decoration(fv->self, DecorationBuiltIn) && !false &&
+				    !get_variable_data_type(*fv).pointer && !temporary_to_mirror_precision_alias.count(fv->self) &&
+				    ir.meta[fv->self].decoration.qualified_alias.empty())
+				{
+					flush_groups_for_fn_var(fv->self);
+				}
+				else
+				{
+					flush_all_groups();
+				}
+				continue;
+			}
+			if (opc == OpFunctionCall || opc == OpCopyMemory || opc == OpCopyMemorySized ||
+			    opc == OpControlBarrier || opc == OpMemoryBarrier ||
+			    opc == OpBeginInvocationInterlockEXT || opc == OpEndInvocationInterlockEXT ||
+			    opc == OpTraceRayKHR || opc == OpExecuteCallableKHR || opc == OpReportIntersectionKHR ||
+			    is_atomic_spirv_op(opc) ||
+			    (opc == OpExtInst && op_i_inst.length >= 5 &&
+			     get<SPIRExtension>(ops_i[2]).ext == SPIRExtension::GLSL &&
+			     (ops_i[3] == GLSLstd450Modf || ops_i[3] == GLSLstd450Frexp)))
+			{
+				flush_all_groups();
+				continue;
+			}
+
+			if (opc != OpLoad || op_i_inst.length < 3)
+				continue;
+			uint32_t rt = ops_i[0], lid = ops_i[1], ptr = ops_i[2];
+			uint32_t ma = (op_i_inst.length > 3) ? ops_i[3] : 0u;
+			if ((ma & MemoryAccessVolatileMask) || hoisted_temporaries.count(lid) ||
+			    forced_temporaries.count(lid) || false ||
+			    temporary_to_mirror_precision_alias.count(lid) ||
+			    temporary_to_mirror_precision_alias.count(ptr))
+				continue;
+			const auto &lt = get<SPIRType>(rt);
+			if (lt.pointer || !lt.array.empty() || type_is_opaque_value(lt) ||
+			    expression_is_non_value_type_array(rt, ptr))
+				continue;
+
+			// Walk pointer chain back to descriptor SPIRVariable
+			struct ChainStep
+			{
+				bool is_ptr_chain = false;
+				uint32_t ptr_type_id = 0;
+				SmallVector<uint32_t> indices;
+			};
+			SmallVector<ChainStep> chain_steps;
+			uint32_t cur = ptr;
+			const SPIRVariable *root_var = nullptr;
+			bool walk_ok = true;
+			for (uint32_t step = 0; step < 32; step++)
+			{
+				if (auto *v = maybe_get<SPIRVariable>(cur))
+				{
+					root_var = v;
+					break;
+				}
+				auto cit = func_chain_defs.find(cur);
+				if (cit == end(func_chain_defs))
+				{
+					walk_ok = false;
+					break;
+				}
+				const auto &cinst = *cit->second;
+				auto cop = static_cast<Op>(cinst.op);
+				const uint32_t *cops = stream(cinst);
+				if (cop == OpCopyObject && cinst.length >= 3)
+				{
+					cur = cops[2];
+					continue;
+				}
+				if ((cop == OpAccessChain || cop == OpInBoundsAccessChain || cop == OpPtrAccessChain ||
+				     cop == OpInBoundsPtrAccessChain) &&
+				    cinst.length >= 3)
+				{
+					ChainStep cs;
+					cs.is_ptr_chain = (cop == OpPtrAccessChain || cop == OpInBoundsPtrAccessChain);
+					uint32_t base_id = cops[2];
+					if (auto *bv = maybe_get<SPIRVariable>(base_id))
+					{
+						cs.ptr_type_id = bv->basetype;
+					}
+					else
+					{
+						auto btit = func_ssa_type_ids.find(base_id);
+						if (btit != end(func_ssa_type_ids))
+							cs.ptr_type_id = btit->second;
+						else if (auto *bex = maybe_get<SPIRExpression>(base_id))
+							cs.ptr_type_id = bex->expression_type;
+					}
+					for (uint32_t k = 3; k < cinst.length; k++)
+						cs.indices.push_back(cops[k]);
+					chain_steps.push_back(std::move(cs));
+					cur = base_id;
+					continue;
+				}
+				walk_ok = false;
+				break;
+			}
+			if (!walk_ok || !root_var || !false ||
+			    false ||
+			    has_decoration(ptr, DecorationVolatile) || has_decoration(ptr, DecorationCoherent) ||
+			    has_decoration(root_var->self, DecorationVolatile) ||
+			    has_decoration(root_var->self, DecorationCoherent))
+				continue;
+
+			const auto &root_dt = get_variable_data_type(*root_var);
+			if (lt.basetype == SPIRType::Struct)
+			{
+				if (can_partial_extract_struct_load(block, op_i, lid, root_var->self))
+					continue;
+				if (op_i + 1 < block.ops.size() && static_cast<Op>(block.ops[op_i + 1].op) == OpCopyLogical)
+					continue;
+				if (root_var->storage == StorageClassUniform && !has_decoration(root_dt.self, DecorationBufferBlock))
+					continue;
+				uint32_t sbytes = get_declared_struct_size_msl(lt);
+				if (true)
+					continue;
+			}
+
+			bool has_desc_arr = !root_dt.array.empty();
+			if (has_desc_arr && (root_dt.array.size() != 1 || chain_steps.empty()))
+				continue;
+
+			const SPIRType *walk_type = &root_dt;
+			uint32_t desc_idx_id = 0;
+			bool desc_idx_consumed = !has_desc_arr;
+			uint64_t const_delta = 0;
+			bool walk_row_major = false;
+			uint32_t walk_matrix_stride = 0;
+			uint32_t walk_array_stride = 0;
+			bool ends_at_vec_comp = false;
+			bool has_ptr_elem = false;
+			bool has_signed_ptr_off = false;
+			bool dyn_row_major_mat = false;
+			SmallVector<std::pair<uint32_t, uint32_t>> dyn_terms;
+			SmallVector<uint32_t> seg_fn_vars;
+			uint32_t total_dyn_count = 0;
+
+			for (size_t si = chain_steps.size(); si > 0 && walk_ok; si--)
+			{
+				const auto &cs = chain_steps[si - 1];
+				size_t idx_pos = 0;
+				if (!desc_idx_consumed)
+				{
+					if (cs.is_ptr_chain || cs.indices.empty())
+					{
+						walk_ok = false;
+						break;
+					}
+					desc_idx_id = cs.indices[0];
+					desc_idx_consumed = true;
+					walk_type = root_dt.parent_type ? &get<SPIRType>(root_dt.parent_type) : nullptr;
+					idx_pos = 1;
+				}
+				if (cs.is_ptr_chain && idx_pos < cs.indices.size())
+				{
+					has_ptr_elem = true;
+					uint32_t pstride = cs.ptr_type_id ? get_decoration(cs.ptr_type_id, DecorationArrayStride) : 0u;
+					if (pstride == 0)
+					{
+						walk_ok = false;
+						break;
+					}
+					uint32_t idx_id = cs.indices[idx_pos++];
+					total_dyn_count++;
+					auto *c0 = maybe_get<SPIRConstant>(idx_id);
+					if (c0 && !c0->specialization)
+					{
+						const auto &ct = get<SPIRType>(c0->constant_type);
+						if (is_signed_int_t(ct))
+						{
+							int64_t sv = (ct.width == 64) ? c0->scalar_i64() :
+							             (ct.width == 16) ? int64_t(c0->scalar_i16()) :
+							             (ct.width == 8)  ? int64_t(c0->scalar_i8())  : int64_t(c0->scalar_i32());
+							if (sv < 0)
+							{
+								has_signed_ptr_off = true;
+								walk_ok = false;
+								break;
+							}
+							if (uint64_t(sv) <= uint64_t(INT32_MAX) / uint64_t(pstride) &&
+							    const_delta + uint64_t(sv) * uint64_t(pstride) <= UINT32_MAX)
+							{
+								const_delta += uint64_t(sv) * uint64_t(pstride);
+							}
+							else
+							{
+								dyn_terms.emplace_back(idx_id, pstride);
+							}
+						}
+						else
+						{
+							uint64_t uv = (ct.width == 64) ? c0->scalar_u64() :
+							              (ct.width == 16) ? uint64_t(c0->scalar_u16()) :
+							              (ct.width == 8)  ? uint64_t(c0->scalar_u8())  : uint64_t(c0->scalar());
+							if (uv <= uint64_t(INT32_MAX) / uint64_t(pstride) &&
+							    const_delta + uv * uint64_t(pstride) <= UINT32_MAX)
+							{
+								const_delta += uv * uint64_t(pstride);
+							}
+							else
+							{
+								dyn_terms.emplace_back(idx_id, pstride);
+							}
+						}
+					}
+					else
+					{
+						const auto *it = resolve_scalar_int_t(idx_id);
+						uint64_t idx_max = 0;
+						if (it && is_signed_int_t(*it) && !false)
+						{
+							has_signed_ptr_off = true;
+							walk_ok = false;
+							break;
+						}
+						dyn_terms.emplace_back(idx_id, pstride);
+						collect_fn_var_deps(idx_id, seg_fn_vars);
+					}
+				}
+				for (; idx_pos < cs.indices.size() && walk_ok; idx_pos++)
+				{
+					if (!walk_type)
+					{
+						walk_ok = false;
+						break;
+					}
+					uint32_t idx_id = cs.indices[idx_pos];
+					auto *ic = maybe_get<SPIRConstant>(idx_id);
+					bool is_const = (ic && !ic->specialization);
+					if (!is_const)
+						total_dyn_count++;
+					ends_at_vec_comp = false;
+					if (is_array(*walk_type))
+					{
+						if (is_const)
+						{
+							const auto &ct = get<SPIRType>(ic->constant_type);
+							if (is_signed_int_t(ct))
+							{
+								int64_t sv = (ct.width == 64) ? ic->scalar_i64() :
+								             (ct.width == 16) ? int64_t(ic->scalar_i16()) :
+								             (ct.width == 8)  ? int64_t(ic->scalar_i8())  : int64_t(ic->scalar_i32());
+								if (sv < 0 || uint64_t(sv) > (walk_array_stride ? UINT32_MAX / walk_array_stride : UINT32_MAX) ||
+								    const_delta + uint64_t(sv) * uint64_t(walk_array_stride) > UINT32_MAX)
+								{
+									dyn_terms.emplace_back(idx_id, walk_array_stride);
+								}
+								else
+								{
+									const_delta += uint64_t(sv) * uint64_t(walk_array_stride);
+								}
+							}
+							else
+							{
+								uint64_t uv = (ct.width == 64) ? ic->scalar_u64() :
+								              (ct.width == 16) ? uint64_t(ic->scalar_u16()) :
+								              (ct.width == 8)  ? uint64_t(ic->scalar_u8())  : uint64_t(ic->scalar());
+								if (uv > (walk_array_stride ? UINT32_MAX / walk_array_stride : UINT32_MAX) ||
+								    const_delta + uv * uint64_t(walk_array_stride) > UINT32_MAX)
+								{
+									dyn_terms.emplace_back(idx_id, walk_array_stride);
+								}
+								else
+								{
+									const_delta += uv * uint64_t(walk_array_stride);
+								}
+							}
+						}
+						else
+						{
+							dyn_terms.emplace_back(idx_id, walk_array_stride);
+							collect_fn_var_deps(idx_id, seg_fn_vars);
+						}
+						uint32_t pt = walk_type->parent_type;
+						walk_type = pt ? &get<SPIRType>(pt) : nullptr;
+						if (walk_type && is_array(*walk_type))
+							walk_array_stride = get_decoration(pt, DecorationArrayStride);
+					}
+					else if (walk_type->basetype == SPIRType::Struct)
+					{
+						if (!is_const)
+						{
+							walk_ok = false;
+							break;
+						}
+						uint32_t mbr_idx = evaluate_constant_u32(idx_id);
+						if (mbr_idx < uint32_t(walk_type->member_type_index_redirection.size()))
+							mbr_idx = walk_type->member_type_index_redirection[mbr_idx];
+						if (mbr_idx >= walk_type->member_types.size())
+						{
+							walk_ok = false;
+							break;
+						}
+						uint32_t mbr_off = type_struct_member_offset(*walk_type, mbr_idx);
+						if (const_delta + mbr_off > UINT32_MAX)
+						{
+							dyn_terms.emplace_back(idx_id, 1u);
+						}
+						else
+						{
+							const_delta += mbr_off;
+						}
+						const auto &st = *walk_type;
+						walk_type = &get<SPIRType>(st.member_types[mbr_idx]);
+						if (!walk_type->pointer && walk_type->columns > 1)
+						{
+							walk_matrix_stride = type_struct_member_matrix_stride(st, mbr_idx);
+							walk_row_major = combined_decoration_for_member(st, mbr_idx).get(DecorationRowMajor);
+						}
+						else
+						{
+							walk_row_major = false;
+						}
+						if (is_array(*walk_type))
+							walk_array_stride = type_struct_member_array_stride(st, mbr_idx);
+					}
+					else if (!walk_type->pointer && walk_type->columns > 1)
+					{
+						uint32_t istride = walk_row_major ? (walk_type->width / 8) : walk_matrix_stride;
+						if (is_const)
+						{
+							uint32_t ci = evaluate_constant_u32(idx_id);
+							uint64_t prod = uint64_t(ci) * uint64_t(istride);
+							if (const_delta + prod > UINT32_MAX)
+								dyn_terms.emplace_back(idx_id, istride);
+							else
+								const_delta += prod;
+						}
+						else
+						{
+							if (walk_row_major)
+								dyn_row_major_mat = true;
+							dyn_terms.emplace_back(idx_id, istride);
+							collect_fn_var_deps(idx_id, seg_fn_vars);
+						}
+						walk_type = walk_type->parent_type ? &get<SPIRType>(walk_type->parent_type) : nullptr;
+					}
+					else if (!walk_type->pointer && walk_type->vecsize > 1)
+					{
+						ends_at_vec_comp = true;
+						uint32_t istride = walk_row_major ? walk_matrix_stride : (walk_type->width / 8);
+						if (is_const)
+						{
+							uint32_t ci = evaluate_constant_u32(idx_id);
+							uint64_t prod = uint64_t(ci) * uint64_t(istride);
+							if (const_delta + prod > UINT32_MAX)
+								dyn_terms.emplace_back(idx_id, istride);
+							else
+								const_delta += prod;
+						}
+						else
+						{
+							dyn_terms.emplace_back(idx_id, istride);
+							collect_fn_var_deps(idx_id, seg_fn_vars);
+						}
+						walk_type = walk_type->parent_type ? &get<SPIRType>(walk_type->parent_type) : nullptr;
+					}
+					else
+					{
+						walk_ok = false;
+					}
+				}
+			}
+			if (!walk_ok || has_signed_ptr_off || dyn_terms.empty() || total_dyn_count > 512u)
+				continue;
+
+			uint32_t load_bytes = 0;
+			if (lt.basetype == SPIRType::Struct)
+			{
+				load_bytes = get_declared_struct_size_msl(lt);
+			}
+			else if (lt.columns > 1)
+			{
+				if (walk_matrix_stride == 0 || walk_row_major)
+					continue;
+				load_bytes = (lt.columns - 1u) * walk_matrix_stride + lt.vecsize * (lt.width / 8u);
+			}
+			else if (lt.vecsize > 1 && walk_row_major)
+			{
+				if (!is_scalar(lt))
+					continue;
+				load_bytes = lt.width / 8u;
+			}
+			else
+			{
+				if (lt.width == 0 || (lt.width % 8u) != 0)
+					continue;
+				load_bytes = lt.vecsize * (lt.width / 8u);
+			}
+			if (load_bytes == 0 || load_bytes > 128u || const_delta + load_bytes > UINT32_MAX)
+				continue;
+
+			// Skip loads handled by pow2_elem
+			if (!has_ptr_elem && !ends_at_vec_comp && const_delta == 0 && dyn_terms.size() == 1 && !dyn_row_major_mat)
+			{
+				uint32_t d_id = dyn_terms[0].first;
+				uint32_t d_stride = dyn_terms[0].second;
+				if (!maybe_get<SPIRConstant>(d_id) && d_stride == load_bytes && d_stride >= 1 && d_stride <= 128 &&
+				    (d_stride & (d_stride - 1u)) == 0u)
+				{
+					const auto *dit = resolve_scalar_int_t(d_id);
+					uint64_t idx_max = 0;
+					if (dit && dit->width <= 32 &&
+					    (!is_signed_int_t(*dit) ||
+					     (false && idx_max <= UINT32_MAX)))
+						continue;
+				}
+			}
+
+			if (desc_idx_id != 0)
+				collect_fn_var_deps(desc_idx_id, seg_fn_vars);
+
+			SegGroup *grp = nullptr;
+			for (auto &g : seg_groups)
+			{
+				if (g.var_id == root_var->self && g.desc_idx_id == desc_idx_id &&
+				    g.dyn_terms.size() == dyn_terms.size() &&
+				    std::equal(begin(g.dyn_terms), end(g.dyn_terms), begin(dyn_terms)))
+				{
+					grp = &g;
+					break;
+				}
+			}
+			if (!grp)
+			{
+				seg_groups.emplace_back();
+				grp = &seg_groups.back();
+				grp->var_id = root_var->self;
+				grp->desc_idx_id = desc_idx_id;
+				grp->dyn_terms = std::move(dyn_terms);
+			}
+			for (uint32_t fv_id : seg_fn_vars)
+			{
+				if (std::find(begin(grp->fn_vars), end(grp->fn_vars), fv_id) == end(grp->fn_vars))
+					grp->fn_vars.push_back(fv_id);
+			}
+
+			if (load_bytes <= 64 && false)
+			{
+				uint32_t ptr_vecsize = 1;
+				if (auto *pe = maybe_get<SPIRExpression>(ptr))
+				{
+					ptr_vecsize = get<SPIRType>(pe->expression_type).vecsize;
+				}
+				else
+				{
+					auto ptit = func_ssa_type_ids.find(ptr);
+					if (ptit != end(func_ssa_type_ids))
+						ptr_vecsize = get<SPIRType>(ptit->second).vecsize;
+				}
+				SegGroup::ImmutSig sig;
+				sig.delta = const_delta;
+				sig.rt = rt;
+				sig.expr_vecsize = ptr_vecsize;
+				sig.is_packed = has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypePacked);
+				sig.is_remapped = has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypeID);
+				sig.untranspose_here = walk_row_major && !is_matrix(lt);
+				sig.relaxed = has_decoration(ptr, DecorationRelaxedPrecision) ||
+				              has_decoration(lid, DecorationRelaxedPrecision);
+				if (std::find(begin(grp->seen_immut), end(grp->seen_immut), sig) != end(grp->seen_immut))
+					continue;
+				grp->seen_immut.push_back(sig);
+			}
+			grp->load_ids.push_back(lid);
+		}
+		flush_all_groups();
+	}
+
+	current_emitting_block = &block;
+	emit_block_phi_precision_copies(block);
+	for (size_t i = 0; i < block.ops.size(); i++)
+	{
+		if (size_t end_i = try_emit_inout_copy_elision(block, i))
+		{
+			i = end_i;
+			continue;
+		}
+		if (size_t end_i = try_emit_readonly_array_arg_copy_elision(block, i))
+		{
+			i = end_i;
+			continue;
+		}
+		if (size_t end_i = try_emit_struct_copy_fusion(block, i))
+		{
+			i = end_i;
+			continue;
+		}
+		const auto &op_i = block.ops[i];
+		if (static_cast<Op>(op_i.op) == OpLoad && op_i.length >= 3 && false)
+		{
+			const auto *ops_i = stream(op_i);
+			uint32_t rt = ops_i[0], lid = ops_i[1], ptr = ops_i[2];
+			uint32_t ma = (op_i.length > 3) ? ops_i[3] : 0;
+			const auto &st = get<SPIRType>(rt);
+			uint32_t pbytes = 0;
+		}
+		if (size_t end_i = try_emit_vec3_scalar_load_pair(block, i))
+		{
+			i = end_i;
+			continue;
+		}
+		if (size_t end_i = 0)
+		{
+			i = end_i;
+			continue;
+		}
+		if (size_t end_i = 0)
+		{
+			i = end_i;
+			continue;
+		}
+		if (size_t end_i = try_emit_vec3_scalar_store_pair(block, i))
+		{
+			i = end_i;
+			continue;
+		}
+		emit_block_instruction_with_precision(block.ops[i]);
+	}
+	if (is_mesh_shader() && !mesh_direct_plan.diamond_headers.empty())
+		emit_direct_mesh_diamond_header_hoists(block.self);
+	current_emitting_block = nullptr;
 }
 
 static bool is_vector_16b_elem_type(const SPIRType &t)
@@ -30848,6 +32434,121 @@ bool CompilerMSL::can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIR
 const SPIRVariable *CompilerMSL::maybe_get_backing_variable_const(uint32_t chain) const
 {
 	return const_cast<CompilerMSL *>(this)->maybe_get_backing_variable(chain);
+}
+
+void CompilerMSL::collect_static_root_vars(uint32_t id,
+                                             const std::unordered_map<uint32_t, const Instruction *> &defs,
+                                             SmallVector<uint32_t> &out_vars, bool &out_unresolved,
+                                             const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs) const
+{
+	std::unordered_set<uint32_t> visited;
+	SmallVector<uint32_t> work;
+	work.push_back(id);
+	while (!work.empty())
+	{
+		uint32_t cur = work.back();
+		work.pop_back();
+		if (cur == 0)
+		{
+			out_unresolved = true;
+			continue;
+		}
+		if (!visited.insert(cur).second)
+			continue;
+		if (visited.size() > 128)
+		{
+			out_unresolved = true;
+			return;
+		}
+		if (auto *bv = maybe_get_backing_variable_const(cur))
+		{
+			if (bv->phi_variable)
+			{
+				if (cur == uint32_t(bv->self))
+				{
+					if (phi_defs)
+					{
+						auto pit = phi_defs->find(cur);
+						if (pit != end(*phi_defs) && !pit->second.empty())
+						{
+							for (uint32_t inc : pit->second)
+								work.push_back(inc);
+						}
+						else
+							out_unresolved = true;
+					}
+					else
+					{
+						out_unresolved = true;
+					}
+					continue;
+				}
+				// Otherwise cur is a derived expression/chain pointing to phi bv; fall through to defs.
+			}
+			else if (bv->parameter && is_pointer(get<SPIRType>(bv->basetype)))
+			{
+				if (cur == uint32_t(bv->self))
+				{
+					out_unresolved = true;
+					continue;
+				}
+				// Otherwise cur is a derived expression/chain off param bv; fall through to defs.
+			}
+			else
+			{
+				if (std::find(begin(out_vars), end(out_vars), bv->self) == end(out_vars))
+					out_vars.push_back(bv->self);
+				continue;
+			}
+		}
+		auto def_it = defs.find(cur);
+		if (def_it == end(defs))
+		{
+			out_unresolved = true;
+			continue;
+		}
+		const Instruction &inst = *def_it->second;
+		const auto *ops = stream(inst);
+		auto opc = static_cast<Op>(inst.op);
+		switch (opc)
+		{
+		case OpAccessChain:
+		case OpInBoundsAccessChain:
+		case OpPtrAccessChain:
+		case OpInBoundsPtrAccessChain:
+		case OpCopyObject:
+		case OpBitcast:
+		case OpConvertUToPtr:
+			if (inst.length >= 3)
+				work.push_back(ops[2]);
+			else
+				out_unresolved = true;
+			break;
+		case OpUntypedAccessChainKHR:
+		case OpUntypedInBoundsAccessChainKHR:
+			if (inst.length >= 4)
+				work.push_back(ops[3]);
+			else
+				out_unresolved = true;
+			break;
+		case OpSelect:
+			if (inst.length >= 5)
+			{
+				work.push_back(ops[3]);
+				work.push_back(ops[4]);
+			}
+			else
+				out_unresolved = true;
+			break;
+		case OpPhi:
+			for (uint32_t a = 2; a < inst.length; a += 2)
+				work.push_back(ops[a]);
+			break;
+		default:
+			out_unresolved = true;
+			break;
+		}
+	}
 }
 // Checks whether the type is a Block all of whose members have DecorationPatch.
 bool CompilerMSL::is_patch_block(const SPIRType &type)
@@ -42178,7 +43879,7 @@ void CompilerMSL::analyze_def_before_use()
 				continue;
 			if (arr_type.array.empty() || arr_type.array_size_literal.size() != arr_type.array.size())
 				continue;
-			if (!type_can_zero_initialize(arr_type))
+			if (!type_can_zero_initialize(arr_type) || type_contains_non_literal_array_size(arr_type))
 				continue;
 
 			bool all_literal_nonzero = true;

@@ -409,7 +409,7 @@ protected:
 	// TODO remove this function when all subgroup ops are supported (or make it always return true)
 	static bool is_supported_subgroup_op_in_opengl(Op op, const uint32_t *ops);
 
-	void reset(uint32_t iteration_count);
+	virtual void reset(uint32_t iteration_count);
 	void emit_function(SPIRFunction &func, const Bitset &return_flags);
 
 	bool has_extension(const std::string &ext) const;
@@ -527,6 +527,9 @@ protected:
 
 	void emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id, uint32_t rhs_id, uint32_t rhs_type_id,
 	                            SmallVector<uint32_t> chain);
+	void emit_copy_logical_type_filtered(uint32_t lhs_id, uint32_t lhs_type_id, uint32_t rhs_id, uint32_t rhs_type_id,
+	                                     SmallVector<uint32_t> chain,
+	                                     const std::unordered_set<uint32_t> *top_members);
 	void emit_copy_logical_subchain(uint32_t lhs_id, uint32_t lhs_type_id, SmallVector<uint32_t> lhs_chain,
 	                                uint32_t rhs_id, uint32_t rhs_type_id, SmallVector<uint32_t> rhs_chain,
 	                                const std::unordered_set<uint32_t> *top_members = nullptr);

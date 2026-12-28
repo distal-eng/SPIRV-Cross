@@ -940,6 +940,8 @@ protected:
 	                  uint32_t count) override;
 	void emit_spv_amd_shader_trinary_minmax_op(uint32_t result_type, uint32_t result_id, uint32_t op,
 	                                           const uint32_t *args, uint32_t count) override;
+	void reset(uint32_t iteration_count) override;
+	void emit_block_instructions(SPIRBlock &block) override;
 	void emit_header() override;
 	void emit_function_prototype(SPIRFunction &func, const Bitset &return_flags) override;
 	void emit_sampled_image_op(uint32_t result_type, uint32_t result_id, uint32_t image_id, uint32_t samp_id) override;
@@ -1818,6 +1820,7 @@ protected:
 	void collect_static_root_vars(uint32_t id, const std::unordered_map<uint32_t, const Instruction *> &defs,
 	                              SmallVector<uint32_t> &out_vars, bool &out_unresolved,
 	                              const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs = nullptr) const;
+	std::unordered_set<uint32_t> batch_owned_forced_temporaries;
 	bool is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const;
 	std::vector<uint32_t> rt_mutable_load_dependees;
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
@@ -1945,6 +1948,11 @@ protected:
 	void analyze_function_fusions(const SPIRFunction &func);
 	bool sroa_vec3_array_needs_typed_zero_init(const SPIRVariable &var) const;
 	std::string sroa_vec3_typed_zero_init_expression(const SPIRType &type);
+	size_t try_emit_struct_copy_fusion(SPIRBlock &block, size_t idx);
+	bool can_partial_extract_struct_load(const SPIRBlock &block, size_t load_idx, uint32_t load_id,
+	                                     uint32_t bound_var_id) const;
+	size_t try_emit_inout_copy_elision(SPIRBlock &block, size_t idx);
+	size_t try_emit_readonly_array_arg_copy_elision(SPIRBlock &block, size_t idx);
 	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
 	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
