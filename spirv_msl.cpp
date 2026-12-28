@@ -33,6 +33,10 @@ using namespace SPIRV_CROSS_SPV_HEADER_NAMESPACE;
 using namespace SPIRV_CROSS_NAMESPACE;
 using namespace std;
 
+// Out-of-line definition: the build may target pre-C++17, where constexpr static
+// data members are not implicitly inline and join() ODR-uses this by reference.
+constexpr uint32_t CompilerMSL::kMaxXfbBuffers;
+
 static const uint32_t k_unknown_location = ~0u;
 static const uint32_t k_unknown_component = ~0u;
 static const char *force_inline = "static inline __attribute__((always_inline))";
@@ -1914,6 +1918,19 @@ void CompilerMSL::emit_entry_point_declarations()
 string CompilerMSL::compile()
 {
 
+	// Transform-feedback capture is only defined for the vertex-as-compute
+	// capture path in tier A (last pre-raster stage = vertex; the record index doubles as
+	// the xfb vertex index). Anything else is a structured reject, never silent garbage.
+	if (msl_options.capture_xfb_outputs)
+	{
+		if (get_execution_model() != ExecutionModelVertex)
+			SPIRV_CROSS_THROW("Transform-feedback capture (capture_xfb_outputs) is only supported for "
+			                  "vertex shaders (geometry-shader streams are not yet supported on this path).");
+		if (!msl_options.capture_output_to_buffer)
+			SPIRV_CROSS_THROW("Transform-feedback capture (capture_xfb_outputs) requires "
+			                  "capture_output_to_buffer (vertex-as-compute), which defines the capture order.");
+	}
+
 	// fp64 demotion runs before any analysis or name fixup so every later
 	// pass sees only 32-bit floats. Gated on the Float64 capability: a valid module
 	// that never declares it cannot contain a double, and the audit walk isn't free.
@@ -1985,7 +2002,7 @@ string CompilerMSL::compile()
 	backend.supports_spec_constant_array_size = false;
 	backend.can_declare_opaque_call_temporaries = msl_options.supports_msl_version(2, 0);
 
-	if (msl_options.capture_output_to_buffer &&
+	if (msl_options.capture_output_to_buffer && !msl_options.capture_xfb_outputs &&
 	    msl_options.cull_clip_saturate_first != 0xFFFFFFFFu)
 		SPIRV_CROSS_THROW("MSL: --msl-cull-clip-saturate cannot be combined with --msl-capture-output "
 		                  "(without --msl-capture-xfb): non-XFB buffer-capture stages do not feed "
@@ -2102,6 +2119,7 @@ string CompilerMSL::compile()
 	// Create structs to hold input, output and uniform variables.
 	// Do output first to ensure out. is declared at top of entry function.
 	qual_pos_var_name = "";
+	xfb_capture_entries.clear();
 	per_vertex_inputs.clear();
 	lazy_per_vertex_inputs.clear();
 	per_vertex_leaf_members.clear();
@@ -4092,6 +4110,19 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 	// Check if we need to pad fragment output to match a certain number of components.
 	if (location_meta)
 	{
+		// A per-component-split output captures from the shader's own
+		// (early-declared) local variable — the shared m_location_N member is only
+		// swizzle-written by the copy-out hooks, but the local holds the final value at
+		// every real return. The xfb Offset decoration names the byte position directly,
+		// so the Component decoration needs no capture-side offset math. Unsupported
+		// standalone shapes (arrays/structs) still reject inside collect_xfb_capture —
+		// the id must come from the pointee chain, NOT type.self (self resolves through
+		// arrays to the base type and would sneak an array past the reject as a scalar).
+		uint32_t xfb_type_id = get_pointee_type_id(var.basetype);
+		if (meta.strip_array && is_array(get<SPIRType>(xfb_type_id)))
+			xfb_type_id = get<SPIRType>(xfb_type_id).parent_type;
+		collect_xfb_capture(var, 0, -1, xfb_type_id, to_name(var.self));
+
 		bool pad_fragment_output = has_decoration(var.self, DecorationLocation) &&
 		                           msl_options.pad_fragment_output_components &&
 		                           get_entry_point().model == ExecutionModelFragment && storage == StorageClassOutput;
@@ -4173,6 +4204,454 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 		return false;
 }
 
+// Record one transform-feedback capture for an xfb-decorated stage output.
+// block_mbr_idx is the member index within an output block, or -1 for a standalone variable.
+// Decoration placement: standalone variables carry XfbBuffer/XfbStride/Offset themselves;
+// block members carry Offset (and possibly XfbBuffer/XfbStride) on the member, with the
+// variable-level XfbBuffer/XfbStride as the fallback (glslang emits both forms; DXVK emits
+// standalone variables). Unsupported shapes throw — a silently dropped capture is garbage.
+// A matrix output is ONE entry carrying the matrix type; the emitter stores it column-major,
+// each column at Offset + col*MatrixStride. glslang omits MatrixStride on xfb output blocks,
+// where the XFB capture rules pack columns tightly — the column's vecsize*4.
+// An INSTANCED block (Block b[N]) carries XfbBuffer/XfbStride on the variable and Offsets on
+// the base struct's members; per the GLSL xfb rules instance i captures to buffer base+i at
+// the same offsets — the instanced branch below re-enters per (instance, member) with
+// xfb_buffer_offset = i, so every member-shape rule above applies unchanged.
+void CompilerMSL::collect_xfb_capture(const SPIRVariable &var, uint32_t block_type_id, int32_t block_mbr_idx,
+                                      uint32_t type_id, const string &qual_var_name, uint32_t xfb_buffer_offset)
+{
+	if (!msl_options.capture_xfb_outputs || var.storage != StorageClassOutput)
+		return;
+
+	uint32_t xfb_buffer, xfb_stride, offset;
+	if (block_mbr_idx < 0)
+	{
+		if (!has_decoration(var.self, DecorationXfbBuffer))
+			return;
+		if (!has_decoration(var.self, DecorationOffset))
+		{
+			auto &atype = get<SPIRType>(type_id);
+			if (atype.array.empty() || atype.basetype != SPIRType::Struct ||
+			    !has_decoration(atype.self, DecorationBlock) || !has_decoration(var.self, DecorationXfbStride))
+				return; // XfbBuffer without Offset on a non-instanced shape: legal not-captured
+			if (atype.array.size() != 1 || !atype.array_size_literal.back() || atype.array.back() == 0)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported instanced-block array shape for '",
+				                       qual_var_name, "'."));
+			uint32_t instances = atype.array.back();
+			auto &stype = get<SPIRType>(atype.parent_type);
+			for (uint32_t inst = 0; inst < instances; inst++)
+				for (uint32_t m = 0; m < uint32_t(stype.member_types.size()); m++)
+					collect_xfb_capture(var, stype.self, int32_t(m), stype.member_types[m],
+					                    join(qual_var_name, "[", inst, "].", to_member_name(stype, m)), inst);
+			return;
+		}
+		xfb_buffer = get_decoration(var.self, DecorationXfbBuffer);
+		xfb_stride = get_decoration(var.self, DecorationXfbStride);
+		offset = get_decoration(var.self, DecorationOffset);
+	}
+	else
+	{
+		uint32_t bt = block_type_id;
+		uint32_t mbr = uint32_t(block_mbr_idx);
+		// Cull-distance and transform-feedback interaction: after a cull->clip merge (saturate options set), the
+		// block's ClipDistance member holds clip values in [0, first) and CULL values in
+		// [first, end) — its xfb capture must SPLIT to the two members' original Offsets, and
+		// the dead CullDistance member (declared, never written post-merge) must not capture.
+		if (msl_options.cull_clip_saturate_first != 0xFFFFFFFFu &&
+		    has_member_decoration(bt, mbr, DecorationBuiltIn))
+		{
+			uint32_t bi = get_member_decoration(bt, mbr, DecorationBuiltIn);
+			if (bi == BuiltInCullDistance)
+				return; // its bytes are captured through the merged clip split below
+			if (bi == BuiltInClipDistance &&
+			    collect_merged_clip_xfb_capture(var, bt, mbr, type_id, qual_var_name))
+				return;
+			// A merge-shaped range with no cull sibling in THIS block means the range came
+			// from another variable's plan — fall through to the plain capture.
+		}
+		bool mbr_buf = has_member_decoration(bt, mbr, DecorationXfbBuffer);
+		if (!has_member_decoration(bt, mbr, DecorationOffset) ||
+		    !(mbr_buf || has_decoration(var.self, DecorationXfbBuffer)))
+			return;
+		xfb_buffer = mbr_buf ? get_member_decoration(bt, mbr, DecorationXfbBuffer) :
+		                       get_decoration(var.self, DecorationXfbBuffer);
+		xfb_stride = has_member_decoration(bt, mbr, DecorationXfbStride) ?
+		                 get_member_decoration(bt, mbr, DecorationXfbStride) :
+		                 get_decoration(var.self, DecorationXfbStride);
+		offset = get_member_decoration(bt, mbr, DecorationOffset);
+		// Instanced block: instance i's members land in buffer base+i. The sum is checked in
+		// 64-bit — a hostile XfbBuffer near UINT32_MAX must reject, not wrap past the range
+		// check into a wrong buffer.
+		if (uint64_t(xfb_buffer) + xfb_buffer_offset >= kMaxXfbBuffers)
+			SPIRV_CROSS_THROW(join("Transform-feedback capture: XfbBuffer ", xfb_buffer, " out of range for output '",
+			                       qual_var_name, "' (maxTransformFeedbackBuffers = ", kMaxXfbBuffers, ")."));
+		xfb_buffer += xfb_buffer_offset;
+	}
+
+	auto &type = get<SPIRType>(type_id);
+	// A struct-shaped capture (struct member of an xfb block, possibly arrayed) recurses through
+	// xfb_capture_tight_span below — members pack tightly one level down (glslang emits no inner
+	// layout decorations; measured on the CTS fuzz nested-struct shapes).
+	bool is_struct_capture = type.basetype == SPIRType::Struct && block_mbr_idx >= 0;
+	if (!is_struct_capture && (type.width != 32 ||
+	    !(type.basetype == SPIRType::Float || type.basetype == SPIRType::Int || type.basetype == SPIRType::UInt)))
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported type for xfb-decorated output '",
+		                       qual_var_name, "' (supports 32-bit scalar/vector/matrix/array/struct outputs)."));
+	if ((!type.array.empty() || type.basetype == SPIRType::Struct) && block_mbr_idx < 0)
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported type for xfb-decorated output '",
+		                       qual_var_name, "' (standalone array/struct outputs are not captured)."));
+	if (xfb_buffer >= kMaxXfbBuffers)
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: XfbBuffer ", xfb_buffer, " out of range for output '",
+		                       qual_var_name, "' (maxTransformFeedbackBuffers = ", kMaxXfbBuffers, ")."));
+	// Matrix output: stored column-major by the emitter at col*MatrixStride steps. The stride
+	// comes from the member decoration when present (SPIR-V only allows it there); otherwise
+	// the XFB rules' tight packing — the column's vecsize*4 — applies.
+	uint32_t matrix_stride = 0;
+	if (type.columns > 1)
+	{
+		if (block_mbr_idx >= 0)
+		{
+			uint32_t bt = block_type_id;
+			uint32_t mbr = uint32_t(block_mbr_idx);
+			if (has_member_decoration(bt, mbr, DecorationRowMajor))
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: row-major matrix output '", qual_var_name,
+				                       "' is not supported (captures are column-major)."));
+			if (has_member_decoration(bt, mbr, DecorationMatrixStride))
+				matrix_stride = get_member_decoration(bt, mbr, DecorationMatrixStride);
+		}
+		if (!matrix_stride)
+			matrix_stride = type.vecsize * 4;
+		if ((matrix_stride & 3u) || matrix_stride < type.vecsize * 4)
+			SPIRV_CROSS_THROW(join("Transform-feedback capture: invalid MatrixStride (", matrix_stride,
+			                       ") for output '", qual_var_name, "'."));
+	}
+	// The offset/extent check runs in 64-bit: a summed uint32 check can wrap for a hostile decoration.
+	uint64_t extent = is_struct_capture && type.array.empty() ?
+	                      xfb_capture_tight_span(type_id, qual_var_name) :
+	                      uint64_t(type.columns - 1) * matrix_stride + type.vecsize * 4;
+	// (Block-member) array output: elements are captured TIGHTLY — the fuzz shapes carry no
+	// stride decorations, and the XFB rules pack element runs back to back. A decorated
+	// ArrayStride (or a padded MatrixStride inside an array) that disagrees with the tight
+	// span is a structured reject, never a silently mislaid capture.
+	if (!type.array.empty())
+	{
+		if (type.columns > 1 && matrix_stride != type.vecsize * 4)
+			SPIRV_CROSS_THROW(join("Transform-feedback capture: non-tight MatrixStride inside an array output '",
+			                       qual_var_name, "' is not supported."));
+		// Level ids come from the type_id/parent_type chain, NOT SPIRType::self — self resolves
+		// down to the non-array base type, which never carries the ArrayStride decoration.
+		SmallVector<std::pair<uint32_t, uint32_t>> levels; // (array type id, literal dim), outermost first
+		uint32_t level_id = type_id;
+		const SPIRType *t = &type;
+		while (!t->array.empty())
+		{
+			if (!t->array_size_literal.back() || t->array.back() == 0)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: non-literal or zero array size for output '",
+				                       qual_var_name, "'."));
+			levels.push_back({ level_id, t->array.back() });
+			level_id = t->parent_type;
+			t = &get<SPIRType>(level_id);
+		}
+		uint64_t span = is_struct_capture ? xfb_capture_tight_span(level_id, qual_var_name) :
+		                                    uint64_t(type.columns) * type.vecsize * 4;
+		for (size_t li = levels.size(); li > 0; li--) // innermost level first
+		{
+			auto &lvl = levels[li - 1];
+			if (has_decoration(lvl.first, DecorationArrayStride) &&
+			    get_decoration(lvl.first, DecorationArrayStride) != span)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: non-tight ArrayStride for array output '",
+				                       qual_var_name, "' is not supported."));
+			span *= lvl.second;
+		}
+		extent = span;
+	}
+	if (xfb_stride == 0 || (xfb_stride & 3u) || (offset & 3u) ||
+	    uint64_t(offset) + extent > uint64_t(xfb_stride))
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: invalid XfbStride/Offset (", xfb_stride, "/", offset,
+		                       ") for output '", qual_var_name, "'."));
+	for (auto &e : xfb_capture_entries)
+		if (e.xfb_buffer == xfb_buffer && e.xfb_stride != xfb_stride)
+			SPIRV_CROSS_THROW(join("Transform-feedback capture: inconsistent XfbStride for XfbBuffer ", xfb_buffer, "."));
+
+	xfb_capture_entries.push_back({ qual_var_name, type_id, xfb_buffer, xfb_stride, offset, matrix_stride });
+}
+
+// Validate a struct-shaped xfb capture and return its tight byte span.
+// XFB packing is tight recursively — glslang emits no layout decorations below the block
+// member (no inner Offset/MatrixStride/ArrayStride; measured on the CTS fuzz nested-struct
+// shapes). A decoration that is present and disagrees with tight packing is a structured
+// reject, never a silently mislaid capture; inner xfb decorations (Offset/XfbBuffer/
+// XfbStride/Stream on a nested struct's members) are an unclassified layout and reject too.
+uint64_t CompilerMSL::xfb_capture_tight_span(uint32_t type_id, const string &qual_var_name)
+{
+	auto &type = get<SPIRType>(type_id);
+	if (!type.array.empty())
+	{
+		// Level ids come from the type_id/parent_type chain, NOT SPIRType::self (self resolves
+		// down to the non-array base type, which never carries ArrayStride).
+		SmallVector<std::pair<uint32_t, uint32_t>> levels; // (array type id, literal dim), outermost first
+		uint32_t level_id = type_id;
+		const SPIRType *t = &type;
+		while (!t->array.empty())
+		{
+			if (!t->array_size_literal.back() || t->array.back() == 0)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: non-literal or zero array size for output '",
+				                       qual_var_name, "'."));
+			levels.push_back({ level_id, t->array.back() });
+			level_id = t->parent_type;
+			t = &get<SPIRType>(level_id);
+		}
+		uint64_t span = xfb_capture_tight_span(level_id, qual_var_name);
+		for (size_t li = levels.size(); li > 0; li--) // innermost level first
+		{
+			auto &lvl = levels[li - 1];
+			if (has_decoration(lvl.first, DecorationArrayStride) &&
+			    get_decoration(lvl.first, DecorationArrayStride) != span)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: non-tight ArrayStride for array output '",
+				                       qual_var_name, "' is not supported."));
+			span *= lvl.second;
+		}
+		return span;
+	}
+	if (type.basetype == SPIRType::Struct)
+	{
+		uint64_t span = 0;
+		for (uint32_t m = 0; m < uint32_t(type.member_types.size()); m++)
+		{
+			if (has_member_decoration(type_id, m, DecorationOffset) ||
+			    has_member_decoration(type_id, m, DecorationXfbBuffer) ||
+			    has_member_decoration(type_id, m, DecorationXfbStride) ||
+			    has_member_decoration(type_id, m, DecorationStream))
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: explicit xfb decorations inside a nested "
+				                       "struct capture are not supported for output '", qual_var_name, "'."));
+			if (has_member_decoration(type_id, m, DecorationRowMajor))
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: row-major matrix output '", qual_var_name,
+				                       "' is not supported (captures are column-major)."));
+			if (has_member_decoration(type_id, m, DecorationMatrixStride))
+			{
+				// The decoration sits on the struct member owning the (possibly arrayed) matrix;
+				// it must match the tight column span or the tight walk below would mislay columns.
+				const SPIRType *core = &get<SPIRType>(type.member_types[m]);
+				while (!core->array.empty())
+					core = &get<SPIRType>(core->parent_type);
+				if (core->columns <= 1 ||
+				    get_member_decoration(type_id, m, DecorationMatrixStride) != core->vecsize * 4)
+					SPIRV_CROSS_THROW(join("Transform-feedback capture: non-tight MatrixStride inside a nested "
+					                       "struct capture is not supported for output '", qual_var_name, "'."));
+			}
+			span += xfb_capture_tight_span(type.member_types[m], qual_var_name);
+		}
+		return span;
+	}
+	if (type.width != 32 ||
+	    !(type.basetype == SPIRType::Float || type.basetype == SPIRType::Int || type.basetype == SPIRType::UInt))
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported type for xfb-decorated output '",
+		                       qual_var_name, "' (supports 32-bit scalar/vector/matrix/array/struct outputs)."));
+	return uint64_t(type.columns) * type.vecsize * 4;
+}
+
+// xfb capture of a cull->clip MERGED ClipDistance block member. The merged
+// array holds clip values in [0, first) and cull values in [first, end) (the saturate
+// options), while the app's xfb layout decorated the ORIGINAL members: clip at its own
+// Offset, cull at the (now dead) CullDistance sibling's Offset. Capture element-wise at the
+// original offsets; a side missing its Offset decoration is simply not captured. The capture
+// stores run BEFORE the end-of-main saturation hook (both fixup_hooks_out, capture pushed
+// first), so raw values land in the xfb buffers.
+bool CompilerMSL::collect_merged_clip_xfb_capture(const SPIRVariable &var, uint32_t block_type_id,
+                                                  uint32_t block_mbr_idx, uint32_t type_id,
+                                                  const string &qual_var_name)
+{
+	uint32_t bt = block_type_id;
+	uint32_t clip_off = has_member_decoration(bt, block_mbr_idx, DecorationOffset) ?
+	                        get_member_decoration(bt, block_mbr_idx, DecorationOffset) : 0xFFFFFFFFu;
+	// The dead CullDistance sibling carries the cull values' original xfb Offset. Three shapes:
+	// MERGE (sibling exists, has Offset -> tail captures there; no Offset -> tail uncaptured),
+	// FLIP (no sibling at all: this member IS the old cull member, tail captures contiguously
+	// at its own Offset), REDIRECT (sibling exists; same rules as MERGE with first == 0).
+	bool has_cull_sibling = false;
+	uint32_t cull_off = 0xFFFFFFFFu;
+	auto &btype = get<SPIRType>(bt);
+	for (uint32_t m = 0; m < uint32_t(btype.member_types.size()); m++)
+		if (has_member_decoration(bt, m, DecorationBuiltIn) &&
+		    get_member_decoration(bt, m, DecorationBuiltIn) == BuiltInCullDistance)
+		{
+			has_cull_sibling = true;
+			if (has_member_decoration(bt, m, DecorationOffset))
+				cull_off = get_member_decoration(bt, m, DecorationOffset);
+		}
+	// A merge-shaped range (first != 0) without a cull sibling in THIS block means the
+	// saturate range came from another variable's plan — not handled here.
+	if (!has_cull_sibling && msl_options.cull_clip_saturate_first != 0)
+		return false;
+	if (clip_off == 0xFFFFFFFFu && cull_off == 0xFFFFFFFFu)
+		return true; // neither side captured
+	bool mbr_buf = has_member_decoration(bt, block_mbr_idx, DecorationXfbBuffer);
+	if (!(mbr_buf || has_decoration(var.self, DecorationXfbBuffer)))
+		return true;
+	uint32_t xfb_buffer = mbr_buf ? get_member_decoration(bt, block_mbr_idx, DecorationXfbBuffer) :
+	                                get_decoration(var.self, DecorationXfbBuffer);
+	uint32_t xfb_stride = has_member_decoration(bt, block_mbr_idx, DecorationXfbStride) ?
+	                          get_member_decoration(bt, block_mbr_idx, DecorationXfbStride) :
+	                          get_decoration(var.self, DecorationXfbStride);
+	if (xfb_buffer >= kMaxXfbBuffers)
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: XfbBuffer ", xfb_buffer, " out of range for output '",
+		                       qual_var_name, "' (maxTransformFeedbackBuffers = ", kMaxXfbBuffers, ")."));
+	auto &atype = get<SPIRType>(type_id);
+	if (atype.basetype != SPIRType::Float || atype.columns > 1 || atype.vecsize > 1 ||
+	    atype.array.size() != 1 || !atype.array_size_literal.back())
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported merged ClipDistance shape for output '",
+		                       qual_var_name, "'."));
+	uint32_t len = atype.array.back();
+	uint32_t first = std::min(msl_options.cull_clip_saturate_first, len);
+	uint32_t end = std::min(msl_options.cull_clip_saturate_end, len);
+	uint32_t elem_tid = atype.parent_type;
+	auto add_elem = [&](uint32_t k, uint32_t off) {
+		if (xfb_stride == 0 || (xfb_stride & 3u) || (off & 3u) || uint64_t(off) + 4 > uint64_t(xfb_stride))
+			SPIRV_CROSS_THROW(join("Transform-feedback capture: invalid XfbStride/Offset (", xfb_stride, "/", off,
+			                       ") for output '", qual_var_name, "'."));
+		for (auto &e : xfb_capture_entries)
+			if (e.xfb_buffer == xfb_buffer && e.xfb_stride != xfb_stride)
+				SPIRV_CROSS_THROW(join("Transform-feedback capture: inconsistent XfbStride for XfbBuffer ", xfb_buffer, "."));
+		xfb_capture_entries.push_back({ join(qual_var_name, "[", k, "]"), elem_tid, xfb_buffer, xfb_stride, off, 0 });
+	};
+	if (clip_off != 0xFFFFFFFFu)
+		for (uint32_t k = 0; k < first; k++)
+			add_elem(k, clip_off + k * 4);
+	if (cull_off != 0xFFFFFFFFu)
+	{
+		for (uint32_t k = first; k < end; k++)
+			add_elem(k, cull_off + (k - first) * 4);
+	}
+	else if (!has_cull_sibling && clip_off != 0xFFFFFFFFu)
+	{
+		// FLIP: this member IS the old cull member — the tail is its whole payload,
+		// contiguous at its own Offset. Bound by the ARRAY length, not the saturate range:
+		// they are equal for a genuine flip, and the array is the truth if a range from
+		// another variable's plan ever leaks here.
+		for (uint32_t k = first; k < len; k++)
+			add_elem(k, clip_off + k * 4);
+	}
+	return true;
+}
+
+// Structured reject for xfb-decorated outputs routed through interface-block
+// paths the capture does not support (composites, per-component splits, masked variables).
+void CompilerMSL::throw_on_unsupported_xfb_output(const SPIRVariable &var, uint32_t block_type_id,
+                                                  int32_t block_mbr_idx, const char *shape)
+{
+	if (!msl_options.capture_xfb_outputs || var.storage != StorageClassOutput)
+		return;
+
+	bool decorated;
+	if (block_mbr_idx < 0)
+		decorated = has_decoration(var.self, DecorationXfbBuffer) && has_decoration(var.self, DecorationOffset);
+	else
+	{
+		uint32_t bt = block_type_id;
+		uint32_t mbr = uint32_t(block_mbr_idx);
+		decorated = has_member_decoration(bt, mbr, DecorationOffset) &&
+		            (has_member_decoration(bt, mbr, DecorationXfbBuffer) ||
+		             has_decoration(var.self, DecorationXfbBuffer));
+	}
+	if (decorated)
+		SPIRV_CROSS_THROW(join("Transform-feedback capture: unsupported ", shape, " for xfb-decorated output '",
+		                       to_name(var.self), "' (supports 32-bit scalar/vector outputs)."));
+}
+
+// Emit the end-of-main transform-feedback stores. Runs via fixup_hooks_out,
+// i.e. only at real SPIR-V returns — the vertex-for-tessellation dispatch guard's raw
+// "return;" exits before these, so out-of-range threads never write. Each used buffer gets
+// one whole-vertex capacity clamp; writes are 32-bit component stores (xfb offsets/strides
+// are 4-byte aligned), so no wider alignment assumptions are needed.
+void CompilerMSL::emit_xfb_capture_stores()
+{
+	uint32_t buffer_mask = 0;
+	for (auto &e : xfb_capture_entries)
+		buffer_mask |= 1u << e.xfb_buffer;
+
+	statement("// Transform-feedback capture (VK_EXT_transform_feedback emulation)");
+	for (uint32_t b = 0; b < kMaxXfbBuffers; b++)
+	{
+		if (!(buffer_mask & (1u << b)))
+			continue;
+		uint32_t stride = 0;
+		for (auto &e : xfb_capture_entries)
+			if (e.xfb_buffer == b)
+			{
+				stride = e.xfb_stride;
+				break;
+			}
+		statement("if (spvXfbParams[", b, "] + (ulong(spvXfbIndex) + 1ul) * ", stride, "ul <= spvXfbParams[", kMaxXfbBuffers + b,
+		          "])");
+		begin_scope();
+		for (auto &e : xfb_capture_entries)
+		{
+			if (e.xfb_buffer != b)
+				continue;
+			auto &type = get<SPIRType>(e.type_id);
+			string base = join("spvXfb", b, " + spvXfbParams[", b, "] + ulong(spvXfbIndex) * ", stride, "ul + ",
+			                   e.offset, "ul");
+			// Array entries unroll tightly (collection rejects non-tight strides); a matrix
+			// stores column-major, column col's vecsize words at word col*(matrix_stride/4) —
+			// matrix_stride is 4-aligned by collection and tight whenever nested in an array.
+			// Struct entries flatten member-wise at tight running offsets (collection rejects
+			// inner layout decorations); matrices nested below a struct pack tight columns —
+			// the entry's matrix_stride is 0 there, so the leaf falls back to vecsize words.
+			std::function<uint32_t(const SPIRType &)> tight_words = [&](const SPIRType &t) -> uint32_t {
+				if (!t.array.empty())
+				{
+					uint32_t span = tight_words(get<SPIRType>(t.parent_type));
+					return span * t.array.back();
+				}
+				if (t.basetype == SPIRType::Struct)
+				{
+					uint32_t span = 0;
+					for (auto &mbr : t.member_types)
+						span += tight_words(get<SPIRType>(mbr));
+					return span;
+				}
+				return t.columns * t.vecsize;
+			};
+			std::function<void(const SPIRType &, const string &, uint32_t)> emit_entry_words =
+			    [&](const SPIRType &t, const string &expr, uint32_t word) {
+				    if (!t.array.empty())
+				    {
+					    auto &elem = get<SPIRType>(t.parent_type);
+					    uint32_t span = tight_words(elem);
+					    for (uint32_t el = 0; el < t.array.back(); el++)
+						    emit_entry_words(elem, join(expr, "[", el, "]"), word + el * span);
+				    }
+				    else if (t.basetype == SPIRType::Struct)
+				    {
+					    uint32_t run = 0;
+					    for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+					    {
+						    auto &mbr = get<SPIRType>(t.member_types[m]);
+						    emit_entry_words(mbr, join(expr, ".", to_member_name(t, m)), word + run);
+						    run += tight_words(mbr);
+					    }
+				    }
+				    else
+				    {
+					    uint32_t ms_words = e.matrix_stride ? e.matrix_stride / 4 : t.vecsize;
+					    for (uint32_t col = 0; col < t.columns; col++)
+					    {
+						    string colv = t.columns > 1 ? join(expr, "[", col, "]") : expr;
+						    uint32_t col_word = t.columns > 1 ? col * ms_words : 0;
+						    for (uint32_t c = 0; c < t.vecsize; c++)
+						    {
+							    string comp = t.vecsize > 1 ? join(colv, "[", c, "]") : colv;
+							    string val = t.basetype == SPIRType::UInt ? comp : join("as_type<uint>(", comp, ")");
+							    statement("((device uint*)(", base, "))[", word + col_word + c, "] = ", val, ";");
+						    }
+					    }
+				    }
+			    };
+			emit_entry_words(type, e.expr, 0);
+		}
+		end_scope();
+	}
+}
 
 uint32_t CompilerMSL::record_stage_io_leaf_path(SPIRType &ib_type, uint32_t ib_mbr_idx,
                                                 const SmallVector<StageIOLeafStep> &steps)
@@ -4541,6 +5020,10 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	else if (!meta.strip_array)
 		ir.meta[var.self].decoration.qualified_alias = qual_var_name;
 
+	// xfb-decorated stage outputs are captured to device buffers at end of main.
+	if (storage == StorageClassOutput)
+		collect_xfb_capture(var, 0, -1, type_id, qual_var_name);
+
 	if (var.storage == StorageClassOutput && var.initializer != ID(0))
 	{
 		if (padded_output || padded_input)
@@ -4677,6 +5160,9 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
 	auto &var_type = (meta.strip_array || is_per_vertex) ? get_variable_element_type(var) : get_variable_data_type(var);
 	uint32_t elem_cnt = 0;
+
+	// array/matrix outputs bypass the plain capture path.
+	throw_on_unsupported_xfb_output(var, 0, -1, "array/matrix output");
 
 	if (add_component_variable_to_interface_block(storage, ib_var_ref, var, var_type, meta))
 		return;
@@ -4986,6 +5472,12 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
                                                                    const Bitset &interpolation_qual)
 {
 	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+
+	// Composite (array/matrix/struct) block members bypass the plain capture path.
+	// (Matrix members never reach here in capture mode — outputs skip stage-io splitting there
+	// and route plain, where collect_xfb_capture handles them column-by-column.)
+	if (storage == StorageClassOutput)
+		throw_on_unsupported_xfb_output(var, var_type.self, int32_t(mbr_idx), "composite block member");
 
 	BuiltIn builtin = BuiltInMax;
 	bool is_builtin = is_member_builtin(var_type, mbr_idx, &builtin);
@@ -5387,6 +5879,10 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 			qual_var_name += ".interpolate_at_center()";
 	}
 
+	// xfb-decorated block members are captured to device buffers at end of main.
+	if (storage == StorageClassOutput && !meta.strip_array)
+		collect_xfb_capture(var, var_type.self, int32_t(mbr_idx), mbr_type_id, qual_var_name);
+
 	// The SPIRV location of interface variable, used to obtain the initial
 	// MSL location (the location variable) and interface matching
 	uint32_t ir_location = UINT32_MAX;
@@ -5482,7 +5978,61 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 		case StorageClassOutput:
 			flatten_stage_out = true;
 			entry_func.fixup_hooks_out.push_back([=]() {
-				statement(qual_var_name, " = ", var_chain, ";");
+				// Array-bearing member: element/member-wise copies. A whole-array assignment does
+				// not compile when the stage-out struct lives in device memory (capture mode) —
+				// the spvUnsafeArray member has no cross-address-space operator= from a thread
+				// array — and a struct member CONTAINING an array inherits the problem through
+				// its implicit memberwise operator=. Array-free values (including array-free
+				// structs) keep the whole assignment.
+				auto &mt = this->get<SPIRType>(mbr_type_id);
+				std::function<bool(const SPIRType &)> contains_array = [&](const SPIRType &t) -> bool {
+					if (!t.array.empty())
+						return true;
+					if (t.basetype == SPIRType::Struct)
+						for (auto &sub : t.member_types)
+							if (contains_array(this->get<SPIRType>(sub)))
+								return true;
+					return false;
+				};
+				std::function<bool(const SPIRType &)> arrays_literal = [&](const SPIRType &t) -> bool {
+					for (auto lit : t.array_size_literal)
+						if (!lit)
+							return false;
+					if (!t.array.empty())
+						return arrays_literal(this->get<SPIRType>(t.parent_type));
+					if (t.basetype == SPIRType::Struct)
+						for (auto &sub : t.member_types)
+							if (!arrays_literal(this->get<SPIRType>(sub)))
+								return false;
+					return true;
+				};
+				if (!contains_array(mt) || !arrays_literal(mt))
+				{
+					statement(qual_var_name, " = ", var_chain, ";");
+					return;
+				}
+				std::function<void(const SPIRType &, const string &, const string &)> unroll =
+				    [&](const SPIRType &t, const string &dst, const string &src) {
+					    if (!contains_array(t))
+					    {
+						    statement(dst, " = ", src, ";");
+						    return;
+					    }
+					    if (!t.array.empty())
+					    {
+						    auto &elem = this->get<SPIRType>(t.parent_type);
+						    uint32_t n = to_array_size_literal(t);
+						    for (uint32_t el = 0; el < n; el++)
+							    unroll(elem, join(dst, "[", el, "]"), join(src, "[", el, "]"));
+					    }
+					    else
+					    {
+						    for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+							    unroll(this->get<SPIRType>(t.member_types[m]),
+							           join(dst, ".", to_member_name(t, m)), join(src, ".", to_member_name(t, m)));
+					    }
+				    };
+				unroll(mt, qual_var_name, var_chain);
 			});
 			break;
 
@@ -5822,6 +6372,9 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 	// IO blocks are not masked here, we need to mask them per-member instead.
 	if (storage == StorageClassOutput && is_stage_output_variable_masked(var))
 	{
+		// A masked output never reaches the stage-out struct, so it cannot be captured.
+		throw_on_unsupported_xfb_output(var, 0, -1, "masked output");
+
 		// If we ignore an output, we must still emit it, since it might be used by app.
 		// Instead, just emit it as early declaration.
 		emit_local_masked_variable(var, meta.strip_array);
@@ -5926,9 +6479,11 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 					    bool mbr_is_builtin = is_member_builtin(leaf_struct_type, mbr_idx, &mbr_bi);
 					    auto &mbr_type = get<SPIRType>(leaf_struct_type.member_types[mbr_idx]);
 
-					if (storage == StorageClassOutput && is_stage_output_block_member_masked(var, mbr_idx, meta.strip_array))
-					{
-						location = UINT32_MAX; // Skip this member and resolve location again on next var member
+					    if (storage == StorageClassOutput && is_stage_output_block_member_masked(var, mbr_idx, meta.strip_array))
+					    {
+						    // A masked block member never reaches the stage-out struct, so it
+						    // cannot be captured — reject rather than silently dropping the capture.
+						    throw_on_unsupported_xfb_output(var, leaf_struct_type.self, int32_t(mbr_idx), "masked block member");
 
 						    location = UINT32_MAX; // Skip this member and resolve location again on next var member
 
@@ -6488,27 +7043,31 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 						// The first member of the indirect buffer is always the number of vertices
 						// to draw.
 						// We zero-base the InstanceID & VertexID variables for HLSL emulation elsewhere, so don't do it twice
+						string idx_expr;
 						if (get_execution_model() == ExecutionModelVertex && msl_options.vertex_for_tessellation)
 						{
-							statement("device ", to_name(ir.default_entry_point), "_", ib_var_ref, "& ", ib_var_ref,
-							          " = ", output_buffer_var_name, "[", to_expression(builtin_invocation_id_id),
-							          ".y * ", to_expression(builtin_stage_input_size_id), ".x + ",
-							          to_expression(builtin_invocation_id_id), ".x];");
+							idx_expr = join(to_expression(builtin_invocation_id_id),
+							                ".y * ", to_expression(builtin_stage_input_size_id), ".x + ",
+							                to_expression(builtin_invocation_id_id), ".x");
 						}
 						else if (msl_options.enable_base_index_zero)
 						{
-							statement("device ", to_name(ir.default_entry_point), "_", ib_var_ref, "& ", ib_var_ref,
-							          " = ", output_buffer_var_name, "[", to_expression(builtin_instance_idx_id),
-							          " * spvIndirectParams[0] + ", to_expression(builtin_vertex_idx_id), "];");
+							idx_expr = join(to_expression(builtin_instance_idx_id),
+							                " * spvIndirectParams[0] + ", to_expression(builtin_vertex_idx_id));
 						}
 						else
 						{
-							statement("device ", to_name(ir.default_entry_point), "_", ib_var_ref, "& ", ib_var_ref,
-							          " = ", output_buffer_var_name, "[(", to_expression(builtin_instance_idx_id),
-							          " - ", to_expression(builtin_base_instance_id), ") * spvIndirectParams[0] + ",
-							          to_expression(builtin_vertex_idx_id), " - ",
-							          to_expression(builtin_base_vertex_id), "];");
+							idx_expr = join("(", to_expression(builtin_instance_idx_id),
+							                " - ", to_expression(builtin_base_instance_id), ") * spvIndirectParams[0] + ",
+							                to_expression(builtin_vertex_idx_id), " - ",
+							                to_expression(builtin_base_vertex_id));
 						}
+						statement("device ", to_name(ir.default_entry_point), "_", ib_var_ref, "& ", ib_var_ref,
+						          " = ", output_buffer_var_name, "[", idx_expr, "];");
+						// The capture record index doubles as the transform-feedback
+						// vertex index (the caller's dispatch establishes primitive order).
+						if (needs_xfb_capture())
+							statement("const uint spvXfbIndex = uint(", idx_expr, ");");
 					}
 				});
 				break;
@@ -38598,6 +39157,25 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 			}
 		}
 
+		// Transform-feedback capture buffers + parameters. Only the buffers a
+		// capture actually targets are bound; the params array is [0..3]=start bytes (from the
+		// Begin counters, GPU-written), [4..7]=bound capacity bytes.
+		if (needs_xfb_capture() && get_execution_model() == ExecutionModelVertex)
+		{
+			uint32_t xfb_buffer_mask = 0;
+			for (auto &e : xfb_capture_entries)
+				xfb_buffer_mask |= 1u << e.xfb_buffer;
+			if (!ep_args.empty())
+				ep_args += ", ";
+			ep_args += join("const device ulong* spvXfbParams [[buffer(", msl_options.xfb_params_buffer_index, ")]]");
+			for (uint32_t b = 0; b < kMaxXfbBuffers; b++)
+			{
+				if (!(xfb_buffer_mask & (1u << b)))
+					continue;
+				ep_args += join(", device uchar* spvXfb", b, " [[buffer(", msl_options.xfb_buffer_index_base + b, ")]]");
+			}
+		}
+
 		// Tessellation control shaders get three additional parameters:
 		// a buffer to hold the per-patch data, a buffer to hold the per-patch
 		// tessellation levels, and a block of workgroup memory to hold the
@@ -39217,6 +39795,13 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 			}
 		});
 	}
+
+	// Append the transform-feedback stores after the shader body has produced
+	// its outputs. These hooks run only at real SPIR-V returns — the vertex-for-tessellation
+	// dispatch guard above exits with a raw "return;" BEFORE the body, so out-of-range
+	// threads never reach the capture stores.
+	if (needs_xfb_capture())
+		entry_func.fixup_hooks_out.push_back([this]() { emit_xfb_capture_stores(); });
 
 	// Saturate the CULL-born tail of the merged [[clip_distance]] array to
 	// sign-preserving extremes (Options::cull_clip_saturate_first/_end). Pushed here — after

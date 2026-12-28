@@ -642,6 +642,7 @@ struct CLIArguments
 	bool sso = false;
 	bool support_nonzero_baseinstance = true;
 	bool msl_capture_output_to_buffer = false;
+	bool msl_capture_xfb_outputs = false;
 	uint32_t msl_cull_clip_saturate_first = 0xFFFFFFFFu;
 	uint32_t msl_cull_clip_saturate_end = 0;
 	bool msl_swizzle_texture_samples = false;
@@ -1306,6 +1307,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		if (args.set_msl_version)
 			msl_opts.msl_version = args.msl_version;
 		msl_opts.capture_output_to_buffer = args.msl_capture_output_to_buffer;
+		msl_opts.capture_xfb_outputs = args.msl_capture_xfb_outputs;
 		msl_opts.cull_clip_saturate_first = args.msl_cull_clip_saturate_first;
 		msl_opts.cull_clip_saturate_end = args.msl_cull_clip_saturate_end;
 		msl_opts.swizzle_texture_samples = args.msl_swizzle_texture_samples;
@@ -1812,6 +1814,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--flatten-multidimensional-arrays", [&args](CLIParser &) { args.flatten_multidimensional_arrays = true; });
 	cbs.add("--no-420pack-extension", [&args](CLIParser &) { args.use_420pack_extension = false; });
 	cbs.add("--msl-capture-output", [&args](CLIParser &) { args.msl_capture_output_to_buffer = true; });
+	cbs.add("--msl-capture-xfb", [&args](CLIParser &) { args.msl_capture_xfb_outputs = true; });
 	cbs.add("--msl-cull-clip-saturate", [&args](CLIParser &parser) {
 		args.msl_cull_clip_saturate_first = parser.next_uint();
 		args.msl_cull_clip_saturate_end = parser.next_uint();

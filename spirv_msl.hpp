@@ -407,6 +407,23 @@ public:
 		// and would otherwise declare a different IAB.
 		bool force_active_argument_buffer_resources = false;
 
+		// Metal has no transform-feedback (stream-out) stage. When set, outputs decorated with
+		// XfbBuffer/XfbStride/Offset are ALSO written to bound device byte buffers, emulating
+		// VK_EXT_transform_feedback. Requires capture_output_to_buffer
+		// on a vertex shader: the capture record index (primitive-ordered, established by the
+		// caller's dispatch) doubles as the transform-feedback vertex index. The runtime binds:
+		//  - each *used* xfb buffer b (0..3) as a byte pointer at [[buffer(xfb_buffer_index_base + b)]]
+		//  - a ulong[8] parameter array at [[buffer(xfb_params_buffer_index)]]:
+		//    [0..3] = per-buffer capture start (bytes, from the Begin counter),
+		//    [4..7] = per-buffer capacity: the TOTAL usable byte size of binding b measured from
+		//    the same base as the start value and the spvXfb{b} pointer — NOT "bytes remaining
+		//    after start". The emitted guard is start + (index+1)*stride <= capacity; writes that
+		//    would exceed it are dropped whole-vertex per buffer (never-garbage overflow clamp).
+		//    All runtime values (buffer base addresses, starts, capacities) must be 4-byte
+		//    aligned — the stores are 32-bit typed.
+		// Unsupported capture shapes (arrays, matrices, composites, non-32-bit scalars) throw a
+		// structured error rather than silently dropping decorated outputs.
+		bool capture_xfb_outputs = false;
 
 		// Elements [cull_clip_saturate_first, cull_clip_saturate_end) of the
 		// stage's ClipDistance output array are CULL-born (a cull->clip merge upstream).
@@ -418,6 +435,8 @@ public:
 		// entirely — Vulkan cull semantics at pixel granularity on Metal's clip-only HW.
 		uint32_t cull_clip_saturate_first = 0xFFFFFFFFu;
 		uint32_t cull_clip_saturate_end = 0;
+		uint32_t xfb_buffer_index_base = 13; // buffers 13,14,15,16 by default; MoltenVK overrides
+		uint32_t xfb_params_buffer_index = 17;
 
 		// MeshEXT only: Metal drops a directly-dispatched mesh grid whose
 		// total threadgroup count reaches maxTotalThreadgroupsPerMeshGrid (2^20 on Apple silicon;
@@ -2024,12 +2043,37 @@ protected:
 	std::string index_buffer_var_name = "spvIndices";
 	Op previous_instruction_opcode = OpNop;
 
+	// One transform-feedback capture per xfb-decorated output (or block member)
+	// in the stage-out interface. expr is the final MSL lvalue of the output ("out.foo").
+	// matrix_stride is 0 for scalar/vector entries; a matrix entry stores column-major,
+	// each column at offset + col*matrix_stride.
+	static constexpr uint32_t kMaxXfbBuffers = 4; // mirrors MoltenVK's maxTransformFeedbackBuffers / D3D11 SO slots
+	struct XfbCaptureEntry
+	{
+		std::string expr;
+		uint32_t type_id;
+		uint32_t xfb_buffer;
+		uint32_t xfb_stride;
+		uint32_t offset;
+		uint32_t matrix_stride;
+	};
+	SmallVector<XfbCaptureEntry> xfb_capture_entries;
+	bool needs_xfb_capture() const { return msl_options.capture_xfb_outputs && !xfb_capture_entries.empty(); }
 
 	// The MSL lvalue and length of the raster stage-out [[clip_distance]] array
 	// member, recorded where it is declared — consumed by the end-of-main cull saturation hook
 	// (Options::cull_clip_saturate_first/_end).
 	std::string cull_sat_clip_expr;
 	uint32_t cull_sat_clip_len = 0;
+	void collect_xfb_capture(const SPIRVariable &var, uint32_t block_type_id, int32_t block_mbr_idx, uint32_t type_id,
+	                         const std::string &qual_var_name, uint32_t xfb_buffer_offset = 0);
+	uint64_t xfb_capture_tight_span(uint32_t type_id, const std::string &qual_var_name);
+	bool collect_merged_clip_xfb_capture(const SPIRVariable &var, uint32_t block_type_id, uint32_t block_mbr_idx,
+	                                     uint32_t type_id, const std::string &qual_var_name);
+	void throw_on_unsupported_xfb_output(const SPIRVariable &var, uint32_t block_type_id, int32_t block_mbr_idx,
+	                                     const char *shape);
+	void emit_xfb_capture_stores();
+
 	// Must be ordered since declaration is in a specific order.
 	std::map<uint32_t, MSLConstexprSampler> constexpr_samplers_by_id;
 	std::unordered_map<SetBindingPair, MSLConstexprSampler, InternalHasher> constexpr_samplers_by_binding;
