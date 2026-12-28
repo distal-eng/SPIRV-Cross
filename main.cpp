@@ -676,6 +676,7 @@ struct CLIArguments
 	uint32_t msl_fixed_subgroup_size = 0;
 	bool msl_force_sample_rate_shading = false;
 	bool msl_manual_helper_invocation_updates = true;
+	bool msl_safe_subgroup_reduce = false;
 	bool msl_check_discarded_frag_stores = false;
 	bool msl_force_fragment_with_side_effects_execution = false;
 	bool msl_emulate_reversed_depth_viewport = false;
@@ -972,6 +973,7 @@ static void print_help_msl()
 	                "\t[--msl-force-sample-rate-shading]:\n\t\tForce fragment shaders to run per sample.\n"
 	                "\t\tThis adds a [[sample_id]] parameter if none is already present.\n"
 	                "\t[--msl-no-manual-helper-invocation-updates]:\n\t\tDo not manually update the HelperInvocation builtin when a fragment is discarded.\n"
+	                "\t[--msl-safe-subgroup-reduce]:\n\t\tLower integer subgroup add-reduce/exclusive-scan to an explicit fold over the reported active lanes, instead of simd_sum()/simd_prefix_exclusive_sum(). Diagnostic.\n"
 	                "\t\tSome Metal devices have a bug where simd_is_helper_thread() does not return true\n"
 	                "\t\tafter the fragment is discarded. This behavior is required by Vulkan and SPIR-V, however.\n"
 	                "\t[--msl-check-discarded-frag-stores]:\n\t\tAdd additional checks to resource stores in a fragment shader.\n"
@@ -1327,6 +1329,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.fixed_subgroup_size = args.msl_fixed_subgroup_size;
 		msl_opts.force_sample_rate_shading = args.msl_force_sample_rate_shading;
 		msl_opts.manual_helper_invocation_updates = args.msl_manual_helper_invocation_updates;
+		msl_opts.safe_subgroup_reduce = args.msl_safe_subgroup_reduce;
 		msl_opts.check_discarded_frag_stores = args.msl_check_discarded_frag_stores;
 		msl_opts.force_fragment_with_side_effects_execution = args.msl_force_fragment_with_side_effects_execution;
 		msl_opts.emulate_reversed_depth_viewport = args.msl_emulate_reversed_depth_viewport;
@@ -1935,6 +1938,8 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-force-sample-rate-shading", [&args](CLIParser &) { args.msl_force_sample_rate_shading = true; });
 	cbs.add("--msl-no-manual-helper-invocation-updates",
 	        [&args](CLIParser &) { args.msl_manual_helper_invocation_updates = false; });
+	cbs.add("--msl-safe-subgroup-reduce",
+	        [&args](CLIParser &) { args.msl_safe_subgroup_reduce = true; });
 	cbs.add("--msl-check-discarded-frag-stores", [&args](CLIParser &) { args.msl_check_discarded_frag_stores = true; });
 	cbs.add("--msl-force-frag-with-side-effects-execution", [&args](CLIParser &) { args.msl_force_fragment_with_side_effects_execution = true; });
 	cbs.add("--msl-emulate-reversed-depth-viewport", [&args](CLIParser &) { args.msl_emulate_reversed_depth_viewport = true; });

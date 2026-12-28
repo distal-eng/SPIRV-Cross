@@ -486,6 +486,14 @@ public:
 		// until the bug is fixed in Metal; it is provided as an option to allow disabling it when that occurs.
 		bool manual_helper_invocation_updates = true;
 
+		// If set, subgroup add-reductions and add-scans are lowered to an explicit fold over
+		// the lanes simd_active_threads_mask() reports as active, instead of to simd_sum() /
+		// simd_prefix_exclusive_sum(). SPIR-V defines OpGroupNonUniformIAdd over the ACTIVE
+		// lanes only; the direct mapping inherits whatever the hardware does about inactive
+		// ones. This lowering cannot observe an inactive lane's register residue by
+		// construction, so A/B-ing it isolates that class of defect in a real workload.
+		// It costs a 32-step fold per reduction — a diagnostic, not a shipping default.
+		bool safe_subgroup_reduce = false;
 		// If set, extra checks will be emitted in fragment shaders to prevent writes
 		// from discarded fragments. Some Metal devices have a bug where writes to storage resources
 		// from discarded fragment threads continue to occur, despite the fragment being
@@ -924,9 +932,13 @@ protected:
 		SPVFuncImplSubgroupRotate,
 		SPVFuncImplSubgroupIAdd64,
 		SPVFuncImplSubgroupBitwiseReduce64,
+		SPVFuncImplSubgroupLogicalScanBool,
 		SPVFuncImplSubgroupWyllieMin,
 		SPVFuncImplSubgroupWyllieMax,
 		SPVFuncImplSubgroupWyllieMul,
+		SPVFuncImplSubgroupWyllieAnd,
+		SPVFuncImplSubgroupWyllieOr,
+		SPVFuncImplSubgroupWyllieXor,
 		SPVFuncImplSubgroupIs64Bit,
 		SPVFuncImplSubgroupClusteredAdd,
 		SPVFuncImplSubgroupClusteredFAdd = SPVFuncImplSubgroupClusteredAdd,
