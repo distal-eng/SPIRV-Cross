@@ -9868,21 +9868,24 @@ void CompilerMSL::emit_header()
 		add_pragma_line(join("#pragma metal fp contract(", contract_mode, ")"), false);
 	}
 
-	for (auto &pragma : pragma_lines)
-		statement(pragma);
+	if (!msl_options.rt_monolithic_stage)
+	{
+		for (auto &pragma : pragma_lines)
+			statement(pragma);
 
-	if (!pragma_lines.empty())
+		if (!pragma_lines.empty())
+			statement("");
+
+		statement("#include <metal_stdlib>");
+		statement("#include <simd/simd.h>");
+
+		for (auto &header : header_lines)
+			statement(header);
+
 		statement("");
-
-	statement("#include <metal_stdlib>");
-	statement("#include <simd/simd.h>");
-
-	for (auto &header : header_lines)
-		statement(header);
-
-	statement("");
-	statement("using namespace metal;");
-	statement("");
+		statement("using namespace metal;");
+		statement("");
+	}
 
 	for (auto &td : typedef_lines)
 		statement(td);
@@ -10537,7 +10540,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		begin_scope();
 		statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
 		statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
-		statement(false
+		statement(msl_options.rt_monolithic_stage
 		              ? "::spvDispatchClosestHit(spvRec->fnIndex[0], ctx);"
 		              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
 		statement("ctx.shaderRecord = spvPrevRecord;");
@@ -10766,9 +10769,9 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		statement("    *reinterpret_cast<thread float2*>(ctx.hitAttributes) = ctx.barycentrics;");
 		// The candidate stands unless the any-hit clears the bit. A group with no any-hit
 		// commits unconditionally, which is what "no any-hit shader" means in Vulkan.
-		statement("ctx.rtHitStatus |= ", 1u, "u;");
+		statement("ctx.rtHitStatus |= ", kRTHitStatusAccept, "u;");
 		statement("if (spvCandStage != 4294967295u) { ctx.stages[spvCandStage](ctx); }");
-		statement("if ((ctx.rtHitStatus & ", 1u, "u) != 0u)");
+		statement("if ((ctx.rtHitStatus & ", kRTHitStatusAccept, "u) != 0u)");
 		statement("    spvQ.commit_triangle_intersection();");
 		statement("else");
 		begin_scope();
@@ -10786,11 +10789,11 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		statement("ctx.rayTMax = (spvQ.get_committed_intersection_type() != intersection_type::none) ?");
 		statement("    spvQ.get_committed_distance() : tmax;");
 		statement("ctx.barycentrics = float2(0.0);");
-		statement("ctx.rtHitStatus &= ~", (1u | 2u), "u;");
+		statement("ctx.rtHitStatus &= ~", (kRTHitStatusAccept | kRTHitStatusReported), "u;");
 		statement("if (spvCandStage != 4294967295u) { ctx.stages[spvCandStage](ctx); }");
 		// A procedural geometry whose group has no intersection stage yields no hits, and an
 		// intersection stage that reported nothing in range likewise commits nothing.
-		statement("if ((ctx.rtHitStatus & ", 2u, "u) != 0u)");
+		statement("if ((ctx.rtHitStatus & ", kRTHitStatusReported, "u) != 0u)");
 		statement("    spvQ.commit_bounding_box_intersection(ctx.rayTMax);");
 		end_scope();
 		statement("ctx.shaderRecord = spvPrevRecord;");
@@ -10798,7 +10801,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		// iteration, so unlike the intersection-function path — where Metal cannot be stopped
 		// per candidate and later candidates must reject themselves (ABI §3a's documented
 		// deviation) — the terminate is exact here.
-		statement("if ((ctx.rtHitStatus & ", 4u, "u) != 0u) { break; }");
+		statement("if ((ctx.rtHitStatus & ", kRTHitStatusTerminated, "u) != 0u) { break; }");
 		end_scope();
 		statement("ctx.rtHitStatus = spvPrevHitStatus;");
 
@@ -10856,7 +10859,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		begin_scope();
 		statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
 		statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
-		statement(false
+		statement(msl_options.rt_monolithic_stage
 		              ? "::spvDispatchMiss(spvRec->fnIndex[0], ctx);"
 		              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
 		statement("ctx.shaderRecord = spvPrevRecord;");
@@ -10871,7 +10874,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 	// ---------------------------------------------------------------------------------
 
 	bool dual_kind = use_ifb && msl_options.rt_procedural_hit_groups;
-	bool plain_tri_pass = dual_kind && false;
+	bool plain_tri_pass = dual_kind && msl_options.rt_plain_triangle_pass;
 	if (use_ifb && !dual_kind)
 	{
 		statement("intersector<triangle_data, instancing, world_space_data, intersection_function_buffer> spvTrav;");
@@ -10929,7 +10932,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 			statement("spvIfba.intersection_function_stride = spvCompactZeroStride ? 0u : 8u;");
 			end_scope();
 			end_scope();
-			if (false)
+			if (msl_options.rt_test_apple10_ifb_mask64)
 				statement("spvIfba.intersection_function_buffer = reinterpret_cast<const device void*>(reinterpret_cast<ulong>(spvIfba.intersection_function_buffer) & ~63ul);");
 		};
 		if (!dual_kind)
@@ -11162,7 +11165,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 		// anyway — their helper emission keeps the bare intersector path.
 		bool emit_query_fallback = !is_intersection_function_stage();
 		auto emit_non_ifb_arm = [&](bool tier1_skip_chit) {
-			const bool need_world = !tier1_skip_chit && true;
+			const bool need_world = !tier1_skip_chit && msl_options.rt_needs_world_space_data;
 			const char *tag_list = tier1_skip_chit ? "instancing"
 			                                       : (need_world ? "triangle_data, instancing, world_space_data"
 			                                                     : "triangle_data, instancing");
@@ -11268,7 +11271,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 				end_scope();
 			}
 		};
-		const bool tier1_skip_chit = force_tier1_skip_chit || !true;
+		const bool tier1_skip_chit = force_tier1_skip_chit || !msl_options.rt_has_closest_hit_stage;
 		statement("uint spvResSel = 0u;");
 		emit_non_ifb_arm(tier1_skip_chit);
 	}
@@ -11284,7 +11287,7 @@ void CompilerMSL::emit_rt_trace_ray_func(bool use_ifb, const char *fn_name, bool
 	begin_scope();
 	statement("device uchar* spvPrevRecord = ctx.shaderRecord;");
 	statement("ctx.shaderRecord = reinterpret_cast<device uchar*>(spvRecAddr + 32ul);");
-	statement(false
+	statement(msl_options.rt_monolithic_stage
 	              ? "::spvDispatchMiss(spvRec->fnIndex[0], ctx);"
 	              : "ctx.stages[spvRec->fnIndex[0]](ctx);");
 	statement("ctx.shaderRecord = spvPrevRecord;");
@@ -11597,7 +11600,7 @@ void CompilerMSL::emit_custom_functions()
 		// Emulate texture2D atomic operations
 		case SPVFuncImplImage2DAtomicCoords:
 		{
-			if (msl_options.supports_msl_version(1, 2))
+			if (msl_options.supports_msl_version(1, 2) && !msl_options.rt_monolithic_stage)
 			{
 				statement("// The required alignment of a linear texture of R32Uint format.");
 				statement("constant uint spvLinearTextureAlignmentOverride [[function_constant(",
@@ -14158,7 +14161,7 @@ void CompilerMSL::emit_custom_functions()
 			// yields Metal's null acceleration structure (no intersection). A zero from
 			// OpConvertUToAccelerationStructureKHR is invalid usage (VUID-RuntimeSpirv-
 			// OpTraceRayKHR-06359, -OpRayQueryInitializeKHR-06352) and is not redirected.
-			statement(rt_preamble_inline_attr(is_ray_tracing_stage() ||
+			statement(rt_preamble_inline_attr(msl_options.rt_monolithic_stage || is_ray_tracing_stage() ||
 			                                  is_intersection_function_stage()));
 			statement("raytracing::instance_acceleration_structure spvTlasFromAddress(ulong addr)");
 			begin_scope();
@@ -14168,6 +14171,8 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplRaySchedulerParams:
+			if (msl_options.rt_monolithic_stage)
+				break;
 			// The scheduler-params mirror (CPU: MVKRayTracingSchedulerParams,
 			// append-only; the scheduler kernel binds it from a device buffer and
 			// paramsAddress is its own device address).
@@ -14349,7 +14354,9 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplRayDispatchContext:
-			if (true)
+			if (msl_options.rt_monolithic_stage && rt_software_traversal)
+				SPIRV_CROSS_THROW("rt_monolithic_stage is not supported with rt_software_traversal.");
+			if (!msl_options.rt_monolithic_stage)
 			{
 			// The ray tracing dispatch context (RT pipeline ABI).
 			// Written by the per-pipeline scheduler kernel and by spvTraceRay below;
@@ -14549,12 +14556,26 @@ void CompilerMSL::emit_custom_functions()
 			// a hardware one.
 			emit_rt_trace_ray_func(msl_options.rt_intersection_function_buffer, "spvTraceRay",
 			                       rt_software_traversal);
-			if (true)
+			if (!msl_options.rt_monolithic_stage)
 				emit_rt_execute_callable_func(false);
 			break;
 
 		case SPVFuncImplRayTraceRayPlainFold:
 			emit_rt_trace_ray_func(false, "spvTraceRayPlain");
+			break;
+
+		case SPVFuncImplRayTraceRaySkipChit:
+			// Constant RayFlagsSkipClosestHitShaderKHR on a non-IFB hardware trace
+			// emits a dedicated Tier-1 intersector<instancing> helper on demand without
+			// bloating spvTraceRay in modules that never pass constant SkipClosestHit.
+			emit_rt_trace_ray_func(false, "spvTraceRaySkipChit", false, true);
+			break;
+
+		case SPVFuncImplRayTraceRayIFBSkipChit:
+			// Constant RayFlagsSkipClosestHitShaderKHR on an IFB hardware trace
+			// emits a dedicated IFB helper omitting closest-hit dispatch, vk_tlas + 16
+			// SBT offset loads, and hit-context matrix copies while preserving miss dispatch.
+			emit_rt_trace_ray_func(true, "spvTraceRayIFBSkipChit", false, true);
 			break;
 
 		case SPVFuncImplVariableDescriptor:
@@ -22353,7 +22374,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		// handle is loaded once instead of twice across @air.fence_texture_*.
 		const bool fold_rt_write_fence =
 		    emit_pre_write_fence &&
-		    (is_ray_tracing_stage() || is_intersection_function_stage());
+		    (is_ray_tracing_stage() || is_intersection_function_stage() || msl_options.rt_monolithic_stage);
 		const string img_expr = to_expression(img_id);
 		const string target_img_expr = fold_rt_write_fence ? join("spvFencedImage(", img_expr, ")") : img_expr;
 		const string write_expr = join(target_img_expr, ".write(",
@@ -39850,8 +39871,11 @@ string CompilerMSL::func_type_decl(SPIRType &type, uint32_t id)
 	case ExecutionModelClosestHitKHR:
 	case ExecutionModelCallableKHR:
 		// Ray tracing stages become visible functions dispatched by a per-pipeline
-		// scheduler kernel through a visible function table (RT scheduler ABI).
-		entry_type = "[[visible]]";
+		// scheduler kernel through a visible function table (RT scheduler ABI), or
+		// always_inline static helpers when assembled into a monolithic acyclic kernel.
+		entry_type = msl_options.rt_monolithic_stage
+		                 ? "static inline __attribute__((always_inline))"
+		                 : "[[visible]]";
 		break;
 	case ExecutionModelAnyHitKHR:
 		// Any-hit stages become triangle intersection functions run during

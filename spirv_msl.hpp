@@ -842,12 +842,29 @@ public:
 		// Narrows SubgroupBallot masks/locals to 32-bit uint when max subgroup width <= 32.
 		bool subgroup_ballot_32bit = false;
 
+		// When rt_intersection_function_buffer && rt_procedural_hit_groups is active on a
+		// pipeline with intersection stages and no any-hit stage, Pass 1 traverses triangles via a plain hardware
+		// intersector (plus opacity-cull intersection_query fallback) with zero IFB while Pass 2 traverses
+		// procedural AABBs at the primary 64B-aligned hit-SBT base.
+		bool rt_plain_triangle_pass = false;
+
+		// Masks spvIfba.intersection_function_buffer base addresses with & ~63ul to exercise
+		// 64-byte-aligned intersection-function-table address handling on Apple10+ GPUs.
+		bool rt_test_apple10_ifb_mask64 = false;
+
 		// Apple Silicon AGX fixed-function clipper fails to discard primitives whose clip-space
 		// position carries w = ±inf (rasterizing exterior or center-directed rays instead of culling).
 		// When enabled, vertex, tessellation evaluation, and mesh entry points sanitize
 		// BuiltInPosition.w from ±inf to qNaN via an integer bitmask before clip-space / viewport fixups
 		// so finite values, NaN, and w = 0.0 remain bit-exact while ±inf w discards cleanly.
 		bool agx_sanitize_infinite_position_w = false;
+
+		// Whole-pipeline closest-hit presence and world-space builtin reachability
+		// allow pruning unused hardware intersector<> tags on non-IFB paths, while rt_monolithic_stage
+		// omits shared headers/ABI structs and switches stage dispatches to ::spvDispatch{ClosestHit,Miss}.
+		bool rt_has_closest_hit_stage = true;
+		bool rt_needs_world_space_data = true;
+		bool rt_monolithic_stage = false;
 
 		// Forces [[position, invariant]] and invariant-store temporary materialization on rasterizing
 		// Vertex, TessellationEvaluation, and MeshEXT shaders that explicitly output BuiltInPosition
@@ -1320,6 +1337,8 @@ protected:
 		SPVFuncImplRayTravPayload,
 		SPVFuncImplRayDispatchContext,
 		SPVFuncImplRayTraceRayPlainFold,
+		SPVFuncImplRayTraceRaySkipChit,
+		SPVFuncImplRayTraceRayIFBSkipChit,
 		SPVFuncImplGetVertexValue,
 		SPVFuncImplSanitizeInfPositionW,
 	};

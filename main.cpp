@@ -694,6 +694,11 @@ struct CLIArguments
 	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
 	bool msl_demote_fp64_to_fp32 = false;
+	bool msl_rt_procedural_hit_groups = false;
+	bool msl_rt_plain_triangle_pass = false;
+	bool msl_rt_has_closest_hit_stage = true;
+	bool msl_rt_needs_world_space_data = true;
+	bool msl_rt_monolithic_stage = false;
 	bool msl_input_attachment_is_ds_attachment = false;
 	bool msl_disable_rasterization = false;
 	bool msl_auto_disable_rasterization = false;
@@ -1364,6 +1369,11 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
 		msl_opts.demote_fp64_to_fp32 = args.msl_demote_fp64_to_fp32;
+		msl_opts.rt_procedural_hit_groups = args.msl_rt_procedural_hit_groups;
+		msl_opts.rt_plain_triangle_pass = args.msl_rt_plain_triangle_pass;
+		msl_opts.rt_has_closest_hit_stage = args.msl_rt_has_closest_hit_stage;
+		msl_opts.rt_needs_world_space_data = args.msl_rt_needs_world_space_data;
+		msl_opts.rt_monolithic_stage = args.msl_rt_monolithic_stage;
 		msl_opts.disable_rasterization = args.msl_disable_rasterization;
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
@@ -1997,6 +2007,16 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });
 	cbs.add("--msl-demote-fp64-to-fp32", [&args](CLIParser &) { args.msl_demote_fp64_to_fp32 = true; });
+	cbs.add("--msl-rt-procedural-hit-groups",
+	        [&args](CLIParser &) { args.msl_rt_procedural_hit_groups = true; });
+	cbs.add("--msl-rt-plain-triangle-pass",
+	        [&args](CLIParser &) { args.msl_rt_plain_triangle_pass = true; });
+	cbs.add("--msl-rt-no-closest-hit",
+	        [&args](CLIParser &) { args.msl_rt_has_closest_hit_stage = false; });
+	cbs.add("--msl-rt-no-world-space-data",
+	        [&args](CLIParser &) { args.msl_rt_needs_world_space_data = false; });
+	cbs.add("--msl-rt-monolithic-stage",
+	        [&args](CLIParser &) { args.msl_rt_monolithic_stage = true; });
 	cbs.add("--msl-combined-sampler-suffix", [&args](CLIParser &parser) {
 		args.msl_combined_sampler_suffix = parser.next_string();
 	});
