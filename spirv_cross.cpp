@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -2033,7 +2034,11 @@ bool Compiler::traverse_all_reachable_opcodes(const SPIRFunction &func, OpcodeHa
 uint32_t Compiler::type_struct_member_offset(const SPIRType &type, uint32_t index) const
 {
 	auto *type_meta = ir.find_meta(type.self);
-	if (type_meta)
+	// A struct that carries a type-level decoration (or just an OpName) has meta, but its
+	// `members` vector is only grown by OpMemberDecorate/OpMemberName. An undecorated member
+	// therefore indexes PAST THE END here -- an out-of-bounds read, not the intended throw.
+	// Invalid input must fail as a structured error, never as a host segfault.
+	if (type_meta && index < type_meta->members.size())
 	{
 		// Decoration must be set in valid SPIR-V, otherwise throw.
 		auto &dec = type_meta->members[index];
@@ -2066,7 +2071,9 @@ uint32_t Compiler::type_struct_member_array_stride(const SPIRType &type, uint32_
 uint32_t Compiler::type_struct_member_matrix_stride(const SPIRType &type, uint32_t index) const
 {
 	auto *type_meta = ir.find_meta(type.self);
-	if (type_meta)
+	// Same out-of-bounds hazard as type_struct_member_offset above: `members` is only grown
+	// by OpMemberDecorate/OpMemberName, so an undecorated member must fall to the throw.
+	if (type_meta && index < type_meta->members.size())
 	{
 		// Decoration must be set in valid SPIR-V, otherwise throw.
 		// MatrixStride is part of OpMemberDecorate.
@@ -4667,7 +4674,12 @@ bool Compiler::ActiveBuiltinHandler::handle(Op opcode, const uint32_t *args, uin
 	case OpInBoundsAccessChain:
 	case OpPtrAccessChain:
 	{
-		if (length < 4)
+		// Indexes are OPTIONAL in OpAccessChain, so length == 3 (result type, result id, base) is
+		// valid SPIR-V, not malformed. Demanding an index here made a legal zero-index chain return
+		// false, and returning false ABORTS the whole traversal in traverse_all_reachable_opcodes --
+		// so every instruction after it went unanalysed and its builtins were never marked active.
+		// The index loop below is a no-op at length 3, which is exactly the right behaviour.
+		if (length < 3)
 			return false;
 
 		// Only consider global variables, cannot consider variables in functions yet, or other
