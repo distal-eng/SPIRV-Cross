@@ -684,6 +684,7 @@ struct CLIArguments
 	bool msl_replace_recursive_inputs = false;
 	bool msl_readwrite_texture_fences = true;
 	bool msl_agx_manual_cube_grad_fixup = false;
+	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
 	bool msl_input_attachment_is_ds_attachment = false;
 	bool msl_disable_rasterization = false;
@@ -997,6 +998,27 @@ static void print_help_msl()
 	                "\t\tAll released Apple Silicon GPUs to date ignore one of the three partial derivatives\n"
 	                "\t\tbased on the selected major axis, and expect the remaining derivatives to be\n"
 	                "\t\tpartially transformed. This fixup gives correct results on Apple Silicon.\n"
+	                "\t[--msl-agx-sanitize-infinite-position-w]:\n\t\tSanitize infinite BuiltInPosition.w (+-inf -> qNaN) for Apple Silicon GPUs.\n"
+	                "\t[--msl-force-position-invariant]:\n\t\tForce [[position, invariant]] and invariant-store temporary materialization on rasterizing\n"
+	                "\t\tVertex, TessellationEvaluation, and MeshEXT shaders with explicit BuiltInPosition (MSL >= 2.1).\n"
+	                "\t[--msl-constant-buffer-device-demote-bytes <N>]:\n\t\tMinimum statically accessed leaf bytes in a Uniform Block UBO before demoting the largest\n"
+	                "\t\tqualifying UBO from `constant` to `const device` (0 disables demotion).\n"
+	                "\t[--msl-constant-buffer-device-demote-min-descriptors <N>]:\n\t\tOptional minimum active descriptor count floor gating large-UBO device demotion (0 = unconstrained).\n"
+	                "\t[--msl-constant-buffer-device-demote-min-loads <N>]:\n\t\tOptional minimum call-weighted UBO load count floor gating large-UBO device demotion (0 = unconstrained).\n"
+	                "\t[--msl-constant-buffer-device-demote-min-ubos <N>]:\n\t\tOptional minimum active constant-UBO count floor gating large-UBO device demotion (0 = unconstrained).\n"
+	                "\t[--msl-device-atomic64-min-max]:\n\t\tTarget GPU supports 64-bit unsigned min/max device atomics (Apple9).\n"
+	                "\t[--msl-emulate-int64-atomics]:\n\t\tLower all 64-bit buffer atomics through the driver's lock table (elected-lane serialization).\n"
+	                "\t[--msl-demote-fp64-to-fp32]:\n\t\tDemote layout-free scalar doubles to float (MSL has no double); layout-bearing shapes are rejected.\n"
+	                "\t[--msl-robust-buffer-access]:\n\t\tBounds-check uniform/storage buffer loads and stores against the descriptor's range (robustBufferAccess2).\n"
+	                "\t[--msl-rt-intersection-function-buffer]:\n\t\tLower OpTraceRayKHR through a Metal intersection function buffer so any-hit and intersection stages run during traversal.\n"
+	                "\t[--msl-rt-procedural-hit-groups]:\n\t\tEmit dual-pass per-kind RT traversal for pipelines with procedural intersection stages.\n"
+	                "\t[--msl-rt-plain-triangle-pass]:\n\t\tIn dual-pass RT traversal with no any-hit stage, run Pass 1 triangles with plain hardware intersector (zero IFB).\n"
+	                "\t[--msl-rt-no-closest-hit]:\n\t\tPrune non-IFB hardware intersector<> to instancing-only (Tier 1) and omit closest-hit dispatch.\n"
+	                "\t[--msl-rt-no-world-space-data]:\n\t\tPrune non-IFB hardware intersector<> to triangle_data+instancing (Tier 2) and omit world-space context stores.\n"
+	                "\t[--msl-rt-monolithic-stage]:\n\t\tEmit acyclic monolithic RT stage helper without top-level headers/structs or [[visible]].\n"
+	                "\t[--msl-vertex-input-robustness]:\n\t\tZero a vertex attribute whose element is outside the bound vertex buffer's Vulkan range (robustBufferAccess2, vertex input).\n"
+	                "\t[--msl-vertex-bounds-buffer-index <index>]:\n\t\tThe Metal buffer index of the vertex-input bounds table.\n"
+	                "\t[--msl-vertex-bounds-count <count>]:\n\t\tHow many attribute locations that table holds (maxVertexInputAttributes).\n"
 	                "\t[--msl-combined-sampler-suffix <suffix>]:\n\t\tUses a custom suffix for combined samplers.\n"
 	                "\t[--msl-disable-rasterization]:\n\t\tDisables rasterization and returns void from vertex-like entry points.\n"
 	                "\t[--msl-auto-disable-rasterization]:\n\t\tDisables rasterization if BuiltInPosition is not written.\n"
@@ -1310,6 +1332,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.input_attachment_is_ds_attachment = args.msl_input_attachment_is_ds_attachment;
 		msl_opts.readwrite_texture_fences = args.msl_readwrite_texture_fences;
 		msl_opts.agx_manual_cube_grad_fixup = args.msl_agx_manual_cube_grad_fixup;
+		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
 		msl_opts.disable_rasterization = args.msl_disable_rasterization;
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
@@ -1912,6 +1935,7 @@ static int main_inner(int argc, char *argv[])
 	        [&args](CLIParser &) { args.msl_sample_dref_lod_array_as_grad = true; });
 	cbs.add("--msl-no-readwrite-texture-fences", [&args](CLIParser &) { args.msl_readwrite_texture_fences = false; });
 	cbs.add("--msl-agx-manual-cube-grad-fixup", [&args](CLIParser &) { args.msl_agx_manual_cube_grad_fixup = true; });
+	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });
 	cbs.add("--msl-combined-sampler-suffix", [&args](CLIParser &parser) {
 		args.msl_combined_sampler_suffix = parser.next_string();

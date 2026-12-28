@@ -552,6 +552,13 @@ public:
 		bool use_fast_math_pragmas = false;
 
 
+		// Apple Silicon AGX fixed-function clipper fails to discard primitives whose clip-space
+		// position carries w = ±inf (rasterizing exterior or center-directed rays instead of culling).
+		// When enabled, vertex, tessellation evaluation, and mesh entry points sanitize
+		// BuiltInPosition.w from ±inf to qNaN via an integer bitmask before clip-space / viewport fixups
+		// so finite values, NaN, and w = 0.0 remain bit-exact while ±inf w discards cleanly.
+		bool agx_sanitize_infinite_position_w = false;
+
 		// Forces [[position, invariant]] and invariant-store temporary materialization on rasterizing
 		// Vertex, TessellationEvaluation, and MeshEXT shaders that explicitly output BuiltInPosition
 		// (MSL >= 2.1, !capture_output_to_buffer). Defaults to false for upstream parity.
@@ -937,6 +944,7 @@ protected:
 		SPVFuncImplAssume,
 		SPVFuncImplLaunderPtr,
 		SPVFuncImplGetVertexValue,
+		SPVFuncImplSanitizeInfPositionW,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too

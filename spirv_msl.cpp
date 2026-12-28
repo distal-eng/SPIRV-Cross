@@ -10987,6 +10987,15 @@ void CompilerMSL::emit_custom_functions()
 			statement("");
 			break;
 
+		case SPVFuncImplSanitizeInfPositionW:
+			statement("static inline __attribute__((always_inline)) float spvSanitizeInfPositionW(float w)");
+			begin_scope();
+			statement("uint u = as_type<uint>(w);");
+			statement("return as_type<float>(u | (((u & 0x7fffffffu) == 0x7f800000u) ? 0x00400000u : 0u));");
+			end_scope();
+			statement("");
+			break;
+
 		default:
 			break;
 		}
@@ -33362,6 +33371,12 @@ string CompilerMSL::convert_row_major_matrix(string exp_str, const SPIRType &exp
 void CompilerMSL::emit_position_transform_statements(const std::string &pos_expr,
                                                      const std::string &viewport_idx_expr)
 {
+	if (msl_options.agx_sanitize_infinite_position_w)
+	{
+		add_spv_func_and_recompile(SPVFuncImplSanitizeInfPositionW);
+		statement(pos_expr, ".w = spvSanitizeInfPositionW(", pos_expr,
+		          ".w);    // Sanitize +-inf w to qNaN for AGX clipper");
+	}
 
 	if (msl_options.emulate_reversed_depth_viewport && is_vertex_like_shader() && stage_out_var_id != 0)
 	{
@@ -36446,6 +36461,13 @@ string CompilerMSL::entry_point_args_classic(bool append_comma)
 void CompilerMSL::fix_up_shader_inputs_outputs()
 {
 	auto &entry_func = this->get<SPIRFunction>(ir.default_entry_point);
+
+	if (msl_options.agx_sanitize_infinite_position_w && stage_out_var_id && !capture_output_to_buffer &&
+	    is_vertex_like_shader() && !qual_pos_var_name.empty())
+	{
+		spv_function_implementations.insert(SPVFuncImplSanitizeInfPositionW);
+		suppress_missing_prototypes = true;
+	}
 
 	// Emit a guard to ensure we don't execute beyond the last vertex.
 	// Vertex shaders shouldn't have the problems with barriers in non-uniform control flow that
