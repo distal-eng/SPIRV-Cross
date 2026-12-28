@@ -17290,7 +17290,62 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 					SPIRV_CROSS_THROW("Debug printf is only supported in Vulkan GLSL.\n");
 				require_extension_internal("GL_EXT_debug_printf");
 				auto &format_string = get<SPIRString>(ops[4]).str;
-				string expr = join(backend.printf_function, "(\"", format_string, "\"");
+				string escaped_format_string;
+				escaped_format_string.reserve(format_string.size());
+				bool prev_was_qmark = false;
+				for (unsigned char c : format_string)
+				{
+					switch (c)
+					{
+					case '\\':
+						escaped_format_string += "\\\\";
+						break;
+					case '"':
+						escaped_format_string += "\\\"";
+						break;
+					case '?':
+						if (prev_was_qmark)
+							escaped_format_string += "\\?";
+						else
+							escaped_format_string.push_back('?');
+						break;
+					case '\n':
+						escaped_format_string += "\\n";
+						break;
+					case '\r':
+						escaped_format_string += "\\r";
+						break;
+					case '\t':
+						escaped_format_string += "\\t";
+						break;
+					case '\a':
+						escaped_format_string += "\\a";
+						break;
+					case '\b':
+						escaped_format_string += "\\b";
+						break;
+					case '\f':
+						escaped_format_string += "\\f";
+						break;
+					case '\v':
+						escaped_format_string += "\\v";
+						break;
+					default:
+						if (c < 0x20 || c == 0x7f)
+						{
+							char octal[5];
+							snprintf(octal, sizeof(octal), "\\%03o", static_cast<unsigned int>(c));
+							escaped_format_string += octal;
+						}
+						else
+						{
+							escaped_format_string.push_back(static_cast<char>(c));
+						}
+						break;
+					}
+					prev_was_qmark = (c == '?');
+				}
+				string expr = join(backend.printf_function, "(\"", escaped_format_string, "\"");
 				for (uint32_t i = 5; i < length; i++)
 				{
 					expr += ", ";
