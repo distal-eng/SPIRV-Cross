@@ -1796,10 +1796,21 @@ protected:
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
+	std::unordered_map<uint32_t, std::string> cached_argbuf_orig_exprs;
 	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
+	bool is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const;
 	std::vector<uint32_t> rt_mutable_load_dependees;
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
+	struct Vector16BProof
+	{
+		bool valid = false;
+		bool is_device = false;
+		bool is_const = false;
+		bool is_restrict = false;
+		bool is_psb = false;
+		StorageClass storage = StorageClassMax;
+	};
 	const Instruction *current_store_instruction = nullptr;
 	const Instruction *current_load_instruction = nullptr;
 	std::unordered_map<uint32_t, uint32_t> psb_load_alignment;
@@ -1810,9 +1821,33 @@ protected:
 	mutable std::unordered_set<uint32_t> aliased_binding_buffer_vars;
 	bool is_aliased_binding_buffer_var(uint32_t var_id) const;
 	uint32_t resolve_pointer_type_id(uint32_t id) const;
+	bool prove_16b_walk(uint32_t cur_id, Vector16BProof &proof, uint32_t depth,
+	                    std::unordered_set<uint32_t> &visiting) const;
+	bool prove_16b_aligned_pointer_chain(uint32_t ptr_id, uint32_t mem_access, uint32_t access_alignment,
+	                                     Vector16BProof &out) const;
+	bool prove_vec3_scalar_pair(uint32_t ptr_vec3, uint32_t ptr_scalar, uint32_t mem_access_vec3,
+	                            uint32_t align_vec3, uint32_t mem_access_scalar, Vector16BProof &out_proof) const;
+	std::string build_packed_vec4_ptr_expr(uint32_t ptr, bool register_expression_read,
+	                                       const Vector16BProof &proof, bool for_store);
+	bool build_packed_vec4_load_expr(uint32_t ptr, const SPIRType &type, bool register_expression_read,
+	                                 uint32_t mem_access, uint32_t access_alignment, std::string &out_expr);
+	bool try_emit_packed_vec4_load(const Instruction &instruction);
+	bool try_emit_packed_vec4_store(uint32_t lhs_expression, uint32_t rhs_expression,
+	                                uint32_t mem_access, uint32_t access_alignment);
 	bool try_emit_unaligned_raw_psb_load(const Instruction &instruction);
 	bool try_emit_unaligned_raw_psb_store(const Instruction &instruction);
+	size_t try_emit_vec3_scalar_load_pair(SPIRBlock &block, size_t idx);
+	size_t try_emit_vec3_scalar_store_pair(SPIRBlock &block, size_t idx);
+	bool try_build_batched_vec3_scalar_load_pair(uint32_t id0, uint32_t rt0, uint32_t ptr0,
+	                                             uint32_t id1, uint32_t rt1, uint32_t ptr1,
+	                                             std::string &out_vec4_decl, std::string &out_v3_rhs,
+	                                             std::string &out_s_rhs, uint32_t &out_v3_idx);
+	bool try_emit_vec3_scalar_load_pair_ops(const Instruction &i0, const Instruction &i1,
+	                                        const SPIRBlock *block_for_emit, size_t idx_start, size_t idx_end);
+	bool try_emit_vec3_scalar_store_pair_ops(const Instruction &i0, const Instruction &i1,
+	                                         const SPIRBlock *block_for_emit, size_t idx_start, size_t idx_end);
 	uint32_t analyzed_fusion_func_id = 0;
+	std::unordered_map<uint32_t, uint32_t> func_id_use_counts;
 	std::unordered_set<uint32_t> func_sink_live_ids;
 	std::unordered_set<uint32_t> func_sink_read_var_ids;
 	std::unordered_map<uint32_t, const Instruction *> func_chain_defs;
@@ -1822,6 +1857,14 @@ protected:
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
 	std::unordered_set<uint32_t> suppressed_buffer_size_var_ids;
 	bool in_buffer_size_fixup_hook = false;
+	struct EmittedArgbufHoist
+	{
+		uint32_t var_id;
+		std::string decl_needle;
+		std::string ptr_name;
+	};
+	SmallVector<EmittedArgbufHoist> emitted_argbuf_hoists;
+	std::unordered_set<uint32_t> suppressed_argbuf_hoist_var_ids;
 	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
 	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,

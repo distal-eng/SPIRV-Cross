@@ -13328,61 +13328,74 @@ void CompilerGLSL::register_control_dependent_expression(uint32_t expr)
 	current_emitting_block->invalidate_expressions.push_back(expr);
 }
 
-void CompilerGLSL::emit_block_instructions(SPIRBlock &block)
+void CompilerGLSL::on_memory_barrier_flush()
 {
-	current_emitting_block = &block;
+}
 
-	if (backend.requires_relaxed_precision_analysis)
+void CompilerGLSL::emit_block_phi_precision_copies(SPIRBlock &block)
+{
+	if (!backend.requires_relaxed_precision_analysis)
+		return;
+
+	// If PHI variables are consumed in unexpected precision contexts, copy them here.
+	for (size_t i = 0, n = block.phi_variables.size(); i < n; i++)
 	{
-		// If PHI variables are consumed in unexpected precision contexts, copy them here.
-		for (size_t i = 0, n = block.phi_variables.size(); i < n; i++)
-		{
-			auto &phi = block.phi_variables[i];
+		auto &phi = block.phi_variables[i];
 
-			// Ensure we only copy once. We know a-priori that this array will lay out
-			// the same function variables together.
-			if (i && block.phi_variables[i - 1].function_variable == phi.function_variable)
-				continue;
+		// Ensure we only copy once. We know a-priori that this array will lay out
+		// the same function variables together.
+		if (i && block.phi_variables[i - 1].function_variable == phi.function_variable)
+			continue;
 
-			auto itr = temporary_to_mirror_precision_alias.find(phi.function_variable);
-			if (itr != temporary_to_mirror_precision_alias.end())
-			{
-				// Explicitly, we don't want to inherit RelaxedPrecision state in this CopyObject,
-				// so it helps to have handle_instruction_precision() on the outside of emit_instruction().
-				EmbeddedInstruction inst;
-				inst.op = OpCopyObject;
-				inst.length = 3;
-				inst.ops.push_back(expression_type_id(itr->first));
-				inst.ops.push_back(itr->second);
-				inst.ops.push_back(itr->first);
-				emit_instruction(inst);
-			}
-		}
-	}
-
-	for (auto &op : block.ops)
-	{
-		auto temporary_copy = handle_instruction_precision(op);
-		emit_instruction(op);
-		if (temporary_copy.dst_id)
+		auto itr = temporary_to_mirror_precision_alias.find(phi.function_variable);
+		if (itr != temporary_to_mirror_precision_alias.end())
 		{
 			// Explicitly, we don't want to inherit RelaxedPrecision state in this CopyObject,
 			// so it helps to have handle_instruction_precision() on the outside of emit_instruction().
 			EmbeddedInstruction inst;
 			inst.op = OpCopyObject;
 			inst.length = 3;
-			inst.ops.push_back(expression_type_id(temporary_copy.src_id));
-			inst.ops.push_back(temporary_copy.dst_id);
-			inst.ops.push_back(temporary_copy.src_id);
-
-			// Never attempt to hoist mirrored temporaries.
-			// They are hoisted in lock-step with their parents.
-			block_temporary_hoisting = true;
+			inst.ops.push_back(expression_type_id(itr->first));
+			inst.ops.push_back(itr->second);
+			inst.ops.push_back(itr->first);
 			emit_instruction(inst);
-			block_temporary_hoisting = false;
 		}
 	}
+}
 
+void CompilerGLSL::emit_block_instruction_with_precision(const Instruction &op)
+{
+	auto temporary_copy = handle_instruction_precision(op);
+	emit_instruction(op);
+	if (instruction_writes_physical_storage_buffer(op))
+		register_physical_storage_buffer_write(op);
+	else if (instruction_aliased_ssbo_or_device_atomic_flushes_psb(op))
+		flush_physical_storage_buffer_dependees();
+	if (temporary_copy.dst_id)
+	{
+		// Explicitly, we don't want to inherit RelaxedPrecision state in this CopyObject,
+		// so it helps to have handle_instruction_precision() on the outside of emit_instruction().
+		EmbeddedInstruction inst;
+		inst.op = OpCopyObject;
+		inst.length = 3;
+		inst.ops.push_back(expression_type_id(temporary_copy.src_id));
+		inst.ops.push_back(temporary_copy.dst_id);
+		inst.ops.push_back(temporary_copy.src_id);
+
+		// Never attempt to hoist mirrored temporaries.
+		// They are hoisted in lock-step with their parents.
+		block_temporary_hoisting = true;
+		emit_instruction(inst);
+		block_temporary_hoisting = false;
+	}
+}
+
+void CompilerGLSL::emit_block_instructions(SPIRBlock &block)
+{
+	current_emitting_block = &block;
+	emit_block_phi_precision_copies(block);
+	for (auto &op : block.ops)
+		emit_block_instruction_with_precision(op);
 	current_emitting_block = nullptr;
 }
 

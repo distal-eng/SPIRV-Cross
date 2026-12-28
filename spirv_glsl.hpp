@@ -429,7 +429,10 @@ protected:
 		uint32_t src_id;
 	};
 	TemporaryCopy handle_instruction_precision(const Instruction &instr);
-	void emit_block_instructions(SPIRBlock &block);
+	void emit_block_phi_precision_copies(SPIRBlock &block);
+	void emit_block_instruction_with_precision(const Instruction &op);
+	virtual void on_memory_barrier_flush();
+	virtual void emit_block_instructions(SPIRBlock &block);
 	void emit_block_instructions_with_masked_debug(SPIRBlock &block);
 
 	// For relax_nan_checks.
