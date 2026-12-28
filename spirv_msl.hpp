@@ -1892,8 +1892,25 @@ protected:
 	};
 	std::map<SetBindingPair, DynamicBuffer> buffers_requiring_dynamic_offset;
 
+	std::unordered_set<uint32_t> active_sampler_record_ids;
+	std::unordered_set<uint32_t> active_sampler_record_return_funcs;
+	std::unordered_set<uint32_t> explicit_sampler_param_ids;
+	std::unordered_map<uint32_t, uint32_t> sampler_explicit_param_types;
+	std::unordered_map<uint32_t, std::pair<uint32_t, SmallVector<uint32_t>>> sampler_composite_extracts;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> sampler_composite_constructs;
+	std::unordered_map<uint32_t, uint32_t> sampler_copy_sources;
+	std::unordered_map<uint32_t, uint32_t> sampler_copy_object_sources;
+	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> sampler_select_operands;
+	std::unordered_set<uint32_t> sampler_const_array_vars_needing_ptr;
+	std::unordered_map<uint32_t, std::string> sampler_record_expr_overrides;
+	std::unordered_map<uint32_t, std::string> sampler_record_var_overrides;
+	std::unordered_map<uint32_t, std::string> sampler_const_array_record_names;
 	std::unordered_set<uint32_t> swizzle_pointer_temporaries;
 	std::unordered_set<std::string> swizzle_pointer_names;
+	uint32_t unwrap_sampler_id(uint32_t id) const;
+	uint32_t resolve_sampler_backing_id(uint32_t id);
+	bool sampler_function_returns_record(const SPIRFunction &func) const;
+	std::string to_sampler_record_value_expression(uint32_t id);
 
 	// Reachable image write/alias analysis and intra-BB spvImageFence coalescing.
 	struct FencedImageKey
@@ -2211,6 +2228,11 @@ protected:
 	                                    bool write_has_non_restrict);
 	void flush_image_dependees_for_expr(uint32_t img_id);
 	void flush_image_dependees_for_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args);
+
+	bool try_get_smod_pow2_masks(uint32_t result_type_id, const SPIRType *lhs_type, uint32_t rhs_id,
+	                             SmallVector<uint64_t> &out_masks) const;
+	bool try_format_smod_pow2(uint32_t result_type_id, uint32_t lhs_id, uint32_t rhs_id, std::string &out_expr);
+	bool try_emit_smod_pow2(uint32_t result_type, uint32_t result_id, uint32_t lhs_id, uint32_t rhs_id);
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;

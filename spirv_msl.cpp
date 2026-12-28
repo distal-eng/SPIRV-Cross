@@ -2094,6 +2094,9 @@ string CompilerMSL::compile()
 		// Move constructor for this type is broken on GCC 4.9 ...
 		buffer.reset();
 		clear_direct_mesh_emit_state();
+		sampler_record_expr_overrides.clear();
+		sampler_record_var_overrides.clear();
+		sampler_const_array_record_names.clear();
 
 		emit_header();
 		emit_custom_templates();
@@ -7586,7 +7589,7 @@ void CompilerMSL::emit_custom_functions()
 		case SPVFuncImplFindILsb:
 			statement("// Implementation of the GLSL findLSB() function");
 			statement("template<typename T>");
-			statement("inline T spvFindLSB(T x)");
+			statement("inline __attribute__((always_inline)) T spvFindLSB(T x)");
 			begin_scope();
 			statement("return select(ctz(x), T(-1), x == T(0));");
 			end_scope();
@@ -7596,7 +7599,7 @@ void CompilerMSL::emit_custom_functions()
 		case SPVFuncImplFindUMsb:
 			statement("// Implementation of the unsigned GLSL findMSB() function");
 			statement("template<typename T>");
-			statement("inline T spvFindUMSB(T x)");
+			statement("inline __attribute__((always_inline)) T spvFindUMSB(T x)");
 			begin_scope();
 			statement("return select(clz(T(0)) - (clz(x) + T(1)), T(-1), x == T(0));");
 			end_scope();
@@ -7606,7 +7609,7 @@ void CompilerMSL::emit_custom_functions()
 		case SPVFuncImplFindSMsb:
 			statement("// Implementation of the signed GLSL findMSB() function");
 			statement("template<typename T>");
-			statement("inline T spvFindSMSB(T x)");
+			statement("inline __attribute__((always_inline)) T spvFindSMSB(T x)");
 			begin_scope();
 			statement("T v = select(x, T(-1) - x, x < T(0));");
 			statement("return select(clz(T(0)) - (clz(v) + T(1)), T(-1), v == T(0));");
@@ -7838,8 +7841,9 @@ void CompilerMSL::emit_custom_functions()
 		// "fadd" intrinsic support
 		case SPVFuncImplFAdd:
 			statement("template<typename T>");
-			statement("[[clang::optnone]] T spvFAdd(T l, T r)");
+			statement("static inline __attribute__((always_inline)) T spvFAdd(T l, T r)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("return fma(T(1), l, r);");
 			end_scope();
 			statement("");
@@ -7848,8 +7852,9 @@ void CompilerMSL::emit_custom_functions()
 		// "fsub" intrinsic support
 		case SPVFuncImplFSub:
 			statement("template<typename T>");
-			statement("[[clang::optnone]] T spvFSub(T l, T r)");
+			statement("static inline __attribute__((always_inline)) T spvFSub(T l, T r)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("return fma(T(-1), r, l);");
 			end_scope();
 			statement("");
@@ -7858,54 +7863,70 @@ void CompilerMSL::emit_custom_functions()
 		// "fmul' intrinsic support
 		case SPVFuncImplFMul:
 			statement("template<typename T>");
-			statement("[[clang::optnone]] T spvFMul(T l, T r)");
+			statement("static inline __attribute__((always_inline)) T spvFMul(T l, T r)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("return fma(l, r, T(0));");
 			end_scope();
 			statement("");
 
 			statement("template<typename T, int Cols, int Rows>");
-			statement("[[clang::optnone]] vec<T, Cols> spvFMulVectorMatrix(vec<T, Rows> v, matrix<T, Cols, Rows> m)");
+			statement("static inline __attribute__((always_inline)) vec<T, Cols> spvFMulVectorMatrix(vec<T, Rows> v, matrix<T, Cols, Rows> m)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("vec<T, Cols> res = vec<T, Cols>(0);");
-			statement("for (uint i = Rows; i > 0; --i)");
-			begin_scope();
-			statement("vec<T, Cols> tmp(0);");
-			statement("for (uint j = 0; j < Cols; ++j)");
-			begin_scope();
-			statement("tmp[j] = m[j][i - 1];");
-			end_scope();
-			statement("res = fma(tmp, vec<T, Cols>(v[i - 1]), res);");
-			end_scope();
+			for (int r = 3; r >= 0; r--)
+			{
+				string r_idx = (r == 0) ? "0" : join(r, " % Rows");
+				statement("if (Rows >= ", r + 1, ")");
+				begin_scope();
+				statement("vec<T, Cols> tmp(0);");
+				for (uint32_t c = 0; c < 4; c++)
+				{
+					string c_idx = (c == 0) ? "0" : join(c, " % Cols");
+					statement("if (Cols >= ", c + 1, ") tmp[", c_idx, "] = m[", c_idx, "][", r_idx, "];");
+				}
+				statement("res = fma(tmp, vec<T, Cols>(v[", r_idx, "]), res);");
+				end_scope();
+			}
 			statement("return res;");
 			end_scope();
 			statement("");
 
 			statement("template<typename T, int Cols, int Rows>");
-			statement("[[clang::optnone]] vec<T, Rows> spvFMulMatrixVector(matrix<T, Cols, Rows> m, vec<T, Cols> v)");
+			statement("static inline __attribute__((always_inline)) vec<T, Rows> spvFMulMatrixVector(matrix<T, Cols, Rows> m, vec<T, Cols> v)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("vec<T, Rows> res = vec<T, Rows>(0);");
-			statement("for (uint i = Cols; i > 0; --i)");
-			begin_scope();
-			statement("res = fma(m[i - 1], vec<T, Rows>(v[i - 1]), res);");
-			end_scope();
+			for (int c = 3; c >= 0; c--)
+			{
+				string c_idx = (c == 0) ? "0" : join(c, " % Cols");
+				statement("if (Cols >= ", c + 1, ") res = fma(m[", c_idx, "], vec<T, Rows>(v[", c_idx, "]), res);");
+			}
 			statement("return res;");
 			end_scope();
 			statement("");
 
 			statement("template<typename T, int LCols, int LRows, int RCols, int RRows>");
-			statement("[[clang::optnone]] matrix<T, RCols, LRows> spvFMulMatrixMatrix(matrix<T, LCols, LRows> l, matrix<T, RCols, RRows> r)");
+			statement("static inline __attribute__((always_inline)) matrix<T, RCols, LRows> spvFMulMatrixMatrix(matrix<T, LCols, LRows> l, matrix<T, RCols, RRows> r)");
 			begin_scope();
+			statement("#pragma clang fp contract(off) reassociate(off)");
 			statement("matrix<T, RCols, LRows> res;");
-			statement("for (uint i = 0; i < RCols; i++)");
-			begin_scope();
-			statement("vec<T, RCols> tmp(0);");
-			statement("for (uint j = 0; j < LCols; j++)");
-			begin_scope();
-			statement("tmp = fma(vec<T, RCols>(r[i][j]), l[j], tmp);");
-			end_scope();
-			statement("res[i] = tmp;");
-			end_scope();
+			for (uint32_t rc = 0; rc < 4; rc++)
+			{
+				string rc_idx = (rc == 0) ? "0" : join(rc, " % RCols");
+				statement("if (RCols >= ", rc + 1, ")");
+				begin_scope();
+				statement("vec<T, LRows> tmp(0);");
+				for (uint32_t lc = 0; lc < 4; lc++)
+				{
+					string r_row = (lc == 0) ? "0" : join(lc, " % RRows");
+					string l_col = (lc == 0) ? "0" : join(lc, " % LCols");
+					statement("if (LCols >= ", lc + 1, ") tmp = fma(vec<T, LRows>(r[", rc_idx, "][", r_row, "]), l[", l_col, "], tmp);");
+				}
+				statement("res[", rc_idx, "] = tmp;");
+				end_scope();
+			}
 			statement("return res;");
 			end_scope();
 			statement("");
@@ -17006,6 +17027,9 @@ bool CompilerMSL::check_physical_type_cast(std::string &expr, const SPIRType *ty
 	return false;
 }
 
+
+static bool type_has_sampler_record(const SPIRType &type);
+
 // Override for MSL-specific syntax instructions
 void CompilerMSL::emit_instruction(const Instruction &instruction)
 {
@@ -17394,7 +17418,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	}
 
 	case OpSMod:
-		MSL_BFOP(spvSMod);
+		if (!try_emit_smod_pow2(ops[0], ops[1], ops[2], ops[3]))
+			MSL_BFOP(spvSMod);
 		break;
 
 	case OpFRem:
@@ -17988,14 +18013,31 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t a = ops[2];
 		uint32_t b = ops[3];
 
+		bool use_spv_fmul = msl_options.invariant_float_math || has_legacy_nocontract(result_type, id);
 		auto &type = get<SPIRType>(result_type);
+		auto col_type = type;
+		col_type.columns = 1;
+		string col_cast = use_spv_fmul ? type_to_glsl_constructor(col_type) : string();
 		string expr = type_to_glsl_constructor(type);
 		expr += "(";
 		for (uint32_t col = 0; col < type.columns; col++)
 		{
-			expr += to_enclosed_unpacked_expression(a);
-			expr += " * ";
-			expr += to_extract_component_expression(b, col);
+			if (use_spv_fmul)
+			{
+				expr += "spvFMul(";
+				expr += to_unpacked_expression(a);
+				expr += ", ";
+				expr += col_cast;
+				expr += "(";
+				expr += to_extract_component_expression(b, col);
+				expr += "))";
+			}
+			else
+			{
+				expr += to_enclosed_unpacked_expression(a);
+				expr += " * ";
+				expr += to_extract_component_expression(b, col);
+			}
 			if (col + 1 < type.columns)
 				expr += ", ";
 		}
@@ -21730,6 +21772,14 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		decl += "thread constant uint*& spvReturnSwzl";
 		has_emitted_args = true;
 	}
+
+	if (sampler_function_returns_record(func))
+	{
+		if (has_emitted_args)
+			decl += ", ";
+		decl += "thread uint2& spvReturnSamplerRec";
+		has_emitted_args = true;
+	}
 	decl += ")";
 	if (ret_ptr_to_native_arr)
 		decl += ret_ptr_arr_suffix;
@@ -23070,6 +23120,12 @@ void CompilerMSL::emit_hoisted_temporary_side_declarations(uint32_t, uint32_t id
 			swizzle_pointer_names.insert(to_name(id));
 		}
 	}
+	if (sampler_function_returns_record(callee))
+	{
+		auto name = join(to_name(id), "_spvSamplerRec");
+		statement("uint2 ", name, " = uint2(0u);");
+		sampler_record_expr_overrides[id] = std::move(name);
+	}
 }
 bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
 {
@@ -23084,6 +23140,11 @@ bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
 	default:
 		return false;
 	}
+}
+
+bool CompilerMSL::sampler_function_returns_record(const SPIRFunction &) const
+{
+	return false;
 }
 
 
@@ -26364,6 +26425,169 @@ void CompilerMSL::flush_image_dependees_for_call(uint32_t callee_id, const uint3
 	}
 	flush_image_dependees_for_vars(target_vars, target_bindings, resolved_backing,
 	                               write_has_aliased, write_has_non_restrict);
+}
+
+bool CompilerMSL::try_get_smod_pow2_masks(uint32_t result_type_id, const SPIRType *lhs_type, uint32_t rhs_id,
+                                          SmallVector<uint64_t> &out_masks) const
+{
+	out_masks.clear();
+	const auto *out_type = maybe_get<SPIRType>(result_type_id);
+	if (!out_type || !lhs_type || out_type->pointer || lhs_type->pointer ||
+	    !out_type->array.empty() || !lhs_type->array.empty() ||
+	    out_type->columns != 1 || lhs_type->columns != 1 ||
+	    out_type->vecsize < 1 || out_type->vecsize > 4 ||
+	    lhs_type->vecsize != out_type->vecsize)
+		return false;
+
+	uint32_t width = out_type->width;
+	if ((width != 8 && width != 16 && width != 32 && width != 64) || lhs_type->width != width)
+		return false;
+
+	auto signed_basetype = to_signed_basetype(width);
+	auto unsigned_basetype = to_unsigned_basetype(width);
+	if ((out_type->basetype != signed_basetype && out_type->basetype != unsigned_basetype) ||
+	    (lhs_type->basetype != signed_basetype && lhs_type->basetype != unsigned_basetype))
+		return false;
+
+	const auto *rhs_const = maybe_get<SPIRConstant>(rhs_id);
+	if (!rhs_const || rhs_const->specialization || rhs_const->columns() != 1 ||
+	    rhs_const->vector_size() != out_type->vecsize)
+		return false;
+
+	const auto &rhs_type = get<SPIRType>(rhs_const->constant_type);
+	if (rhs_type.width != width || rhs_type.vecsize != out_type->vecsize || rhs_type.columns != 1 ||
+	    (rhs_type.basetype != signed_basetype && rhs_type.basetype != unsigned_basetype))
+		return false;
+
+	if (!rhs_const->subconstants.empty())
+	{
+		if (!(rhs_const->replicated && rhs_const->subconstants.size() == 1) &&
+		    rhs_const->subconstants.size() != out_type->vecsize)
+			return false;
+		for (uint32_t sub_id : rhs_const->subconstants)
+		{
+			const auto *sub = maybe_get<SPIRConstant>(sub_id);
+			if (!sub || sub->specialization || !sub->subconstants.empty() ||
+			    sub->columns() != 1 || sub->vector_size() != 1 ||
+			    sub->specialization_constant_id(0, 0) != 0)
+				return false;
+		}
+	}
+
+	out_masks.reserve(out_type->vecsize);
+	for (uint32_t row = 0; row < out_type->vecsize; row++)
+	{
+		if (rhs_const->specialization_constant_id(0, row) != 0)
+			return false;
+
+		const SPIRConstant *elem = rhs_const;
+		uint32_t elem_row = row;
+		if (!rhs_const->subconstants.empty())
+		{
+			elem = &get<SPIRConstant>(rhs_const->subconstants[rhs_const->replicated ? 0 : row]);
+			elem_row = 0;
+		}
+
+		int64_t sv = (width == 64) ? elem->scalar_i64(0, elem_row) :
+		             (width == 16) ? int64_t(elem->scalar_i16(0, elem_row)) :
+		             (width == 8)  ? int64_t(elem->scalar_i8(0, elem_row)) :
+		                             int64_t(elem->scalar_i32(0, elem_row));
+		if (sv <= 0 || (uint64_t(sv) & uint64_t(sv - 1)) != 0)
+			return false;
+
+		out_masks.push_back(uint64_t(sv - 1));
+	}
+
+	return !out_masks.empty();
+}
+
+bool CompilerMSL::try_format_smod_pow2(uint32_t result_type_id, uint32_t lhs_id, uint32_t rhs_id, std::string &out_expr)
+{
+	const auto &lhs_type = expression_type(lhs_id);
+	SmallVector<uint64_t> masks;
+	if (!try_get_smod_pow2_masks(result_type_id, &lhs_type, rhs_id, masks))
+		return false;
+
+	const auto &out_type = get<SPIRType>(result_type_id);
+	SPIRType signed_type = out_type;
+	signed_type.basetype = to_signed_basetype(out_type.width);
+
+	std::string lhs_expr;
+	if (lhs_type.basetype != signed_type.basetype)
+	{
+		lhs_expr = join(bitcast_glsl_op(signed_type, lhs_type), "(", to_unpacked_expression(lhs_id), ")");
+	}
+	else
+	{
+		lhs_expr = to_enclosed_unpacked_expression(lhs_id);
+	}
+
+	SPIRType signed_scalar_type = signed_type;
+	signed_scalar_type.vecsize = 1;
+	std::string int64_type_name = type_to_glsl(signed_scalar_type);
+	auto format_scalar_mask = [&](uint64_t m) -> std::string {
+		if (out_type.width == 64)
+			return convert_to_string(int64_t(m), int64_type_name, backend.long_long_literal_suffix);
+		return convert_to_string(int32_t(m));
+	};
+
+	std::string mask_expr;
+	if (out_type.vecsize == 1)
+	{
+		mask_expr = format_scalar_mask(masks[0]);
+	}
+	else
+	{
+		bool all_equal = true;
+		for (uint32_t i = 1; i < masks.size(); i++)
+		{
+			if (masks[i] != masks[0])
+			{
+				all_equal = false;
+				break;
+			}
+		}
+		mask_expr = type_to_glsl(signed_type);
+		mask_expr += "(";
+		if (all_equal)
+		{
+			mask_expr += format_scalar_mask(masks[0]);
+		}
+		else
+		{
+			for (uint32_t i = 0; i < masks.size(); i++)
+			{
+				if (i != 0)
+					mask_expr += ", ";
+				mask_expr += format_scalar_mask(masks[i]);
+			}
+		}
+		mask_expr += ")";
+	}
+
+	std::string and_expr;
+	if (out_type.width < 32 && out_type.vecsize == 1)
+		and_expr = join(type_to_glsl(signed_type), "(", lhs_expr, " & ", mask_expr, ")");
+	else
+		and_expr = join("(", lhs_expr, " & ", mask_expr, ")");
+
+	if (out_type.basetype != signed_type.basetype)
+		out_expr = bitcast_expression(out_type, signed_type.basetype, and_expr);
+	else
+		out_expr = std::move(and_expr);
+
+	return true;
+}
+
+bool CompilerMSL::try_emit_smod_pow2(uint32_t result_type, uint32_t result_id, uint32_t lhs_id, uint32_t rhs_id)
+{
+	std::string expr;
+	if (!try_format_smod_pow2(result_type, lhs_id, rhs_id, expr))
+		return false;
+
+	emit_op(result_type, result_id, expr, should_forward(lhs_id));
+	inherit_expression_dependencies(result_id, lhs_id);
+	return true;
 }
 
 void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
@@ -35463,8 +35687,13 @@ string CompilerMSL::constant_op_expression(const SPIRConstantOp &cop, bool insid
 	switch (cop.opcode)
 	{
 	case OpSMod:
+	{
+		std::string reduced;
+		if (try_format_smod_pow2(cop.basetype, cop.arguments[0], cop.arguments[1], reduced))
+			return reduced;
 		add_spv_func_and_recompile(SPVFuncImplSMod);
 		return join("spvSMod(", to_expression(cop.arguments[0]), ", ", to_expression(cop.arguments[1]), ")");
+	}
 	case OpQuantizeToF16:
 		add_spv_func_and_recompile(SPVFuncImplQuantizeToF16);
 		return join("spvQuantizeToF16(", to_expression(cop.arguments[0]), ")");
@@ -38207,7 +38436,12 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 	switch (opcode)
 	{
 	case OpSMod:
+	{
+		SmallVector<uint64_t> masks;
+		if (length >= 4 && self.try_get_smod_pow2_masks(args[0], get_expression_result_type(args[2]), args[3], masks))
+			break;
 		return SPVFuncImplSMod;
+	}
 
 	case OpFMod:
 		return SPVFuncImplMod;
