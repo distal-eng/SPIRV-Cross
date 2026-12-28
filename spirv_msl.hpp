@@ -598,7 +598,8 @@ public:
 	{
 		return is_rasterization_disabled && (get_entry_point().model == ExecutionModelVertex ||
 		                                     get_entry_point().model == ExecutionModelTessellationControl ||
-		                                     get_entry_point().model == ExecutionModelTessellationEvaluation);
+		                                     get_entry_point().model == ExecutionModelTessellationEvaluation ||
+		                                     get_entry_point().model == ExecutionModelMeshEXT);
 	}
 
 	// Provide feedback to calling API to allow it to pass an auxiliary

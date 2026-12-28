@@ -1931,7 +1931,8 @@ string CompilerMSL::compile()
 	}
 
 	// Metal vertex functions that define no output must disable rasterization and return void.
-	if (!stage_out_var_id)
+	// Mesh shaders populate mesh_out_per_vertex / mesh_out_per_primitive rather than stage_out_var_id.
+	if (!stage_out_var_id && !is_mesh_shader())
 		is_rasterization_disabled = true;
 
 	// Convert the use of global variables to recursively-passed function parameters
@@ -5138,6 +5139,61 @@ uint32_t CompilerMSL::add_meshlet_block(bool per_primitive)
 			type.member_types.push_back(float_type_id);
 			allocate_synthesized_struct_member_name(type.self, mbr_idx, "gl_PointSize", true, true);
 			set_member_decoration(type.self, mbr_idx, DecorationBuiltIn, BuiltInPointSize);
+		}
+	}
+
+	// Metal requires every mesh vertex struct type to declare a [[position]] member
+	// (metal::mesh<spvPerVertex, ...> fails compilation if spvPerVertex has no [[position]]).
+	// If spvPerVertex has no active/emitted members at all (e.g. an unused gl_MeshVerticesEXT
+	// declaration), drop the struct and fall back to metal::mesh<float4, ...>. If it has >= 1
+	// emitted member (user varyings, active builtins, or synthetic default PointSize) but no
+	// active BuiltInPosition, synthesize a zero-initialized float4 spvSynthPosition [[position]]
+	// with no InterfaceOrigID so inactive gl_PerVertex Position members stay pruned cleanly.
+	if (!per_primitive)
+	{
+		bool has_emitted_member = false;
+		for (uint32_t i = 0; i < uint32_t(type.member_types.size()); i++)
+		{
+			BuiltIn bi = BuiltInMax;
+			if (is_member_builtin(type, i, &bi))
+			{
+				bool synthetic_default_point_size =
+				    bi == BuiltInPointSize &&
+				    !has_extended_member_decoration(type.self, i, SPIRVCrossDecorationInterfaceOrigID);
+				if (synthetic_default_point_size || has_active_builtin(bi, StorageClassOutput) ||
+				    has_active_builtin(bi, StorageClassInput))
+				{
+					has_emitted_member = true;
+					break;
+				}
+			}
+			else
+			{
+				has_emitted_member = true;
+				break;
+			}
+		}
+
+		if (!has_emitted_member)
+		{
+			type.member_types.clear();
+			type.basetype = SPIRType::Void;
+			return 0;
+		}
+
+		if (!has_active_builtin(BuiltInPosition, StorageClassOutput))
+		{
+			uint32_t vec4_type_id = ir.increase_bound_by(1);
+			SPIRType vec4_type { OpTypeVector };
+			vec4_type.basetype = SPIRType::Float;
+			vec4_type.width = 32;
+			vec4_type.vecsize = 4;
+			set<SPIRType>(vec4_type_id, vec4_type);
+
+			uint32_t mbr_idx = uint32_t(type.member_types.size());
+			type.member_types.push_back(vec4_type_id);
+			allocate_synthesized_struct_member_name(type.self, mbr_idx, "spvSynthPosition", false, true);
+			set_member_decoration(type.self, mbr_idx, DecorationBuiltIn, BuiltInPosition);
 		}
 	}
 
@@ -23975,11 +24031,14 @@ string CompilerMSL::to_struct_member(const SPIRType &type, uint32_t member_type_
 
 			is_using_builtin_array = true;
 			std::string result;
+			bool synthetic_default_position =
+			    mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) && builtin == BuiltInPosition &&
+			    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
 			if (has_member_decoration(type.self, index, DecorationBuiltIn) &&
-			    !has_member_decoration(type.self, index, DecorationIndex))
+			    !has_member_decoration(type.self, index, DecorationIndex) && !synthetic_default_position)
 			{
 				// avoid '_RESERVED_IDENTIFIER_FIXUP_' in variable name (skip per-element clip/cull
-				// user varyings which carry DecorationIndex)
+				// user varyings which carry DecorationIndex, and synthesized spvSynthPosition)
 				result = join(type_to_glsl(metallic_type, orig_id, false), " ", qualifier,
 				              builtin_to_glsl(builtin, StorageClassOutput), member_attribute_qualifier(type, index),
 				              array_type, ";");
@@ -24138,13 +24197,16 @@ void CompilerMSL::emit_struct_member(const SPIRType &type, uint32_t member_type_
 		bool synthetic_default_point_size =
 		    mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) && builtin == BuiltInPointSize &&
 		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
+		bool synthetic_default_position =
+		    mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) && builtin == BuiltInPosition &&
+		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
 		// Per-primitive twin: synthesized zero-default Layer / ViewportIndex members
 		// (add_meshlet_block) likewise exist BECAUSE the module never writes the builtin.
 		bool synthetic_default_prim_builtin =
 		    mesh_out_per_primitive != 0 && type.self == ID(mesh_out_per_primitive) &&
 		    (builtin == BuiltInLayer || builtin == BuiltInViewportIndex) &&
 		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
-		if (!synthetic_default_point_size && !synthetic_default_prim_builtin &&
+		if (!synthetic_default_point_size && !synthetic_default_position && !synthetic_default_prim_builtin &&
 		    !has_active_builtin(builtin, StorageClassOutput) && !has_active_builtin(builtin, StorageClassInput))
 		{
 			// Do not emit unused builtins in mesh-output blocks
@@ -24234,6 +24296,10 @@ string CompilerMSL::member_attribute_qualifier(const SPIRType &type, uint32_t in
 					SPIRV_CROSS_THROW("ViewportIndex requires Metal 2.0.");
 				/* fallthrough */
 			case BuiltInPosition:
+				if (is_mesh_shader() && mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) &&
+				    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID))
+					return " [[position]]";
+				/* fallthrough */
 			case BuiltInLayer:
 			case BuiltInCullPrimitiveEXT:
 			case BuiltInPrimitiveShadingRateKHR:
