@@ -703,6 +703,10 @@ struct CLIArguments
 	bool msl_agx_manual_cube_grad_fixup = false;
 	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
+	uint32_t msl_constant_buffer_device_demote_bytes = 0;
+	uint16_t msl_constant_buffer_device_demote_min_descriptors = 0;
+	uint16_t msl_constant_buffer_device_demote_min_loads = 0;
+	uint8_t msl_constant_buffer_device_demote_min_ubos = 0;
 	bool msl_device_atomic64_min_max = false;
 	bool msl_emulate_int64_atomics = false;
 	bool msl_demote_fp64_to_fp32 = false;
@@ -1406,6 +1410,10 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.agx_manual_cube_grad_fixup = args.msl_agx_manual_cube_grad_fixup;
 		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
+		msl_opts.constant_buffer_device_demote_bytes = args.msl_constant_buffer_device_demote_bytes;
+		msl_opts.constant_buffer_device_demote_min_descriptors = args.msl_constant_buffer_device_demote_min_descriptors;
+		msl_opts.constant_buffer_device_demote_min_loads = args.msl_constant_buffer_device_demote_min_loads;
+		msl_opts.constant_buffer_device_demote_min_ubos = args.msl_constant_buffer_device_demote_min_ubos;
 		msl_opts.supports_device_atomic64_min_max = args.msl_device_atomic64_min_max;
 		msl_opts.emulate_device_atomic64 = args.msl_emulate_int64_atomics;
 		msl_opts.demote_fp64_to_fp32 = args.msl_demote_fp64_to_fp32;
@@ -2092,6 +2100,20 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-agx-manual-cube-grad-fixup", [&args](CLIParser &) { args.msl_agx_manual_cube_grad_fixup = true; });
 	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });
+	cbs.add("--msl-constant-buffer-device-demote-bytes",
+	        [&args](CLIParser &parser) { args.msl_constant_buffer_device_demote_bytes = parser.next_uint(); });
+	cbs.add("--msl-constant-buffer-device-demote-min-descriptors", [&args](CLIParser &parser) {
+		uint32_t v = parser.next_uint();
+		args.msl_constant_buffer_device_demote_min_descriptors = v > 65535u ? uint16_t(65535u) : uint16_t(v);
+	});
+	cbs.add("--msl-constant-buffer-device-demote-min-loads", [&args](CLIParser &parser) {
+		uint32_t v = parser.next_uint();
+		args.msl_constant_buffer_device_demote_min_loads = v > 65535u ? uint16_t(65535u) : uint16_t(v);
+	});
+	cbs.add("--msl-constant-buffer-device-demote-min-ubos", [&args](CLIParser &parser) {
+		uint32_t v = parser.next_uint();
+		args.msl_constant_buffer_device_demote_min_ubos = v > 255u ? uint8_t(255u) : uint8_t(v);
+	});
 	cbs.add("--msl-device-atomic64-min-max", [&args](CLIParser &) { args.msl_device_atomic64_min_max = true; });
 	cbs.add("--msl-emulate-int64-atomics", [&args](CLIParser &) { args.msl_emulate_int64_atomics = true; });
 	cbs.add("--msl-demote-fp64-to-fp32", [&args](CLIParser &) { args.msl_demote_fp64_to_fp32 = true; });

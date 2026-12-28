@@ -1017,6 +1017,16 @@ public:
 		// Vertex, TessellationEvaluation, and MeshEXT shaders that explicitly output BuiltInPosition
 		// (MSL >= 2.1, !capture_output_to_buffer). Defaults to false for upstream parity.
 		bool force_position_invariant = false;
+
+		// Minimum statically accessed scalar leaf bytes in a StorageClassUniform Block UBO before
+		// demoting the largest qualifying UBO from `constant` to `const device` to relieve fixed-size
+		// uniform register file saturation (0 disables demotion, preserving upstream output verbatim).
+		uint32_t constant_buffer_device_demote_bytes = 0;
+
+		// Optional secondary pressure floors gating constant_buffer_device_demote_bytes (0 = unconstrained).
+		uint16_t constant_buffer_device_demote_min_descriptors = 0;
+		uint16_t constant_buffer_device_demote_min_loads = 0;
+		uint8_t constant_buffer_device_demote_min_ubos = 0;
 		bool is_ios() const
 		{
 			return platform == iOS;
@@ -2450,7 +2460,41 @@ protected:
 	void mark_struct_may_alias_recursive(uint32_t type_id, std::unordered_set<uint32_t> &visited);
 	std::unordered_set<uint32_t> discrete_aliased_launder_vars;
 	SmallVector<uint32_t> discrete_launder_emitted;
+
+	// Large-UBO constant -> const device demotion analysis (run once per compile() before recompile loop).
+	uint32_t user_interface_limit_id = 0;
+	std::unordered_set<uint32_t> demoted_device_ubo_vars;
 	std::unordered_set<uint32_t> demoted_device_ubo_ids;
+	struct UniformBlockLoadPressureResult
+	{
+		std::unordered_map<uint32_t, uint32_t> uf_parent;
+		std::unordered_set<uint32_t> poisoned_reps;
+		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> rep_roots;
+		std::unordered_map<uint32_t, uint32_t> accessed_member_bytes;
+		std::unordered_map<uint32_t, uint32_t> weighted_loads;
+
+		uint32_t uf_find(uint32_t x) const
+		{
+			auto it = uf_parent.find(x);
+			if (it == end(uf_parent))
+				return x;
+			uint32_t r = x;
+			while (true)
+			{
+				auto rit = uf_parent.find(r);
+				if (rit == end(uf_parent) || rit->second == r)
+					break;
+				r = rit->second;
+			}
+			return r;
+		}
+	};
+	void analyze_uniform_block_load_pressure(const std::vector<uint32_t> &candidate_vars,
+	                                         bool require_single_root_in_class,
+	                                         bool track_array_indices,
+	                                         UniformBlockLoadPressureResult &out) const;
+	void analyze_large_ubo_device_demotion();
+	void propagate_const_device_iub_callee_params();
 	bool is_demoted_device_ubo_id(uint32_t id, const SPIRVariable *var = nullptr) const;
 
 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
@@ -3658,6 +3702,9 @@ protected:
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;
+	std::unordered_map<SetBindingPair, uint32_t, InternalHasher> inline_uniform_block_extents;
+	std::unordered_set<uint32_t> const_device_uniform_callee_params;
+	std::unordered_set<uint32_t> const_uniform_iub_callee_params;
 
 	// Sets whose buffers the driver binds directly, with no Vulkan descriptor
 	// and so no buffer-size entry behind them. Deliberately NOT a mask over kMaxArgumentBuffers the
