@@ -2805,6 +2805,31 @@ string CompilerMSL::compile()
 	if (msl_options.force_active_argument_buffer_resources)
 		activate_argument_buffer_resources();
 
+	if (uses_sampler_records())
+	{
+		analyze_sampler_record_usage();
+		bool needs_sampler_records_buffer_def = false;
+		ir.for_each_typed_id<SPIRVariable>(
+		    [&](uint32_t self, SPIRVariable &var)
+		    {
+			    if (is_dynamic_sampler_record_variable(var) &&
+			        (msl_options.sampler_records_per_stage_buffer || is_ray_tracing_stage() ||
+			         !descriptor_set_is_argument_buffer(get_decoration(self, DecorationDescriptorSet))))
+				    needs_sampler_records_buffer_def = true;
+		    });
+
+		if (needs_sampler_records_buffer_def)
+		{
+			uint32_t var_id = build_constant_uint2_array_pointer();
+			set_name(var_id, "spvSamplerRecords");
+			// This should never match anything.
+			set_decoration(var_id, DecorationDescriptorSet, kSamplerRecordsBufferBinding);
+			set_decoration(var_id, DecorationBinding, msl_options.sampler_records_buffer_index);
+			set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexPrimary,
+			                        msl_options.sampler_records_buffer_index);
+			sampler_records_buffer_id = var_id;
+		}
+	}
 
 	robust_zero_buffer_id = 0;
 	used_robust_zero_buffer = false;
@@ -25730,9 +25755,188 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break; // Nothing to do in the body
 
 	case OpConvertUToAccelerationStructureKHR:
-		SPIRV_CROSS_THROW("ConvertUToAccelerationStructure is not supported in MSL.");
-	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
-		SPIRV_CROSS_THROW("BindingTableRecordOffset is not supported in MSL.");
+	{
+		// An acceleration structure IS its Vulkan
+		// device address, so the conversion is the identity. A 64-bit scalar passes through; the
+		// two-component 32-bit form is assembled low word first (SPIR-V: "the first component is
+		// the least-significant word").
+		auto &src_type = expression_type(ops[2]);
+		string expr;
+		if (src_type.vecsize == 2)
+			expr = join("((ulong(", to_extract_component_expression(ops[2], 1), ") << 32ul) | ulong(",
+			            to_extract_component_expression(ops[2], 0), "))");
+		else
+			expr = join("ulong(", to_expression(ops[2]), ")");
+		emit_op(ops[0], ops[1], expr, should_forward(ops[2]));
+		inherit_expression_dependencies(ops[1], ops[2]);
+		break;
+	}
+
+	case OpTraceRayKHR:
+	{
+		// Traces may originate in raygen (depth 1) or in closest-hit/miss
+		// (recursion; spvTraceRay saves and restores the caller's current-ray/hit
+		// context block, so a nested trace is transparent to the calling stage).
+		switch (get_execution_model())
+		{
+		case ExecutionModelRayGenerationKHR:
+		case ExecutionModelClosestHitKHR:
+		case ExecutionModelMissKHR:
+			break;
+		default:
+			SPIRV_CROSS_THROW("OpTraceRayKHR is only supported in raygen, closest-hit, and miss stages.");
+		}
+		rt_stage_control_require_entry("OpTraceRayKHR");
+		flush_variable_declaration(ops[10]);
+		if (msl_options.rt_intersection_function_buffer)
+		{
+			add_spv_func_and_recompile(SPVFuncImplRaySchedulerParams);
+			add_spv_func_and_recompile(SPVFuncImplRayTravPayload);
+		}
+		add_spv_func_and_recompile(SPVFuncImplRayDispatchContext);
+		// Constant-folded plain fast path: constant ray flags containing every
+		// rt_plain_trace_flags_mask bit prove no traversal-time function can run
+		// during this trace, so it can use the plain intersector and skip the
+		// ray_data traversal payload (see emit_rt_trace_ray_func).
+		bool plain_fold = rt_trace_ray_is_plain_folded(ops);
+		// The TLAS address is evaluated ONCE into a scoped local, and the typed Metal
+		// handle is derived HERE, in the stage function, by one unconditional load — never
+		// inside the trace helper, and with no null handling in front of the trace (see
+		// emit_rt_trace_ray_func: both were measured slow on the hardware path). The scope keeps
+		// the local's name free for the next trace in the same block; the statement has no
+		// result id, so nothing is declared inside it that a later statement could need.
+		bool use_ifb_call = msl_options.rt_intersection_function_buffer && !plain_fold && !rt_software_traversal;
+		const auto *flags_const = maybe_get<SPIRConstant>(ops[1]);
+		bool const_skip_chit = flags_const && !flags_const->specialization &&
+		                       (flags_const->scalar() & RayFlagsSkipClosestHitShaderKHRMask) != 0u;
+		bool use_skip_chit_helper = const_skip_chit && msl_options.rt_has_closest_hit_stage &&
+		                            !use_ifb_call && (!rt_software_traversal || plain_fold);
+		bool use_ifb_skip_chit_helper = const_skip_chit && use_ifb_call;
+		if (use_ifb_skip_chit_helper)
+			add_spv_func_and_recompile(SPVFuncImplRayTraceRayIFBSkipChit);
+		if (use_skip_chit_helper)
+			add_spv_func_and_recompile(SPVFuncImplRayTraceRaySkipChit);
+		if (!use_skip_chit_helper && plain_fold)
+			add_spv_func_and_recompile(SPVFuncImplRayTraceRayPlainFold);
+		string call_args = join("(spvCtx, spvTlasFromAddress(spvTlasAddr), spvTlasAddr, ",
+		                        to_expression(ops[1]), ", ", to_expression(ops[2]), ", ", to_expression(ops[3]), ", ",
+		                        to_expression(ops[4]), ", ", to_expression(ops[5]), ", ", to_expression(ops[6]), ", ",
+		                        to_expression(ops[7]), ", ", to_expression(ops[8]), ", ", to_expression(ops[9]), ", &",
+		                        to_expression(ops[10]));
+		if (use_ifb_call)
+			call_args += ", spvTP";
+		if (plain_fold || !rt_software_traversal)
+			call_args += ", spvLocalHitAttrs";
+		call_args += ");";
+		begin_scope();
+		statement("ulong spvTlasAddr = ", to_non_uniform_aware_expression(ops[0]), ";");
+		// The ifb flavor folds the payload copy size at compile time via
+		// `template <uint spvPayloadBytes>` and reuses the caller's hoisted spvTP / spvLocalHitAttrs;
+		// constant SkipClosestHit hardware traces route to on-demand spvTraceRay{IFB,}SkipChit.
+		const char *trace_fn = use_ifb_skip_chit_helper ? "spvTraceRayIFBSkipChit"
+		                     : (use_skip_chit_helper ? "spvTraceRaySkipChit"
+		                                             : (plain_fold ? "spvTraceRayPlain" : "spvTraceRay"));
+		string tmpl_args;
+		if (use_ifb_call)
+			tmpl_args = join("<(uint)sizeof(", to_expression(ops[10]), ")>");
+		statement(trace_fn, tmpl_args, call_args);
+		end_scope();
+		// The dispatched closest-hit/miss stage writes the payload variable
+		// through the context; invalidate any forwarded loads of it.
+		register_write(ops[10]);
+		// Synchronous RT trace may invoke hit/miss shaders with writable bindings for
+		// the same (set, binding) or BDA targets.
+		flush_rt_call_state();
+		break;
+	}
+
+	case OpExecuteCallableKHR:
+	{
+		if (msl_options.rt_monolithic_stage)
+			SPIRV_CROSS_THROW("OpExecuteCallableKHR is not supported in rt_monolithic_stage mode.");
+		switch (get_execution_model())
+		{
+		case ExecutionModelRayGenerationKHR:
+		case ExecutionModelClosestHitKHR:
+		case ExecutionModelMissKHR:
+		case ExecutionModelCallableKHR:
+			break;
+		default:
+			SPIRV_CROSS_THROW("OpExecuteCallableKHR is only supported in raygen, closest-hit, miss, and callable stages.");
+		}
+		rt_stage_control_require_entry("OpExecuteCallableKHR");
+		flush_variable_declaration(ops[1]);
+		add_spv_func_and_recompile(SPVFuncImplRayDispatchContext);
+		statement("spvExecuteCallable(spvCtx, ", to_expression(ops[0]), ", &", to_expression(ops[1]), ");");
+		// The dispatched callable stage writes the callable-data variable
+		// through the context; invalidate any forwarded loads of it.
+		register_write(ops[1]);
+		// Synchronous callable stage may mutate the same (set, binding) SSBOs or BDA targets.
+		flush_rt_call_state();
+		break;
+	}
+
+	case OpReportIntersectionKHR:
+	{
+		if (get_execution_model() != ExecutionModelIntersectionKHR)
+			SPIRV_CROSS_THROW("OpReportIntersectionKHR is only supported in intersection stages.");
+		rt_stage_control_require_entry("OpReportIntersectionKHR");
+		// Software traversal: the report goes through the dispatch context instead of
+		// the ray_data traversal payload, and the helper runs the group's any-hit itself so
+		// the opcode's RESULT still means "the hit was accepted" (a reject by
+		// OpIgnoreIntersectionKHR must make this return false, which is why the any-hit
+		// cannot simply be run by the loop after this returns).
+		if (rt_software_traversal)
+		{
+			add_spv_func_and_recompile(SPVFuncImplRayDispatchContext);
+			uint32_t sw_attr_var = get_hit_attribute_variable_id();
+			string sw_attr_args = "nullptr, 0u";
+			if (sw_attr_var)
+			{
+				flush_variable_declaration(sw_attr_var);
+				sw_attr_args = join("&", to_name(sw_attr_var), ", (uint)sizeof(", to_name(sw_attr_var), ")");
+			}
+			emit_op(ops[0], ops[1],
+			        join("spvReportIntersectionSW(spvCtx, ", to_expression(ops[2]), ", ",
+			             to_expression(ops[3]), ", ", sw_attr_args, ")"),
+			        false);
+			// Software traversal synchronously invokes any-hit before returning.
+			flush_rt_call_state();
+			break;
+		}
+		add_spv_func_and_recompile(SPVFuncImplRaySchedulerParams);
+		add_spv_func_and_recompile(SPVFuncImplRayTravPayload);
+		// spvReportIntersection accepts in-range reports against the shrinking
+		// committed range (spvCommittedT, also the RayTmaxKHR the stage sees),
+		// records the hit kind, and snapshots the stage's hit-attribute variable.
+		uint32_t attr_var = get_hit_attribute_variable_id();
+		string attr_args = "nullptr, 0u";
+		if (attr_var)
+		{
+			flush_variable_declaration(attr_var);
+			attr_args = join("&", to_name(attr_var), ", (uint)sizeof(", to_name(attr_var), ")");
+		}
+		// Call mode: the embedded any-hit needs the candidate ids and world ray,
+		// forwarded from this intersection function's own parameters.
+		if (!rt_embedded_any_hit_name.empty())
+			attr_args += ", spvInstanceId, spvUserInstanceId, spvGeometryId, spvPrimitiveId, "
+			             "spvWorldRayOrigin, spvWorldRayDirection, "
+			             "spvObjectRayOrigin, spvObjectRayDirection, spvObjectToWorld, spvWorldToObject";
+		emit_op(ops[0], ops[1],
+		        join("spvReportIntersection(spvTrav, spvRetVal, spvCommittedT, spvRayTMin, ",
+		             to_expression(ops[2]), ", ", to_expression(ops[3]), ", ", attr_args, ")"),
+		        false);
+		// Embedded any-hit runs synchronously inside spvReportIntersection; plain HW IFB
+		// intersection executes no callee shader before returning and preserves immutable CSE.
+		if (!rt_embedded_any_hit_name.empty())
+			flush_rt_call_state();
+		else
+		{
+			flush_control_dependent_expressions(current_emitting_block->self);
+			apply_emit_rt_cross_stage_dirty();
+		}
+		break;
+	}
 
 	case OpReadClockKHR:
 	{
@@ -31279,6 +31483,9 @@ CompilerMSL::SamplerReduceSite CompilerMSL::get_sampler_reduce_site(const Instru
 		site.family = SPVFuncImplSampleReduceBias;
 	else
 		site.family = SPVFuncImplSampleReduceImplicit;
+	if ((site.family == SPVFuncImplSampleReduceImplicit || site.family == SPVFuncImplSampleReduceBias) &&
+	    (is_ray_tracing_stage() || is_intersection_function_stage()))
+		return SamplerReduceSite{};
 	site.has_min_lod = (flags & ImageOperandsMinLodMask) != 0;
 
 	if (source.kind == SamplerRecordSource::Constant)
@@ -54672,6 +54879,7 @@ string CompilerMSL::entry_point_args_argument_buffer(bool append_comma)
 	// share one signature hash (see emit_intersection_function_stage_prologue()).
 	if (is_intersection_function_stage())
 	{
+		add_spv_func_and_recompile(SPVFuncImplRaySchedulerParams);
 		add_spv_func_and_recompile(SPVFuncImplRayTravPayload);
 		// Embedded any-hit: a plain [[visible]] function with the frozen embedded
 		// signature — no intersection-function parameter attributes; the caller
@@ -54708,6 +54916,27 @@ string CompilerMSL::entry_point_args_argument_buffer(bool append_comma)
 			ep_args += ", ";
 		return ep_args;
 	}
+
+	// Ray tracing stages have a single uniform signature so they can share one
+	// visible function table: everything (descriptor set argument buffers, push
+	// constants, builtins, payload pointers, SBT regions) is reached through the
+	// dispatch context in the stage prologue. See emit_ray_tracing_stage_prologue().
+	if (is_ray_tracing_stage())
+	{
+		// The ifb flavor of spvTraceRay (emitted with the dispatch context)
+		// references the traversal payload struct, so emit that first.
+		if (msl_options.rt_intersection_function_buffer || sampler_records_buffer_id != 0 || used_robust_zero_buffer ||
+		    (dynamic_offsets_buffer_id != 0 && has_active_dynamic_buffer()))
+			add_spv_func_and_recompile(SPVFuncImplRaySchedulerParams);
+		if (msl_options.rt_intersection_function_buffer)
+			add_spv_func_and_recompile(SPVFuncImplRayTravPayload);
+		add_spv_func_and_recompile(SPVFuncImplRayDispatchContext);
+		string ep_args = "thread spvDispatchContext& spvCtx";
+		if (append_comma)
+			ep_args += ", ";
+		return ep_args;
+	}
+
 	string ep_args = entry_point_arg_stage_in();
 	Bitset claimed_bindings;
 	if (robust_zero_buffer_id != 0 && msl_options.robust_zero_buffer_index < 64)
@@ -67968,6 +68197,14 @@ void CompilerMSL::analyze_argument_buffers()
 			{
 				set_needs_buffer_sizes[desc_set] = true;
 				needs_buffer_sizes = true;
+			}
+
+			// Check if this descriptor set needs a sampler records array.
+			if (!msl_options.sampler_records_per_stage_buffer && !is_ray_tracing_stage() &&
+			    is_dynamic_sampler_record_variable(var))
+			{
+				set_needs_sampler_records[desc_set] = true;
+				needs_sampler_records = true;
 			}
 		}
 	});
