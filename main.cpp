@@ -683,6 +683,7 @@ struct CLIArguments
 	bool msl_runtime_array_rich_descriptor = false;
 	bool msl_replace_recursive_inputs = false;
 	bool msl_readwrite_texture_fences = true;
+	bool msl_memory_model_fences = true;
 	bool msl_agx_manual_cube_grad_fixup = false;
 	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
@@ -995,6 +996,9 @@ static void print_help_msl()
 	                "\t\tread_write texture. MSL does not guarantee coherence between writes and later reads\n"
 	                "\t\tof read_write textures. If you don't rely on this, you can disable this for a\n"
 	                "\t\tpossible performance improvement.\n"
+	                "\t[--msl-no-memory-model-fences]:\n\t\tDo not lower the ordering of memory semantics (Release / Acquire /\n"
+	                "\t\tAcquireRelease / SequentiallyConsistent on atomics, MakeTexelAvailable / MakeTexelVisible on\n"
+	                "\t\timage operands) to atomic_thread_fence on MSL 3.2+. Reproduces legacy relaxed-only emission.\n"
 	                "\t[--msl-agx-manual-cube-grad-fixup]:\n\t\tManually transform cube texture gradients.\n"
 	                "\t\tAll released Apple Silicon GPUs to date ignore one of the three partial derivatives\n"
 	                "\t\tbased on the selected major axis, and expect the remaining derivatives to be\n"
@@ -1332,6 +1336,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.replace_recursive_inputs = args.msl_replace_recursive_inputs;
 		msl_opts.input_attachment_is_ds_attachment = args.msl_input_attachment_is_ds_attachment;
 		msl_opts.readwrite_texture_fences = args.msl_readwrite_texture_fences;
+		msl_opts.memory_model_fences = args.msl_memory_model_fences;
 		msl_opts.agx_manual_cube_grad_fixup = args.msl_agx_manual_cube_grad_fixup;
 		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
@@ -1936,6 +1941,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-sample-dref-lod-array-as-grad",
 	        [&args](CLIParser &) { args.msl_sample_dref_lod_array_as_grad = true; });
 	cbs.add("--msl-no-readwrite-texture-fences", [&args](CLIParser &) { args.msl_readwrite_texture_fences = false; });
+	cbs.add("--msl-no-memory-model-fences", [&args](CLIParser &) { args.msl_memory_model_fences = false; });
 	cbs.add("--msl-agx-manual-cube-grad-fixup", [&args](CLIParser &) { args.msl_agx_manual_cube_grad_fixup = true; });
 	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });

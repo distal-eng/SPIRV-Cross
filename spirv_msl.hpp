@@ -509,6 +509,38 @@ public:
 		// Note: Only Apple's GPU compiler takes advantage of the lack of coherency, so make sure to test on Apple GPUs if you disable this.
 		bool readwrite_texture_fences = true;
 
+		// Lower the ORDERING half of SPIR-V memory semantics that Metal's atomic
+		// functions cannot express. Every MSL atomic function takes memory_order_relaxed only, so an
+		// atomic whose semantics carry Release / Acquire / AcquireRelease / SequentiallyConsistent
+		// (the Vulkan memory model's message-passing primitives) was emitted with NO ordering at all,
+		// and image message passing raced inside one dispatch (e.g. Vulkan CTS
+		// dEQP-VK.memory_model.write_after_read.* image message-passing tests).
+		//
+		// When set, and only on MSL 3.2+ (the first version with atomic_thread_fence taking an order
+		// and a scope — the same line emit_barrier() draws), for an atomic with semantics S and
+		// memory scope M:
+		//   classes = S's storage-class bits: Uniform|CrossWorkgroup -> mem_device,
+		//             Workgroup|Subgroup -> mem_threadgroup, Image -> mem_texture;
+		//   Release | AcquireRelease | SequentiallyConsistent -> a fence BEFORE the atomic,
+		//   Acquire | AcquireRelease | SequentiallyConsistent -> a fence AFTER it,
+		//   each `atomic_thread_fence(<classes>, memory_order_seq_cst, <scope from M>)`, where
+		//   Device / QueueFamily / CrossDevice -> thread_scope_device, Workgroup ->
+		//   thread_scope_threadgroup, Subgroup -> thread_scope_simdgroup, and Invocation /
+		//   ShaderCallKHR emit nothing (in this fork a shader call runs in the calling thread).
+		//   OpAtomicCompareExchange uses the union of its Equal and Unequal semantics.
+		// The texel availability / visibility operands get the same fence with mem_texture:
+		// OpImageWrite ... MakeTexelAvailable -> AFTER the write; OpImageRead / OpImageFetch ...
+		// MakeTexelVisible -> BEFORE the read.
+		// Relaxed semantics, or semantics with no storage class Metal can fence, emit NOTHING new,
+		// so the output is byte-identical to the unset option for them. Below MSL 3.2 nothing is
+		// emitted either.
+		// It also lets OpMemoryBarrier through in vertex, fragment and every other execution
+		// model on MSL 3.2+ (emit_barrier used to drop it outside compute / task / mesh / tesc), with
+		// the Workgroup / Subgroup classes ignored there and nothing emitted when no class is left.
+		//
+		// Default TRUE. Disabling reproduces legacy relaxed-only atomic emission; part of the shader-cache key.
+		bool memory_model_fences = true;
+
 		// Metal 3.1 introduced a Metal regression bug which causes infinite recursion during 
 		// Metal's analysis of an entry point input structure that is itself recursive. Enabling
 		// this option will replace the recursive input declaration with a alternate variable of
@@ -1598,6 +1630,11 @@ protected:
 	                         uint32_t mem_order_1, uint32_t mem_order_2, bool has_mem_order_2, uint32_t op0, uint32_t op1 = 0,
 	                         bool op1_is_pointer = false, bool op1_is_literal = false, uint32_t op2 = 0);
 	const char *get_memory_order(uint32_t spv_mem_sem);
+	// Options::memory_model_fences — see that option for the whole rule.
+	void emit_atomic_order_fence(uint32_t ptr, uint32_t id_mem_scope, uint32_t id_mem_sem_1, uint32_t id_mem_sem_2,
+	                             bool before);
+	void emit_texel_order_fence(const uint32_t *image_operands, uint32_t length, uint32_t flag);
+	bool emit_memory_model_fence(const std::string &mem_flags, uint32_t mem_scope);
 	void add_pragma_line(const std::string &line, bool recompile_on_unique);
 	void add_typedef_line(const std::string &line);
 	void emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uint32_t id_mem_sem);

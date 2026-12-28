@@ -18319,6 +18319,10 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	// Atomics
+	// Every MSL atomic function is memory_order_relaxed, so the ORDERING half of
+	// the SPIR-V semantics is lowered to atomic_thread_fence around the call — before it for a release,
+	// after it for an acquire (Options::memory_model_fences has the whole rule). The memory scope is
+	// ops[3] for every opcode here except OpAtomicStore, whose operands start at the pointer (ops[1]).
 	case OpAtomicExchange:
 	{
 		uint32_t result_type = ops[0];
@@ -18326,7 +18330,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t ptr = ops[2];
 		uint32_t mem_sem = ops[4];
 		uint32_t val = ops[5];
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, true);
 		emit_atomic_func_op(result_type, id, "atomic_exchange", opcode, mem_sem, mem_sem, false, ptr, val);
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, false);
 		break;
 	}
 
@@ -18339,9 +18345,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t mem_sem_fail = ops[5];
 		uint32_t val = ops[6];
 		uint32_t comp = ops[7];
+		// The union of the Equal and Unequal semantics: which one applies is known only at run time.
+		emit_atomic_order_fence(ptr, ops[3], mem_sem_pass, mem_sem_fail, true);
 		emit_atomic_func_op(result_type, id, "atomic_compare_exchange_weak", opcode,
 		                    mem_sem_pass, mem_sem_fail, true,
 		                    ptr, comp, true, false, val);
+		emit_atomic_order_fence(ptr, ops[3], mem_sem_pass, mem_sem_fail, false);
 		break;
 	}
 
@@ -18355,7 +18364,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t ptr = ops[2];
 		uint32_t mem_sem = ops[4];
 		check_atomic_image(ptr);
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, true);
 		emit_atomic_func_op(result_type, id, "atomic_load", opcode, mem_sem, mem_sem, false, ptr, 0);
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, false);
 		break;
 	}
 
@@ -18367,7 +18378,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t mem_sem = ops[2];
 		uint32_t val = ops[3];
 		check_atomic_image(ptr);
+		emit_atomic_order_fence(ptr, ops[1], mem_sem, 0, true);
 		emit_atomic_func_op(result_type, id, "atomic_store", opcode, mem_sem, mem_sem, false, ptr, val);
+		emit_atomic_order_fence(ptr, ops[1], mem_sem, 0, false);
 		break;
 	}
 
@@ -18379,9 +18392,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		uint32_t ptr = ops[2];                                                                                   \
 		uint32_t mem_sem = ops[4];                                                                               \
 		uint32_t val = valsrc;                                                                                   \
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, true);                                                  \
 		emit_atomic_func_op(result_type, id, "atomic_fetch_" #op, opcode,                                        \
 		                    mem_sem, mem_sem, false, ptr, val,                                                   \
 		                    false, valconst);                                                                    \
+		emit_atomic_order_fence(ptr, ops[3], mem_sem, 0, false);                                                 \
 	} while (false)
 
 #define MSL_AFMO(op) MSL_AFMO_IMPL(op, ops[5], false)
@@ -18634,6 +18649,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		}
 
 		// MakeTexelAvailable -> a mem_texture fence AFTER the write.
+		emit_texel_order_fence(&ops[3], instruction.length - 3, ImageOperandsMakeTexelAvailableMask);
 
 		if (p_var && variable_storage_is_aliased(*p_var))
 			flush_all_aliased_variables();
@@ -19928,6 +19944,16 @@ void CompilerMSL::emit_texture_op(const Instruction &i, bool sparse)
 	if (sparse)
 		SPIRV_CROSS_THROW("Sparse feedback not yet supported in MSL.");
 
+	// MakeTexelVisible -> a mem_texture fence BEFORE the read. The image operands
+	// of OpImageRead / OpImageFetch follow <result type> <result> <image> <coordinate>. The sparse
+	// reads would take it too, but sparse feedback throws above.
+	if (i.op == OpImageRead || i.op == OpImageFetch)
+	{
+		auto *ops = stream(i);
+		if (i.length > 4)
+			emit_texel_order_fence(&ops[4], i.length - 4, ImageOperandsMakeTexelVisibleMask);
+	}
+
 	if (msl_options.use_framebuffer_fetch_subpasses)
 	{
 		auto *ops = stream(i);
@@ -20040,10 +20066,42 @@ void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uin
 {
 	auto model = get_execution_model();
 
-	if (model != ExecutionModelGLCompute && model != ExecutionModelTaskEXT &&
-	    model != ExecutionModelMeshEXT && !is_tesc_shader())
+	// An OpMemoryBarrier (id_exe_scope == 0) is lowered to atomic_thread_fence in
+	// EVERY execution model on MSL 3.2+ under Options::memory_model_fences -- it used to be dropped outside compute /
+	// task / mesh / tesc, so the Vulkan memory model's fence-based message passing in fragment and vertex shaders
+	// (CTS memory_model fence_fence / fence_atomic / atomic_fence) had no ordering at all. Outside those models there
+	// is no threadgroup memory: the Workgroup / Subgroup classes are ignored, and a barrier naming no other class
+	// emits nothing (never mem_none). An OpControlBarrier outside them is still dropped, and with the option OFF or
+	// below MSL 3.2 the legacy relaxed-only behaviour is exact.
+	auto flush_if_barrier_orders_psb = [&]() {
+		uint32_t barrier_sem = 0;
+		uint32_t barrier_scope = 0;
+		if (is_tesc_shader() ||
+		    (id_mem_sem && !try_evaluate_constant_u32(id_mem_sem, barrier_sem)) ||
+		    (id_mem_scope && !try_evaluate_constant_u32(id_mem_scope, barrier_scope)) ||
+		    (barrier_sem & (MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask)) != 0)
+			flush_physical_storage_buffer_dependees();
+	};
+
+	bool fence_model = model == ExecutionModelGLCompute || model == ExecutionModelTaskEXT ||
+	                   model == ExecutionModelMeshEXT || is_tesc_shader();
+	if (!fence_model)
 	{
-		return;
+		if (id_exe_scope != 0 || !msl_options.memory_model_fences || !msl_options.supports_msl_version(3, 2))
+		{
+			flush_if_barrier_orders_psb();
+			return;
+		}
+		// The rule on this new path: a non-constant scope or semantics operand (invalid SPIR-V under Shader) emits
+		// nothing instead of throwing, as the barrier was simply dropped here before. The compute-like models keep
+		// the upstream evaluate_constant_u32() below.
+		uint32_t unused = 0;
+		if ((id_mem_scope && !try_evaluate_constant_u32(id_mem_scope, unused)) ||
+		    (id_mem_sem && !try_evaluate_constant_u32(id_mem_sem, unused)))
+		{
+			flush_physical_storage_buffer_dependees();
+			return;
+		}
 	}
 
 	// Fail closed on non-constant scope/semantics even on fence_model.
@@ -20093,7 +20151,9 @@ void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uin
 			mem_flags += "mem_flags::mem_device";
 
 		// Fix tessellation patch function processing
-		if (is_tesc_shader() || (mem_sem & (MemorySemanticsSubgroupMemoryMask | MemorySemanticsWorkgroupMemoryMask)))
+		// No threadgroup memory outside the compute-like models.
+		if (fence_model &&
+		    (is_tesc_shader() || (mem_sem & (MemorySemanticsSubgroupMemoryMask | MemorySemanticsWorkgroupMemoryMask))))
 		{
 			if (!mem_flags.empty())
 				mem_flags += " | ";
@@ -20106,6 +20166,12 @@ void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uin
 			mem_flags += "mem_flags::mem_texture";
 		}
 
+		// Outside the compute-like models a barrier with no class to fence emits nothing.
+		if (mem_flags.empty() && !fence_model)
+		{
+			flush_if_barrier_orders_psb();
+			return;
+		}
 		if (mem_flags.empty())
 			mem_flags = "mem_flags::mem_none";
 
@@ -20182,6 +20248,210 @@ void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uin
 	assert(current_emitting_block);
 	flush_control_dependent_expressions(current_emitting_block->self);
 	flush_all_active_variables();
+	flush_if_barrier_orders_psb();
+}
+
+// The storage classes of a SPIR-V memory-semantics mask, as MSL mem_flags — or an
+// empty string when the mask names none of the classes Metal can fence (then nothing is emitted).
+static string msl_memory_semantics_fence_flags(uint32_t sem)
+{
+	string flags;
+	auto add = [&](const char *flag) {
+		if (!flags.empty())
+			flags += " | ";
+		flags += flag;
+	};
+	if (sem & (MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask))
+		add("mem_flags::mem_device");
+	if (sem & (MemorySemanticsWorkgroupMemoryMask | MemorySemanticsSubgroupMemoryMask))
+		add("mem_flags::mem_threadgroup");
+	if (sem & MemorySemanticsImageMemoryMask)
+		add("mem_flags::mem_texture");
+	return flags;
+}
+
+// Emits `atomic_thread_fence(<mem_flags>, memory_order_seq_cst, <thread scope>);`
+// for a SPIR-V memory scope, or nothing when the scope needs no fence; returns whether it emitted.
+// Callers have already checked Options::memory_model_fences and the MSL 3.2 line.
+bool CompilerMSL::emit_memory_model_fence(const string &mem_flags, uint32_t mem_scope)
+{
+	if (mem_flags.empty())
+		return false;
+
+	const char *thread_scope = nullptr;
+	switch (mem_scope)
+	{
+	case ScopeCrossDevice:
+	case ScopeDevice:
+	case ScopeQueueFamily:
+		thread_scope = "thread_scope_device";
+		break;
+	case ScopeWorkgroup:
+		thread_scope = "thread_scope_threadgroup";
+		break;
+	case ScopeSubgroup:
+		thread_scope = "thread_scope_simdgroup";
+		break;
+	default:
+		// ScopeInvocation orders nothing with any other invocation. ScopeShaderCallKHR spans the
+		// invocations of one shader call, and in this fork every shader call (a ray tracing stage
+		// dispatched as a visible or intersection function) runs in the calling thread.
+		return false;
+	}
+
+	statement("atomic_thread_fence(", mem_flags, ", memory_order_seq_cst, ", thread_scope, ");");
+	return true;
+}
+
+// The ordering half of an atomic's semantics (Options::memory_model_fences). Called
+// once BEFORE the atomic (a release: Release | AcquireRelease | SequentiallyConsistent) and once AFTER
+// it (an acquire: Acquire | AcquireRelease | SequentiallyConsistent). id_mem_sem_2 is the Unequal
+// semantics of OpAtomicCompareExchange (0 otherwise); the union is used, since which one applies is
+// known only at run time. `ptr` is the atomic's pointer operand.
+void CompilerMSL::emit_atomic_order_fence(uint32_t ptr, uint32_t id_mem_scope, uint32_t id_mem_sem_1,
+                                          uint32_t id_mem_sem_2, bool before)
+{
+	const StorageClass ptr_storage = expression_type(ptr).storage;
+	const bool ptr_device = ptr_storage == StorageClassStorageBuffer ||
+	                        ptr_storage == StorageClassPhysicalStorageBuffer || ptr_storage == StorageClassUniform;
+	const bool ptr_threadgroup = ptr_storage == StorageClassWorkgroup;
+
+	// A non-constant semantics or scope operand is invalid SPIR-V under Shader (spirv-val,
+	// validate_memory_semantics / validate_scopes); emit no fence for it rather than throw, but
+	// fail closed on PSB forwarding when semantics cannot be statically inspected.
+	uint32_t sem = 0;
+	auto eval_non_spec_const_u32 = [&](uint32_t cid, uint32_t &out) -> bool {
+		const auto *c = maybe_get<SPIRConstant>(cid);
+		if (c && c->specialization)
+			return false;
+		return try_evaluate_constant_u32(cid, out);
+	};
+	if (!eval_non_spec_const_u32(id_mem_sem_1, sem))
+	{
+		if (!before)
+			apply_emit_image_barrier(0);
+		flush_physical_storage_buffer_dependees();
+		return;
+	}
+	if (id_mem_sem_2)
+	{
+		uint32_t sem_2 = 0;
+		if (!eval_non_spec_const_u32(id_mem_sem_2, sem_2))
+		{
+			if (!before)
+				apply_emit_image_barrier(0);
+			flush_physical_storage_buffer_dependees();
+			return;
+		}
+		sem |= sem_2;
+	}
+
+	const uint32_t order = before ? uint32_t(MemorySemanticsReleaseMask | MemorySemanticsAcquireReleaseMask |
+	                                         MemorySemanticsSequentiallyConsistentMask) :
+	                                uint32_t(MemorySemanticsAcquireMask | MemorySemanticsAcquireReleaseMask |
+	                                         MemorySemanticsSequentiallyConsistentMask);
+	if ((sem & order) == 0)
+		return;
+
+	const uint32_t class_mask = MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask |
+	                            MemorySemanticsWorkgroupMemoryMask | MemorySemanticsSubgroupMemoryMask |
+	                            MemorySemanticsImageMemoryMask;
+	if ((sem & class_mask) == 0)
+	{
+		if (ptr_device)
+			flush_physical_storage_buffer_dependees();
+		return;
+	}
+
+	// An Acquire/AcqRel/SeqCst atomic naming ImageMemory orders another thread's image writes
+	// into this invocation; dirty image hazards unconditionally so emission matches CFG dataflow.
+	if (!before && (sem & MemorySemanticsImageMemoryMask) != 0)
+		apply_emit_image_barrier(0);
+
+	uint32_t fence_sem = sem;
+	if (ptr_device)
+		fence_sem |= MemorySemanticsUniformMemoryMask;
+	if (ptr_threadgroup)
+		fence_sem |= MemorySemanticsWorkgroupMemoryMask;
+	const bool flushes_psb =
+	    (fence_sem & (MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask)) != 0;
+
+	if (!msl_options.memory_model_fences || !msl_options.supports_msl_version(3, 2))
+	{
+		if (flushes_psb)
+			flush_physical_storage_buffer_dependees();
+		return;
+	}
+
+	uint32_t mem_scope = 0;
+	if (!try_evaluate_constant_u32(id_mem_scope, mem_scope))
+	{
+		flush_physical_storage_buffer_dependees();
+		return;
+	}
+	// An APPLE-GPU WORKAROUND, not a translation rule. A device-memory guard whose semantics also
+	// name threadgroup memory, at Workgroup scope, gets a DEVICE-scope fence.
+	if (ptr_device && mem_scope == ScopeWorkgroup &&
+	    (sem & (MemorySemanticsWorkgroupMemoryMask | MemorySemanticsSubgroupMemoryMask)) != 0)
+		mem_scope = ScopeDevice;
+	if (!emit_memory_model_fence(msl_memory_semantics_fence_flags(fence_sem), mem_scope))
+	{
+		// ScopeShaderCallKHR orders RT shader calls without a Metal fence; still flush PSB dependees.
+		if (flushes_psb)
+			flush_physical_storage_buffer_dependees();
+		return;
+	}
+
+	if (current_emitting_block)
+		flush_control_dependent_expressions(current_emitting_block->self);
+	flush_all_active_variables();
+	if (flushes_psb)
+		flush_physical_storage_buffer_dependees();
+}
+
+// The texel availability / visibility image operands (Options::memory_model_fences).
+// `image_operands` points at the Image Operands mask word, `length` words from it are valid; `flag` is
+// ImageOperandsMakeTexelAvailableMask (the caller emits AFTER its write) or
+// ImageOperandsMakeTexelVisibleMask (the caller emits BEFORE its read).
+// ⚠ Deliberately NO forwarding flush here, unlike the atomic fences: a visibility fence sits before its
+// own read and an availability fence after its own write (both are emitted in place), and an EARLIER
+// read forwarded past either of them is a reordering the memory model permits. A flush would only
+// force extra temporaries into every coherent image access of a Vulkan-memory-model shader.
+void CompilerMSL::emit_texel_order_fence(const uint32_t *image_operands, uint32_t length, uint32_t flag)
+{
+	if (!msl_options.memory_model_fences || !msl_options.supports_msl_version(3, 2))
+		return;
+	if (length == 0 || (image_operands[0] & flag) == 0)
+		return;
+
+	// The operand words follow the mask in increasing bit order (SPIR-V "Image Operands"); every bit
+	// below MakeTexelVisible takes one <id> except Grad, which takes two.
+	static const struct
+	{
+		uint32_t bit;
+		uint32_t words;
+	} operand_words[] = {
+		{ ImageOperandsBiasMask, 1 },        { ImageOperandsLodMask, 1 },
+		{ ImageOperandsGradMask, 2 },        { ImageOperandsConstOffsetMask, 1 },
+		{ ImageOperandsOffsetMask, 1 },      { ImageOperandsConstOffsetsMask, 1 },
+		{ ImageOperandsSampleMask, 1 },      { ImageOperandsMinLodMask, 1 },
+		{ ImageOperandsMakeTexelAvailableMask, 1 }, { ImageOperandsMakeTexelVisibleMask, 1 },
+	};
+	const uint32_t mask = image_operands[0];
+	uint32_t word = 1;
+	for (auto &o : operand_words)
+	{
+		if ((mask & o.bit) == 0)
+			continue;
+		if (o.bit == flag)
+		{
+			uint32_t scope = 0;
+			if (word < length && try_evaluate_constant_u32(image_operands[word], scope))
+				emit_memory_model_fence("mem_flags::mem_texture", scope);
+			return;
+		}
+		word += o.words;
+	}
 }
 
 static bool storage_class_array_is_thread(StorageClass storage, bool is_intersection_stage)
