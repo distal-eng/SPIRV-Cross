@@ -126,6 +126,28 @@ void CompilerMSL::add_msl_resource_binding(const MSLResourceBinding &binding)
 	}
 }
 
+void CompilerMSL::add_msl_subpass_input_color_attachment_mapping(uint32_t input_attachment_index,
+                                                                 uint32_t color_attachment_index)
+{
+	subpass_input_color_map[input_attachment_index] = color_attachment_index;
+}
+
+void CompilerMSL::add_msl_fragment_output_color_attachment_mapping(uint32_t vulkan_location,
+                                                                   uint32_t color_attachment_index)
+{
+	frag_output_color_map[vulkan_location] = color_attachment_index;
+}
+
+bool CompilerMSL::is_msl_subpass_input_framebuffer_fetched(uint32_t var_id) const
+{
+	return id_is_msl_framebuffer_fetch(var_id);
+}
+
+bool CompilerMSL::has_demoted_msl_framebuffer_fetch_subpass_input() const
+{
+	return has_demoted_fbfetch_subpass_input;
+}
+
 void CompilerMSL::add_dynamic_buffer(uint32_t desc_set, uint32_t binding, uint32_t index)
 {
 	SetBindingPair pair = { desc_set, binding };
@@ -387,7 +409,8 @@ void CompilerMSL::build_implicit_builtins()
 				return;
 
 			// Use Metal's native frame-buffer fetch API for subpass inputs.
-			if (need_subpass_input && (!msl_options.use_framebuffer_fetch_subpasses))
+			// Only synthesize/mark texture-fetch builtins if at least one subpass input stays on texture2d.
+			if (need_texture_subpass_input)
 			{
 				switch (builtin)
 				{
@@ -547,7 +570,7 @@ void CompilerMSL::build_implicit_builtins()
 		// Use Metal's native frame-buffer fetch API for subpass inputs.
 		if ((!has_frag_coord || (msl_options.multiview && !has_view_idx) ||
 		     (msl_options.arrayed_subpass_input && !msl_options.multiview && !has_layer)) &&
-		    (!msl_options.use_framebuffer_fetch_subpasses) && need_subpass_input)
+		    need_texture_subpass_input)
 		{
 			if (!has_frag_coord)
 			{
@@ -1840,6 +1863,31 @@ void CompilerMSL::emit_entry_point_declarations()
 		statement(addr_space, " auto& ", name, " = *spvLaunderPtr(&", name, "_spvRaw);");
 	}
 	discrete_launder_emitted.clear();
+
+	for (const auto &alias_pair : fbfetch_color_aliases)
+	{
+		uint32_t alias_var_id = alias_pair.first;
+		uint32_t primary_var_id = alias_pair.second;
+		const auto &alias_var = get<SPIRVariable>(alias_var_id);
+		const auto &primary_var = get<SPIRVariable>(primary_var_id);
+		const auto &alias_type = get_variable_data_type(alias_var);
+		const auto &primary_type = get_variable_data_type(primary_var);
+		const auto &alias_elem = get<SPIRType>(alias_type.image.type);
+		const auto &primary_elem = get<SPIRType>(primary_type.image.type);
+		auto alias_vec = alias_elem;
+		alias_vec.vecsize = 4;
+		string rhs = to_name(primary_var_id);
+		if (alias_elem.basetype != primary_elem.basetype)
+		{
+			if (alias_elem.width == primary_elem.width)
+				rhs = bitcast_expression(alias_vec, primary_elem.basetype, rhs);
+			else
+				rhs = join(type_to_glsl(alias_vec), "(", rhs, ")");
+		}
+		statement(type_to_glsl(alias_vec), " ", to_name(alias_var_id), " = ", rhs, ";");
+	}
+	fbfetch_color_aliases.clear();
+
 	// Emit disabled fragment outputs.
 	std::sort(disabled_frag_outputs.begin(), disabled_frag_outputs.end());
 	for (uint32_t var_id : disabled_frag_outputs)
@@ -1971,6 +2019,7 @@ string CompilerMSL::compile()
 	analyze_sampled_image_usage();
 	analyze_interlocked_resource_usage();
 	analyze_workgroup_variables();
+	analyze_subpass_input_framebuffer_fetch();
 	preprocess_op_codes();
 	analyze_physical_storage_buffer_immutability();
 	analyze_storage_buffer_pointer_qualifiers();
@@ -2295,7 +2344,7 @@ void CompilerMSL::preprocess_op_codes()
 	// that function would add gl_FragCoord.
 	if (preproc.needs_sample_id || msl_options.force_sample_rate_shading ||
 	    (is_sample_rate() && (active_input_builtins.get(BuiltInFragCoord) ||
-	                          (need_subpass_input_ms && !msl_options.use_framebuffer_fetch_subpasses))))
+	                          need_texture_subpass_input_ms)))
 		needs_sample_id = true;
 	if (preproc.needs_helper_invocation || active_input_builtins.get(BuiltInHelperInvocation))
 		needs_helper_invocation = true;
@@ -2450,6 +2499,7 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 	processed_func_ids.insert(func_id);
 
 	auto &func = get<SPIRFunction>(func_id);
+	std::unordered_map<uint32_t, uint32_t> local_copy_origins;
 
 	// Recursively establish global args added to functions on which we depend.
 	for (auto block : func.blocks)
@@ -2480,7 +2530,7 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				// Use Metal's native frame-buffer fetch API for subpass inputs.
 				auto &type = get<SPIRType>(ops[0]);
 				if (type.basetype == SPIRType::Image && type.image.dim == DimSubpassData &&
-				    (!msl_options.use_framebuffer_fetch_subpasses))
+				    !id_is_msl_framebuffer_fetch(base_id))
 				{
 					// Implicitly reads gl_FragCoord.
 					assert(builtin_frag_coord_id != 0);
@@ -2499,6 +2549,75 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 					}
 				}
 
+				break;
+			}
+
+			case OpImageRead:
+			case OpImageSparseRead:
+			{
+				if (i.length >= 3)
+				{
+					uint32_t img_id = ops[2];
+					if (global_var_ids.find(img_id) != global_var_ids.end())
+						added_arg_ids.insert(img_id);
+					uint32_t orig_id = img_id;
+					for (uint32_t depth = 0; depth < 64 && orig_id != 0; depth++)
+					{
+						if (maybe_get<SPIRVariable>(orig_id))
+							break;
+						if (const auto *expr = maybe_get<SPIRExpression>(orig_id))
+						{
+							if (expr->loaded_from != 0 && expr->loaded_from != orig_id)
+							{
+								orig_id = expr->loaded_from;
+								continue;
+							}
+						}
+						if (const auto *ac = maybe_get<SPIRAccessChain>(orig_id))
+						{
+							if (ac->loaded_from != 0 && ac->loaded_from != orig_id)
+							{
+								orig_id = ac->loaded_from;
+								continue;
+							}
+						}
+						auto orig_itr = subpass_input_ssa_origin.find(orig_id);
+						if (orig_itr != end(subpass_input_ssa_origin) && orig_itr->second != orig_id)
+						{
+							orig_id = orig_itr->second;
+							continue;
+						}
+						auto lcopy_itr = local_copy_origins.find(orig_id);
+						if (lcopy_itr != end(local_copy_origins) && lcopy_itr->second != orig_id)
+						{
+							orig_id = lcopy_itr->second;
+							continue;
+						}
+						break;
+					}
+					if (global_var_ids.find(orig_id) != global_var_ids.end())
+						added_arg_ids.insert(orig_id);
+					if (const auto *img_var = maybe_get<SPIRVariable>(orig_id))
+					{
+						const auto &img_t = get_variable_data_type(*img_var);
+						if (img_t.basetype == SPIRType::Image && img_t.image.dim == DimSubpassData &&
+						    !var_is_msl_framebuffer_fetch(*img_var))
+						{
+							assert(builtin_frag_coord_id != 0);
+							added_arg_ids.insert(builtin_frag_coord_id);
+							if (msl_options.multiview)
+							{
+								assert(builtin_view_idx_id != 0);
+								added_arg_ids.insert(builtin_view_idx_id);
+							}
+							else if (msl_options.arrayed_subpass_input)
+							{
+								assert(builtin_layer_id != 0);
+								added_arg_ids.insert(builtin_layer_id);
+							}
+						}
+					}
+				}
 				break;
 			}
 
@@ -2557,8 +2676,12 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 
 			case OpCopyObject:
 			{
-				if (i.length >= 3 && global_var_ids.find(ops[2]) != global_var_ids.end())
-					added_arg_ids.insert(ops[2]);
+				if (i.length >= 3)
+				{
+					local_copy_origins[ops[1]] = ops[2];
+					if (global_var_ids.find(ops[2]) != global_var_ids.end())
+						added_arg_ids.insert(ops[2]);
+				}
 				break;
 			}
 
@@ -4586,7 +4709,215 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 
 	uint32_t flat_idx = 0;
 	uint32_t loc_offset = 0;
+	std::function<void(size_t, const string &, const string &)> emit_composite_leaves =
+	    [&](size_t depth, const string &name_suffix, const string &index_chain) {
+		    if (depth < dims.size())
+		    {
+			    const auto &d = dims[depth];
+			    for (uint32_t i = 0; i < d.count; i++)
+			    {
+				    active_stage_io_leaf_steps.push_back(StageIOLeafStep{ d.kind, i, d.next_type_id });
+				    if (is_per_vertex)
+					    active_pv_path.push_back(i);
+				    emit_composite_leaves(depth + 1, join(name_suffix, "_", i), join(index_chain, "[", i, "]"));
+				    if (is_per_vertex)
+					    active_pv_path.pop_back();
+				    active_stage_io_leaf_steps.pop_back();
+			    }
+			    return;
+		    }
+
+		    uint32_t i = flat_idx++;
+		    uint32_t cur_loc_offset = loc_offset;
+		    loc_offset += type_to_location_count(*usable_type);
+
+		    if (get_entry_point().model == ExecutionModelFragment && storage == StorageClassOutput && !is_builtin &&
+		        get_decoration_bitset(var.self).get(DecorationLocation) &&
+		        is_frag_output_location_disabled(get_decoration(var.self, DecorationLocation) + cur_loc_offset))
+			    return;
+
+		    if (!is_builtin && is_i64_stage_io_leaf(*usable_type, storage))
+		    {
+			    bool has_locn = get_decoration_bitset(var.self).get(DecorationLocation);
+			    uint32_t locn = has_locn ? (get_decoration(var.self, DecorationLocation) + cur_loc_offset) : UINT32_MAX;
+			    uint32_t comp = get_decoration(var.self, DecorationComponent);
+			    add_i64_split_leaf_to_interface_block(storage, ib_var_ref, ib_type, var, usable_type->self,
+			                                          join(to_expression(var.self), name_suffix), index_chain, true,
+			                                          locn, comp, has_locn, is_per_vertex, !meta.strip_array, i, true);
+			    return;
+		    }
+
+		    // Add a reference to the variable type to the interface struct.
+		    uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+
+		    uint32_t target_components = 0;
+		    bool padded_output = false;
+		    uint32_t type_id = usable_type->self;
+
+		    // Check if we need to pad fragment output to match a certain number of components.
+		    if (get_decoration_bitset(var.self).get(DecorationLocation) && msl_options.pad_fragment_output_components &&
+		        get_entry_point().model == ExecutionModelFragment && storage == StorageClassOutput)
+		    {
+			    uint32_t locn = get_decoration(var.self, DecorationLocation) + cur_loc_offset;
+			    target_components = get_target_components_for_fragment_location(locn);
+			    if (usable_type->vecsize < target_components)
+			    {
+				    // Make a new type here.
+				    type_id = build_extended_vector_type(usable_type->self, target_components);
+				    padded_output = true;
+			    }
+		    }
+
+		    if (storage == StorageClassInput && pull_model_inputs.count(var.self))
+			    ib_type.member_types.push_back(build_msl_interpolant_type(get_pointee_type_id(type_id), is_noperspective));
+		    else if (is_per_vertex)
+			    ib_type.member_types.push_back(build_msl_vertex_value_type(get_pointee_type_id(type_id)));
+		    else
+			    ib_type.member_types.push_back(get_pointee_type_id(type_id));
+
+		    // Give the member a name
+		    string mbr_name = allocate_synthesized_struct_member_name(
+		        ib_type.self, ib_mbr_idx, join(to_expression(var.self), name_suffix), is_builtin, true);
+
+		    uint32_t orig_vecsize = UINT32_MAX;
+		    uint32_t leaf_type_id = usable_type->self;
+		    uint32_t pv_ib_leaf_type_id = get_pointee_type_id(type_id);
+
+		    // There is no qualified alias since we need to flatten the internal array on return.
+		    if (get_decoration_bitset(var.self).get(DecorationLocation))
+		    {
+			    uint32_t locn = get_decoration(var.self, DecorationLocation) + cur_loc_offset;
+			    uint32_t comp = get_decoration(var.self, DecorationComponent);
+			    if (storage == StorageClassInput)
+			    {
+				    if (is_per_vertex)
+				    {
+					    uint32_t mbr_type_id = ensure_correct_input_type(leaf_type_id, locn, comp, 0, false);
+					    if (mbr_type_id != leaf_type_id)
+						    orig_vecsize = get<SPIRType>(leaf_type_id).vecsize;
+					    pv_ib_leaf_type_id = mbr_type_id;
+					    ib_type.member_types[ib_mbr_idx] = build_msl_vertex_value_type(mbr_type_id);
+				    }
+				    else
+				    {
+					    var.basetype = ensure_correct_input_type(var.basetype, locn, comp, 0, meta.strip_array);
+					    uint32_t mbr_type_id = ensure_correct_input_type(usable_type->self, locn, comp, 0, meta.strip_array);
+					    if (storage == StorageClassInput && pull_model_inputs.count(var.self))
+						    ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(mbr_type_id, is_noperspective);
+					    else
+						    ib_type.member_types[ib_mbr_idx] = mbr_type_id;
+				    }
+			    }
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+			    if (comp)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationComponent, comp);
+			    mark_location_as_used_by_shader(locn, *usable_type, storage);
+		    }
+		    else if (is_builtin && is_tessellation_shader() && storage == StorageClassInput && inputs_by_builtin.count(builtin))
+		    {
+			    uint32_t locn = inputs_by_builtin[builtin].location + i;
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+			    mark_location_as_used_by_shader(locn, *usable_type, storage);
+		    }
+		    else if (is_builtin && capture_output_to_buffer && storage == StorageClassOutput && outputs_by_builtin.count(builtin))
+		    {
+			    uint32_t locn = outputs_by_builtin[builtin].location + i;
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
+			    mark_location_as_used_by_shader(locn, *usable_type, storage);
+		    }
+		    else if (is_builtin && (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance))
+		    {
+			    // Declare the Clip/CullDistance as [[user(clip/cullN)]].
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationBuiltIn, builtin);
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, i);
+		    }
+
+		    if (get_decoration_bitset(var.self).get(DecorationIndex))
+		    {
+			    uint32_t index = get_decoration(var.self, DecorationIndex);
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, index);
+		    }
+
+		    if (storage != StorageClassInput || (!pull_model_inputs.count(var.self) && !is_per_vertex))
+		    {
+			    // Copy interpolation decorations if needed
+			    if (is_flat)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
+			    if (is_noperspective)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationNoPerspective);
+			    if (is_centroid)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationCentroid);
+			    if (is_sample)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
+		    }
+
+		    set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
+		    set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, i);
+		    if (!active_stage_io_leaf_steps.empty())
+			    record_stage_io_leaf_path(ib_type, ib_mbr_idx, active_stage_io_leaf_steps);
+
+		    if (is_per_vertex)
+			    record_per_vertex_leaf_member(var.self, active_pv_path,
+			                                  { join(ib_var_ref, ".", mbr_name), pv_ib_leaf_type_id, leaf_type_id, orig_vecsize });
+
+		    // Only flatten/unflatten IO composites for non-tessellation cases where arrays are not stripped.
+		    if (!meta.strip_array)
+		    {
+			    switch (storage)
+			    {
+			    case StorageClassInput:
+				    if (is_per_vertex && lazy_per_vertex_inputs.count(var.self))
+					    break;
+				    entry_func.fixup_hooks_in.push_back([=, &var]() {
+					    if (is_per_vertex)
+					    {
+						    emit_per_vertex_unflatten(to_name(var.self), index_chain,
+						                              join(ib_var_ref, ".", mbr_name),
+						                              get<SPIRType>(leaf_type_id), orig_vecsize);
+					    }
+					    else if (pull_model_inputs.count(var.self))
+					    {
+						    string lerp_call;
+						    if (is_centroid)
+							    lerp_call = ".interpolate_at_centroid()";
+						    else if (is_sample)
+							    lerp_call = join(".interpolate_at_sample(", to_expression(builtin_sample_id_id), ")");
+						    else
+							    lerp_call = ".interpolate_at_center()";
+						    statement(to_name(var.self), index_chain, " = ", ib_var_ref, ".", mbr_name, lerp_call, ";");
+					    }
+					    else
+					    {
+						    statement(to_name(var.self), index_chain, " = ", ib_var_ref, ".", mbr_name, ";");
+					    }
+				    });
+				    break;
+
+			    case StorageClassOutput:
+				    entry_func.fixup_hooks_out.push_back([=, &var]() {
+					    if (padded_output)
+					    {
+						    auto &padded_type = this->get<SPIRType>(type_id);
+						    statement(
+						        ib_var_ref, ".", mbr_name, " = ",
+						        remap_swizzle(padded_type, usable_type->vecsize, join(to_name(var.self), index_chain)),
+						        ";");
+					    }
+					    else if (flatten_from_ib_var)
+						    statement(ib_var_ref, ".", mbr_name, " = ", ib_var_ref, ".", flatten_from_ib_mbr_name,
+						              index_chain, ";");
+					    else
+						    statement(ib_var_ref, ".", mbr_name, " = ", to_name(var.self), index_chain, ";");
+				    });
+				    break;
+
+			    default:
+				    break;
+			    }
+		    }
+	    };
 	(void)elem_cnt;
+	emit_composite_leaves(0, "", "");
 }
 
 void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass storage,
@@ -5829,18 +6160,38 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		// Frag depth and stencil outputs are incompatible with explicit early fragment tests.
 		// In GLSL, depth and stencil outputs are just ignored when explicit early fragment tests are required.
 		// In Metal, it's a compilation error, so we need to exclude them from the output struct.
-		if (get_execution_model() == ExecutionModelFragment && storage == StorageClassOutput && !patch &&
-		    ((is_builtin && ((bi_type == BuiltInFragDepth && (!msl_options.enable_frag_depth_builtin || uses_explicit_early_fragment_test())) ||
-		                     (bi_type == BuiltInFragStencilRefEXT && (!msl_options.enable_frag_stencil_ref_builtin || uses_explicit_early_fragment_test())))) ||
-		     (!is_builtin && !(msl_options.enable_frag_output_mask & (1 << location)))))
+		if (get_execution_model() == ExecutionModelFragment && storage == StorageClassOutput && !patch)
 		{
-			hidden = true;
-			disabled_frag_outputs.push_back(var_id);
-			// If a builtin, force it to have the proper name, and mark it as not part of the output struct.
+			bool frag_out_disabled = false;
 			if (is_builtin)
 			{
-				set_name(var_id, builtin_to_glsl(bi_type, StorageClassFunction));
-				mask_stage_output_by_builtin(bi_type);
+				frag_out_disabled =
+				    (bi_type == BuiltInFragDepth && (!msl_options.enable_frag_depth_builtin || uses_explicit_early_fragment_test())) ||
+				    (bi_type == BuiltInFragStencilRefEXT && (!msl_options.enable_frag_stencil_ref_builtin || uses_explicit_early_fragment_test()));
+			}
+			else
+			{
+				uint32_t loc_cnt = (!type.array.empty() && !meta.strip_array) ? max<uint32_t>(1u, type_to_location_count(type)) : 1u;
+				frag_out_disabled = true;
+				for (uint32_t loc_off = 0; loc_off < loc_cnt; loc_off++)
+				{
+					if (!is_frag_output_location_disabled(location + loc_off))
+					{
+						frag_out_disabled = false;
+						break;
+					}
+				}
+			}
+			if (frag_out_disabled)
+			{
+				hidden = true;
+				disabled_frag_outputs.push_back(var_id);
+				// If a builtin, force it to have the proper name, and mark it as not part of the output struct.
+				if (is_builtin)
+				{
+					set_name(var_id, builtin_to_glsl(bi_type, StorageClassFunction));
+					mask_stage_output_by_builtin(bi_type);
+				}
 			}
 		}
 
@@ -6302,6 +6653,10 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		uint32_t location = loc.first;
 		auto &location_meta = loc.second;
 
+		if (get_execution_model() == ExecutionModelFragment && storage == StorageClassOutput &&
+		    is_frag_output_location_disabled(location))
+			continue;
+
 		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
 		uint32_t type_id = build_extended_vector_type(location_meta.base_type_id, location_meta.num_components);
 		ib_type.member_types.push_back(type_id);
@@ -6319,6 +6674,9 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		if (location_meta.sample)
 			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
 	}
+
+	if (storage == StorageClassOutput && get_execution_model() == ExecutionModelFragment && ib_type.member_types.empty())
+		return 0;
 
 	// Sort the members of the structure by their locations.
 	MemberSorter member_sorter(ib_type, ir.meta[ib_type_id], MemberSorter::LocationThenBuiltInType);
@@ -20599,12 +20957,23 @@ void CompilerMSL::emit_texture_op(const Instruction &i, bool sparse)
 		auto &type = expression_type(img);
 		auto &imgtype = get<SPIRType>(type.self);
 
-		// Use Metal's native frame-buffer fetch API for subpass inputs.
-		if (imgtype.image.dim == DimSubpassData)
+		// Use Metal's native frame-buffer fetch API for mapped color subpass inputs.
+		if (imgtype.image.dim == DimSubpassData && id_is_msl_framebuffer_fetch(img))
 		{
-			// Subpass inputs cannot be invalidated,
-			// so just forward the expression directly.
+			// Subpass inputs cannot be invalidated, so forward the [[color(N)]] value directly,
+			// narrowing sub-vec4 OpImageRead results and casting mismatched component types.
 			string expr = to_expression(img);
+			auto &result_type = get<SPIRType>(result_type_id);
+			auto &img_elem_type = get<SPIRType>(imgtype.image.type);
+			if (result_type.vecsize < 4)
+				expr += vector_swizzle(result_type.vecsize, 0);
+			if (result_type.basetype != img_elem_type.basetype)
+			{
+				if (result_type.width == img_elem_type.width)
+					expr = bitcast_expression(result_type, img_elem_type.basetype, expr);
+				else
+					expr = join(type_to_glsl(result_type), "(", expr, ")");
+			}
 			emit_op(result_type_id, id, expr, true);
 			return;
 		}
@@ -35844,14 +36213,25 @@ string CompilerMSL::member_attribute_qualifier(const SPIRType &type, uint32_t in
 		}
 		uint32_t locn = get_member_location(type.self, index);
 		// Metal will likely complain about missing color attachments, too.
-		if (locn != k_unknown_location && !(msl_options.enable_frag_output_mask & (1 << locn)))
+		if (locn != k_unknown_location && is_frag_output_location_disabled(locn))
 			return "";
-		if (locn != k_unknown_location && has_member_decoration(type.self, index, DecorationIndex))
-			return join(" [[color(", locn, "), index(", get_member_decoration(type.self, index, DecorationIndex),
-			            ")]]");
-		else if (locn != k_unknown_location)
-			return join(" [[color(", locn, ")]]");
-		else if (has_member_decoration(type.self, index, DecorationIndex))
+		uint32_t color_slot = locn;
+		if (locn != k_unknown_location)
+		{
+			auto color_itr = frag_output_color_map.find(locn);
+			if (color_itr != end(frag_output_color_map))
+				color_slot = color_itr->second;
+		}
+		if (color_slot != k_unknown_location && has_member_decoration(type.self, index, DecorationIndex))
+		{
+			uint32_t dual_idx = get_member_decoration(type.self, index, DecorationIndex);
+			if (dual_idx > 0 && color_slot > 0)
+				SPIRV_CROSS_THROW("Metal dual-source blending (index > 0) is only supported on color attachment 0.");
+			return join(" [[color(", color_slot, "), index(", dual_idx, ")]]");
+		}
+		else if (color_slot != k_unknown_location)
+			return join(" [[color(", color_slot, ")]]");
+		else if (locn == k_unknown_location && has_member_decoration(type.self, index, DecorationIndex))
 			return join(" [[index(", get_member_decoration(type.self, index, DecorationIndex), ")]]");
 		else
 			return "";
@@ -36756,7 +37136,7 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 			// This is used for helper UBOs we insert ourselves.
 			addr_space = "constant";
 		}
-		else if (type_is_msl_framebuffer_fetch(type))
+		else if (id != 0 ? id_is_msl_framebuffer_fetch(id) : type_is_msl_framebuffer_fetch(type))
 		{
 			// Subpass inputs are passed around by value.
 			addr_space = "";
@@ -36981,7 +37361,7 @@ bool CompilerMSL::is_sample_rate() const
 	return get_execution_model() == ExecutionModelFragment &&
 	       (msl_options.force_sample_rate_shading ||
 	        std::find(caps.begin(), caps.end(), CapabilitySampleRateShading) != caps.end() ||
-	        (msl_options.use_framebuffer_fetch_subpasses && need_subpass_input_ms));
+	        (msl_options.use_framebuffer_fetch_subpasses && need_fbfetch_subpass_input_ms));
 }
 
 bool CompilerMSL::is_intersection_query() const
@@ -37887,6 +38267,8 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 
 	entry_point_bindings.clear();
 	discrete_launder_emitted.clear();
+	fbfetch_color_aliases.clear();
+	std::unordered_map<uint32_t, uint32_t> seen_fbfetch_color_slot_var;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if ((var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
 		     var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer) &&
@@ -37895,7 +38277,7 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 			auto &type = get_variable_data_type(var);
 			uint32_t desc_set = get_decoration(var_id, DecorationDescriptorSet);
 
-			if (is_supported_argument_buffer_type(type) && var.storage != StorageClassPushConstant)
+			if (is_supported_argument_buffer_type(type, &var) && var.storage != StorageClassPushConstant)
 			{
 				if (descriptor_set_is_argument_buffer(desc_set))
 				{
@@ -38127,13 +38509,12 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 			break;
 		case SPIRType::Image:
 		{
-			if (!ep_args.empty())
-				ep_args += ", ";
-
-			// Use Metal's native frame-buffer fetch API for subpass inputs.
+			// Use Metal's native frame-buffer fetch API for mapped color subpass inputs.
 			const auto &basetype = get<SPIRType>(var.basetype);
-			if (!type_is_msl_framebuffer_fetch(basetype))
+			if (!var_is_msl_framebuffer_fetch(var))
 			{
+				if (!ep_args.empty())
+					ep_args += ", ";
 				ep_args += image_type_glsl(type, var_id, false) + " " + r.name;
 				if (r.plane > 0)
 					ep_args += join(plane_name_suffix, r.plane);
@@ -38148,8 +38529,20 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 			{
 				if (msl_options.is_macos() && !msl_options.supports_msl_version(2, 3))
 					SPIRV_CROSS_THROW("Framebuffer fetch on Mac is not supported before MSL 2.3.");
-				ep_args += image_type_glsl(type, var_id, false) + " " + r.name;
-				ep_args += " [[color(" + convert_to_string(r.index) + ")]]";
+				auto seen_itr = seen_fbfetch_color_slot_var.find(r.index);
+				if (seen_itr != end(seen_fbfetch_color_slot_var))
+				{
+					// Metal forbids duplicate [[color(N)]] entry-point parameters; alias locally in entry prologue.
+					fbfetch_color_aliases.push_back({ var_id, seen_itr->second });
+				}
+				else
+				{
+					seen_fbfetch_color_slot_var[r.index] = var_id;
+					if (!ep_args.empty())
+						ep_args += ", ";
+					ep_args += image_type_glsl(type, var_id, false) + " " + r.name;
+					ep_args += " [[color(" + convert_to_string(r.index) + ")]]";
+				}
 			}
 
 			// Emulate texture2D atomic operations
@@ -38895,6 +39288,18 @@ uint32_t CompilerMSL::get_metal_resource_index(SPIRVariable &var, SPIRType::Base
 	uint32_t var_desc_set = (var.storage == StorageClassPushConstant) ? kPushConstDescSet : var_dec.set;
 	uint32_t var_binding = (var.storage == StorageClassPushConstant) ? kPushConstBinding : var_dec.binding;
 
+	// Framebuffer-fetch color subpass inputs use [[color(slot)]] instead of a texture binding.
+	// Short-circuit BEFORE resource_bindings so is_msl_resource_binding_used() stays false,
+	// avoiding spurious discrete setFragmentTexture: / useResource: calls on attached color targets.
+	if (basetype == SPIRType::Image && var_is_msl_framebuffer_fetch(var))
+	{
+		uint32_t ia_idx = get_decoration(var.self, DecorationInputAttachmentIndex);
+		auto color_itr = subpass_input_color_map.find(ia_idx);
+		uint32_t color_slot = (color_itr != end(subpass_input_color_map)) ? color_itr->second : ia_idx;
+		set_extended_decoration(var.self, SPIRVCrossDecorationResourceIndexPrimary, color_slot);
+		return color_slot;
+	}
+
 	// If a matching binding has been specified, find and use it.
 	auto itr = resource_bindings.find({ execution.model, var_desc_set, var_binding });
 
@@ -39006,9 +39411,370 @@ uint32_t CompilerMSL::get_metal_resource_index(SPIRVariable &var, SPIRType::Base
 bool CompilerMSL::type_is_msl_framebuffer_fetch(const SPIRType &type) const
 {
 	return type.basetype == SPIRType::Image && type.image.dim == DimSubpassData &&
+	       type.array.empty() && !type.image.ms &&
 	       msl_options.use_framebuffer_fetch_subpasses;
 }
 
+bool CompilerMSL::var_is_msl_framebuffer_fetch(const SPIRVariable &var) const
+{
+	if (!msl_options.use_framebuffer_fetch_subpasses)
+		return false;
+
+	if (var.basevariable != 0)
+	{
+		if (const auto *base_var = maybe_get<SPIRVariable>(var.basevariable))
+			return var_is_msl_framebuffer_fetch(*base_var);
+	}
+
+	if (subpass_explicit_param_ids.count(var.self) != 0)
+	{
+		auto itr = subpass_param_fbfetch_state.find(var.self);
+		return itr != end(subpass_param_fbfetch_state) && itr->second == SubpassParamFBFetchState::FBFetch;
+	}
+
+	const auto &type = get_variable_data_type(var);
+	if (type.basetype != SPIRType::Image || type.image.dim != DimSubpassData)
+		return false;
+	if (!type.array.empty() || type.image.ms)
+		return false;
+	if (subpass_input_query_samples_vars.count(var.self) != 0)
+		return false;
+	if (demoted_fbfetch_subpass_vars.count(var.self) != 0)
+		return false;
+	if (!subpass_input_color_map.empty())
+	{
+		if (!has_decoration(var.self, DecorationInputAttachmentIndex))
+			return false;
+		uint32_t ia_idx = get_decoration(var.self, DecorationInputAttachmentIndex);
+		if (subpass_input_color_map.count(ia_idx) == 0)
+			return false;
+	}
+	return true;
+}
+
+bool CompilerMSL::id_is_msl_framebuffer_fetch(uint32_t id) const
+{
+	if (!msl_options.use_framebuffer_fetch_subpasses || id == 0)
+		return false;
+
+	uint32_t cur = id;
+	for (uint32_t depth = 0; depth < 64 && cur != 0; depth++)
+	{
+		if (const auto *var = maybe_get<SPIRVariable>(cur))
+			return var_is_msl_framebuffer_fetch(*var);
+		if (const auto *expr = maybe_get<SPIRExpression>(cur))
+		{
+			if (expr->loaded_from != 0 && expr->loaded_from != cur)
+			{
+				cur = expr->loaded_from;
+				continue;
+			}
+		}
+		if (const auto *ac = maybe_get<SPIRAccessChain>(cur))
+		{
+			if (ac->loaded_from != 0 && ac->loaded_from != cur)
+			{
+				cur = ac->loaded_from;
+				continue;
+			}
+		}
+		auto orig_itr = subpass_input_ssa_origin.find(cur);
+		if (orig_itr != end(subpass_input_ssa_origin) && orig_itr->second != cur)
+		{
+			cur = orig_itr->second;
+			continue;
+		}
+		break;
+	}
+	return false;
+}
+
+bool CompilerMSL::is_frag_output_location_disabled(uint32_t location) const
+{
+	if (location < 32u && !(msl_options.enable_frag_output_mask & (1u << location)))
+		return true;
+	auto itr = frag_output_color_map.find(location);
+	return itr != end(frag_output_color_map) && itr->second == k_unknown_location;
+}
+
+void CompilerMSL::analyze_subpass_input_framebuffer_fetch()
+{
+	subpass_input_ssa_origin.clear();
+	subpass_input_query_samples_vars.clear();
+	demoted_fbfetch_subpass_vars.clear();
+	subpass_explicit_param_ids.clear();
+	subpass_param_fbfetch_state.clear();
+	need_texture_subpass_input = false;
+	need_texture_subpass_input_ms = false;
+	need_fbfetch_subpass_input_ms = false;
+	has_demoted_fbfetch_subpass_input = false;
+
+	if (!msl_options.use_framebuffer_fetch_subpasses)
+	{
+		need_texture_subpass_input = need_subpass_input;
+		need_texture_subpass_input_ms = need_subpass_input_ms;
+		return;
+	}
+
+	// Collect explicit OpFunctionParameter IDs up front (SPIRVariable::parameter is only
+	// populated later during emit_function(), after extract_global_variables_from_function()).
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &fn) {
+		for (const auto &arg : fn.arguments)
+		{
+			if (arg.alias_global_variable)
+				continue;
+			if (const auto *pv = maybe_get<SPIRVariable>(arg.id))
+			{
+				const auto &pt = get_variable_data_type(*pv);
+				if (pt.basetype == SPIRType::Image && pt.image.dim == DimSubpassData)
+					subpass_explicit_param_ids.insert(arg.id);
+			}
+		}
+	});
+
+	struct SubpassScanHandler : OpcodeHandler
+	{
+		explicit SubpassScanHandler(CompilerMSL &c)
+		    : OpcodeHandler(c), self(c)
+		{
+		}
+
+		bool handle(Op op, const uint32_t *args, uint32_t length) override
+		{
+			switch (op)
+			{
+			case OpLoad:
+			{
+				if (length < 3)
+					break;
+				self.subpass_input_ssa_origin[args[1]] = args[2];
+				const auto &t = self.get<SPIRType>(args[0]);
+				if (t.basetype == SPIRType::Image && t.image.dim == DimSubpassData)
+					subpass_reads.push_back({ args[2], t.image.ms });
+				break;
+			}
+			case OpCopyObject:
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			case OpImage:
+			{
+				if (length >= 3)
+					self.subpass_input_ssa_origin[args[1]] = args[2];
+				break;
+			}
+			case OpImageRead:
+			case OpImageSparseRead:
+			{
+				if (length >= 3)
+					image_read_operands.push_back(args[2]);
+				break;
+			}
+			case OpImageQuerySamples:
+			{
+				if (length >= 3)
+					query_samples_operands.push_back(args[2]);
+				break;
+			}
+			case OpFunctionCall:
+			{
+				if (length < 3)
+					break;
+				const auto &callee = self.get<SPIRFunction>(args[2]);
+				uint32_t arg_cnt = uint32_t(callee.arguments.size());
+				for (uint32_t k = 0; k < arg_cnt && (3 + k) < length; k++)
+				{
+					const auto *param_var = self.maybe_get<SPIRVariable>(callee.arguments[k].id);
+					if (!param_var)
+						continue;
+					const auto &pt = self.get_variable_data_type(*param_var);
+					if (pt.basetype == SPIRType::Image && pt.image.dim == DimSubpassData)
+						call_param_edges.push_back({ callee.arguments[k].id, args[3 + k] });
+				}
+				break;
+			}
+			default:
+				break;
+			}
+			return true;
+		}
+
+		CompilerMSL &self;
+		SmallVector<std::pair<uint32_t, bool>> subpass_reads;
+		SmallVector<uint32_t> image_read_operands;
+		SmallVector<uint32_t> query_samples_operands;
+		SmallVector<std::pair<uint32_t, uint32_t>> call_param_edges;
+	};
+
+	SubpassScanHandler scan(*this);
+	traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), scan);
+
+	auto resolve_origin = [&](uint32_t id) -> uint32_t {
+		uint32_t cur = id;
+		for (uint32_t depth = 0; depth < 64 && cur != 0; depth++)
+		{
+			auto itr = subpass_input_ssa_origin.find(cur);
+			if (itr == end(subpass_input_ssa_origin) || itr->second == cur)
+				break;
+			cur = itr->second;
+		}
+		return cur;
+	};
+
+	// Propagate OpImageQuerySamples usage backward from formal helper parameters to actual globals.
+	for (uint32_t q_id : scan.query_samples_operands)
+		subpass_input_query_samples_vars.insert(resolve_origin(q_id));
+
+	bool q_changed = true;
+	while (q_changed)
+	{
+		q_changed = false;
+		for (const auto &edge : scan.call_param_edges)
+		{
+			if (subpass_input_query_samples_vars.count(edge.first) != 0)
+			{
+				uint32_t orig = resolve_origin(edge.second);
+				if (subpass_input_query_samples_vars.insert(orig).second)
+					q_changed = true;
+			}
+		}
+	}
+
+	auto origin_state = [&](uint32_t orig_id) -> SubpassParamFBFetchState {
+		const auto *v = maybe_get<SPIRVariable>(orig_id);
+		if (!v)
+			return SubpassParamFBFetchState::Texture;
+		if (subpass_explicit_param_ids.count(v->self) != 0)
+		{
+			auto itr = subpass_param_fbfetch_state.find(v->self);
+			return (itr != end(subpass_param_fbfetch_state)) ? itr->second : SubpassParamFBFetchState::None;
+		}
+		return var_is_msl_framebuffer_fetch(*v) ? SubpassParamFBFetchState::FBFetch : SubpassParamFBFetchState::Texture;
+	};
+
+	// Fixed-point propagation of helper parameter FB-fetch states.
+	// Any Mixed (FBFetch + Texture) formal parameter fails closed to Texture and demotes all
+	// arguments flowing into it so MSL function signatures stay type-consistent and valid.
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (const auto &edge : scan.call_param_edges)
+		{
+			uint32_t param_id = edge.first;
+			uint32_t actual_orig = resolve_origin(edge.second);
+			SubpassParamFBFetchState s = origin_state(actual_orig);
+			if (s == SubpassParamFBFetchState::None)
+				continue;
+			auto &cur = subpass_param_fbfetch_state[param_id];
+			SubpassParamFBFetchState merged = static_cast<SubpassParamFBFetchState>(
+			    static_cast<uint8_t>(cur) | static_cast<uint8_t>(s));
+			if (merged != cur)
+			{
+				cur = merged;
+				changed = true;
+			}
+		}
+
+		for (const auto &edge : scan.call_param_edges)
+		{
+			uint32_t param_id = edge.first;
+			auto pit = subpass_param_fbfetch_state.find(param_id);
+			if (pit == end(subpass_param_fbfetch_state))
+				continue;
+			if (pit->second == SubpassParamFBFetchState::Mixed)
+			{
+				pit->second = SubpassParamFBFetchState::Texture;
+				changed = true;
+			}
+			if (pit->second == SubpassParamFBFetchState::Texture)
+			{
+				uint32_t actual_orig = resolve_origin(edge.second);
+				const auto *av = maybe_get<SPIRVariable>(actual_orig);
+				if (av && subpass_explicit_param_ids.count(av->self) != 0)
+				{
+					auto &as = subpass_param_fbfetch_state[av->self];
+					if (as != SubpassParamFBFetchState::Texture)
+					{
+						as = SubpassParamFBFetchState::Texture;
+						changed = true;
+					}
+				}
+				else if (av && var_is_msl_framebuffer_fetch(*av))
+				{
+					demoted_fbfetch_subpass_vars.insert(av->self);
+					changed = true;
+				}
+			}
+		}
+	}
+
+	// Track whether any reachable mapped color subpass input was demoted back to texture2d.
+	auto check_demoted_mapped_var = [&](const SPIRVariable *v) {
+		if (v && subpass_explicit_param_ids.count(v->self) == 0 && !var_is_msl_framebuffer_fetch(*v) &&
+		    !subpass_input_color_map.empty() && has_decoration(v->self, DecorationInputAttachmentIndex) &&
+		    subpass_input_color_map.count(get_decoration(v->self, DecorationInputAttachmentIndex)) != 0)
+		{
+			has_demoted_fbfetch_subpass_input = true;
+		}
+	};
+	if (!demoted_fbfetch_subpass_vars.empty())
+		has_demoted_fbfetch_subpass_input = true;
+
+	auto record_read_origin = [&](uint32_t id, bool is_ms) {
+		uint32_t orig = resolve_origin(id);
+		const auto *v = maybe_get<SPIRVariable>(orig);
+		bool is_fb = v && var_is_msl_framebuffer_fetch(*v);
+		if (is_fb)
+		{
+			if (is_ms)
+				need_fbfetch_subpass_input_ms = true;
+		}
+		else
+		{
+			need_texture_subpass_input = true;
+			if (is_ms)
+				need_texture_subpass_input_ms = true;
+		}
+		check_demoted_mapped_var(v);
+	};
+
+	for (const auto &r : scan.subpass_reads)
+		record_read_origin(r.first, r.second);
+	for (uint32_t img_op : scan.image_read_operands)
+	{
+		uint32_t orig = resolve_origin(img_op);
+		if (const auto *v = maybe_get<SPIRVariable>(orig))
+		{
+			const auto &vt = get_variable_data_type(*v);
+			if (vt.basetype == SPIRType::Image && vt.image.dim == DimSubpassData)
+				record_read_origin(img_op, vt.image.ms);
+		}
+	}
+	for (uint32_t q_op : scan.query_samples_operands)
+	{
+		uint32_t orig = resolve_origin(q_op);
+		if (const auto *v = maybe_get<SPIRVariable>(orig))
+		{
+			const auto &vt = get_variable_data_type(*v);
+			if (vt.basetype == SPIRType::Image && vt.image.dim == DimSubpassData)
+				record_read_origin(q_op, vt.image.ms);
+		}
+	}
+	// Also inspect resolved global origins passed into helper-function OpFunctionCall sites
+	// (covers helper-only mixed demotions, OpImageQuerySamples, arrayed, and MSAA inputs).
+	for (const auto &edge : scan.call_param_edges)
+	{
+		uint32_t actual_orig = resolve_origin(edge.second);
+		if (const auto *av = maybe_get<SPIRVariable>(actual_orig))
+		{
+			const auto &vt = get_variable_data_type(*av);
+			if (vt.basetype == SPIRType::Image && vt.image.dim == DimSubpassData)
+				check_demoted_mapped_var(av);
+		}
+	}
+}
 
 // An ARRAY buffer descriptor carrying a dynamic offset is not read out of the argument buffer
 // directly: the dynamic-buffer prologue emits a function-scope shadow array of pointers with the
@@ -39141,7 +39907,7 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	// readonly coming from glslang is not reliable in all cases.
 	// For UBOs, readonly is implied, and for SSBOs we use global check.
 	if (is_readonly_input_value ||
-	    type_is_msl_framebuffer_fetch(type) ||
+	    var_is_msl_framebuffer_fetch(var) ||
 	    type_storage == StorageClassStorageBuffer ||
 	    type_storage == StorageClassUniform ||
 	    type_storage == StorageClassPhysicalStorageBuffer)
@@ -43287,8 +44053,8 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 				break;
 			}
 
-			// Use Metal's native frame-buffer fetch API for subpass inputs.
-			if (type_is_msl_framebuffer_fetch(type))
+			// Use Metal's native frame-buffer fetch API for mapped color subpass inputs.
+			if (id != 0 ? id_is_msl_framebuffer_fetch(id) : type_is_msl_framebuffer_fetch(type))
 			{
 				auto img_type_4 = get<SPIRType>(img_type.type);
 				img_type_4.vecsize = 4;
@@ -50086,7 +50852,7 @@ bool CompilerMSL::descriptor_set_is_argument_buffer(uint32_t desc_set) const
 	return (argument_buffer_discrete_mask & (1u << desc_set)) == 0;
 }
 
-bool CompilerMSL::is_supported_argument_buffer_type(const SPIRType &type) const
+bool CompilerMSL::is_supported_argument_buffer_type(const SPIRType &type, const SPIRVariable *var) const
 {
 	// iOS Tier 1 argument buffers do not support writable images.
 	// When the argument buffer is encoded, we don't know whether this image will have a
@@ -50095,7 +50861,8 @@ bool CompilerMSL::is_supported_argument_buffer_type(const SPIRType &type) const
 							   type.image.sampled == 2 &&
 							   msl_options.is_ios() &&
 							   msl_options.argument_buffers_tier <= Options::ArgumentBuffersTier::Tier1);
-	return is_supported_type && !type_is_msl_framebuffer_fetch(type);
+	bool is_fbfetch = var ? var_is_msl_framebuffer_fetch(*var) : type_is_msl_framebuffer_fetch(type);
+	return is_supported_type && !is_fbfetch;
 }
 
 void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &aliased_var,
@@ -50299,7 +51066,7 @@ void CompilerMSL::analyze_argument_buffers()
 			{
 				inline_block_vars.push_back(var_id);
 			}
-			else if (!constexpr_sampler && is_supported_argument_buffer_type(type))
+			else if (!constexpr_sampler && is_supported_argument_buffer_type(type, &var))
 			{
 				// constexpr samplers are not declared as resources.
 				// Inline uniform blocks are always emitted at the end.

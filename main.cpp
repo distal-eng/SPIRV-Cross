@@ -714,6 +714,8 @@ struct CLIArguments
 	SmallVector<uint32_t> msl_device_argument_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_dynamic_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_inline_uniform_blocks;
+	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
+	SmallVector<pair<uint32_t, uint32_t>> msl_frag_output_color_maps;
 	bool msl_enable_per_vertex_inputs = false;
 	bool msl_subgroup_ballot_32bit = false;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_inputs;
@@ -901,6 +903,11 @@ static void print_help_msl()
 	                "\t[--msl-framebuffer-fetch]:\n\t\tImplement subpass inputs with frame buffer fetch.\n"
 	                "\t\tEmits [[color(N)]] inputs in fragment stage.\n"
 	                "\t\tRequires an Apple GPU.\n"
+	                "\t[--msl-subpass-input-color-attachment <input_attachment_index> <color_attachment_index>]:\n"
+	                "\t\tMap a SPIR-V subpass input (by InputAttachmentIndex) to Metal [[color(N)]] under --msl-framebuffer-fetch.\n"
+	                "\t\tWhen specified, unmapped subpass inputs remain on texture2d.\n"
+	                "\t[--msl-fragment-output-color-attachment <vulkan_location> <color_attachment_index>]:\n"
+	                "\t\tRemap a Vulkan fragment output Location to Metal [[color(N)]] (pass 4294967295 for unused).\n"
 	                "\t[--msl-emulate-cube-array]:\n\t\tEmulate cube arrays with 2D array and manual math.\n"
 	                "\t[--msl-discrete-descriptor-set <index>]:\n\t\tWhen using argument buffers, forces a specific descriptor set to be implemented without argument buffers.\n"
 	                "\t\tUseful for implementing push descriptors in emulation layers.\n"
@@ -1365,6 +1372,10 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			msl_comp->add_dynamic_buffer(v.first, v.second, i++);
 		for (auto &v : args.msl_inline_uniform_blocks)
 			msl_comp->add_inline_uniform_block(v.first, v.second);
+		for (auto &v : args.msl_subpass_input_color_maps)
+			msl_comp->add_msl_subpass_input_color_attachment_mapping(v.first, v.second);
+		for (auto &v : args.msl_frag_output_color_maps)
+			msl_comp->add_msl_fragment_output_color_attachment_mapping(v.first, v.second);
 		for (auto &v : args.msl_shader_inputs)
 			msl_comp->add_msl_shader_input(v);
 		for (auto &v : args.msl_shader_outputs)
@@ -1808,6 +1819,16 @@ static int main_inner(int argc, char *argv[])
 	        [&args](CLIParser &parser) { args.msl_device_argument_buffers.push_back(parser.next_uint()); });
 	cbs.add("--msl-texture-buffer-native", [&args](CLIParser &) { args.msl_texture_buffer_native = true; });
 	cbs.add("--msl-framebuffer-fetch", [&args](CLIParser &) { args.msl_framebuffer_fetch = true; });
+	cbs.add("--msl-subpass-input-color-attachment", [&args](CLIParser &parser) {
+		uint32_t ia_idx = parser.next_uint();
+		uint32_t color_idx = parser.next_uint();
+		args.msl_subpass_input_color_maps.push_back(make_pair(ia_idx, color_idx));
+	});
+	cbs.add("--msl-fragment-output-color-attachment", [&args](CLIParser &parser) {
+		uint32_t loc = parser.next_uint();
+		uint32_t color_idx = parser.next_uint();
+		args.msl_frag_output_color_maps.push_back(make_pair(loc, color_idx));
+	});
 	cbs.add("--msl-invariant-float-math", [&args](CLIParser &) { args.msl_invariant_float_math = true; });
 	cbs.add("--msl-emulate-cube-array", [&args](CLIParser &) { args.msl_emulate_cube_array = true; });
 	cbs.add("--msl-multiview", [&args](CLIParser &) { args.msl_multiview = true; });

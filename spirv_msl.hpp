@@ -792,6 +792,31 @@ public:
 	// the set/binding combination was used by the MSL code.
 	void add_msl_resource_binding(const MSLResourceBinding &resource);
 
+	// Remap a SPIR-V subpass input (by DecorationInputAttachmentIndex) to a Metal
+	// [[color(color_attachment_index)]] framebuffer-fetch slot when
+	// use_framebuffer_fetch_subpasses is enabled.
+	// When any subpass-input mapping is registered, ONLY subpass inputs whose
+	// InputAttachmentIndex appears in this map use framebuffer fetch; unmapped
+	// DimSubpassData inputs (e.g. depth/stencil attachments) remain on texture2d.
+	void add_msl_subpass_input_color_attachment_mapping(uint32_t input_attachment_index,
+	                                                    uint32_t color_attachment_index);
+
+	// Remap a Vulkan fragment output Location to a Metal [[color(color_attachment_index)]]
+	// slot. Pass k_unknown_location to suppress [[color(...)]] emission for an unused
+	// attachment location while keeping enable_frag_output_mask,
+	// pad_fragment_output_components, and DecorationComponent keyed on vulkan_location.
+	void add_msl_fragment_output_color_attachment_mapping(uint32_t vulkan_location,
+	                                                      uint32_t color_attachment_index);
+
+	// Returns true after compile() if the given subpass-input variable ID was lowered
+	// to Metal framebuffer fetch ([[color(N)]]) rather than texture2d.
+	bool is_msl_subpass_input_framebuffer_fetched(uint32_t var_id) const;
+
+	// Returns true after compile() if any active subpass-input variable explicitly mapped
+	// via add_msl_subpass_input_color_attachment_mapping() was demoted back to texture2d
+	// (e.g. MSAA, arrayed subpass input, OpImageQuerySamples, or mixed FB-fetch/texture helper).
+	bool has_demoted_msl_framebuffer_fetch_subpass_input() const;
+
 	// desc_set and binding are the SPIR-V descriptor set and binding of a buffer resource
 	// in this shader. index is the index within the dynamic offset buffer to use. This
 	// function marks that resource as using a dynamic offset (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
@@ -2149,6 +2174,7 @@ protected:
 	bool ballot_vars_narrowed = false;
 	void narrow_local_ballot_vars_pass();
 	SmallVector<uint32_t> buffer_aliases_discrete;
+	SmallVector<std::pair<uint32_t, uint32_t>> fbfetch_color_aliases;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
 	std::unordered_set<uint32_t> writable_psb_types;
 	std::unordered_set<uint32_t> const_device_psb_exprs;
@@ -2601,7 +2627,30 @@ protected:
 	void activate_argument_buffer_resources();
 
 	bool type_is_msl_framebuffer_fetch(const SPIRType &type) const;
-	bool is_supported_argument_buffer_type(const SPIRType &type) const;
+	bool var_is_msl_framebuffer_fetch(const SPIRVariable &var) const;
+	bool id_is_msl_framebuffer_fetch(uint32_t id) const;
+	bool is_frag_output_location_disabled(uint32_t location) const;
+	void analyze_subpass_input_framebuffer_fetch();
+	bool is_supported_argument_buffer_type(const SPIRType &type, const SPIRVariable *var = nullptr) const;
+
+	enum class SubpassParamFBFetchState : uint8_t
+	{
+		None = 0,
+		FBFetch = 1,
+		Texture = 2,
+		Mixed = 3
+	};
+	std::unordered_map<uint32_t, uint32_t> subpass_input_color_map;
+	std::unordered_map<uint32_t, uint32_t> frag_output_color_map;
+	std::unordered_map<uint32_t, uint32_t> subpass_input_ssa_origin;
+	std::unordered_set<uint32_t> subpass_input_query_samples_vars;
+	std::unordered_set<uint32_t> demoted_fbfetch_subpass_vars;
+	std::unordered_set<uint32_t> subpass_explicit_param_ids;
+	std::unordered_map<uint32_t, SubpassParamFBFetchState> subpass_param_fbfetch_state;
+	bool need_texture_subpass_input = false;
+	bool need_texture_subpass_input_ms = false;
+	bool need_fbfetch_subpass_input_ms = false;
+	bool has_demoted_fbfetch_subpass_input = false;
 
 	bool variable_storage_requires_stage_io(StorageClass storage) const;
 
