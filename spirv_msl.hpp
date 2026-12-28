@@ -294,6 +294,10 @@ static const uint32_t kBufferSizeBufferBinding = ~(2u);
 // will start at max(kArgumentBufferBinding) + 1.
 static const uint32_t kArgumentBufferBinding = ~(3u);
 
+// Special constant used as the pseudo descriptor set / binding of the
+// VERTEX-INPUT BOUNDS table (Options::vertex_bounds_buffer_index).  It never matches a real
+// Vulkan set, exactly like kSwizzleBufferBinding and kBufferSizeBufferBinding above.
+static const uint32_t kVertexBoundsBufferBinding = ~(4u);
 static const uint32_t kMaxArgumentBuffers = 8;
 
 // The [[function_constant]] index gating the mesh slab-dispatch payload
@@ -883,6 +887,60 @@ public:
 		// identically for every stage of a pipeline (frozen per-pipeline ABI).
 		uint8_t rt_max_hit_attribute_size = 32;
 
+		// Bounds-check every uniform-buffer and storage-buffer load and
+		// store against the BOUND RANGE of the descriptor it goes through, as
+		// VK_KHR_robustness2's robustBufferAccess2 defines it: an access whose byte
+		// range is not wholly inside the descriptor's range reads zero per component
+		// and its stores are discarded. The bound arrives through the per-descriptor
+		// metadata channel — the same `spvBufferSizeConstants` array OpArrayLength
+		// already uses, whose element is the 8-byte record
+		// `{ uint sizeBytes; uint texelOffsetAndFlags; }` (spelled `uint2` in MSL:
+		// `.x` is the byte range, `.y` is reserved for the texel residual and the
+		// null-descriptor bit). Setting this makes the compiler ask for that array
+		// for EVERY buffer it can reach, not only for buffers that take OpArrayLength.
+		//
+		// The check is exact, so the implementation honours
+		// robust{Storage,Uniform}BufferAccessSizeAlignment = 1: the compared range is
+		// the accessed bytes against `sizeBytes`, with no rounding.
+		//
+		// An access this compiler cannot bound EXACTLY is a structured reject, never a
+		// silently unchecked access — see robust_buffer_access_reject() for the list.
+		// Shipping "robustness on the shapes we happened to handle" is the failure this
+		// refusal exists to prevent.
+		bool robust_buffer_access = false;
+
+
+
+		// `robustBufferAccess2` for vertex input. Vulkan requires an attribute whose fetched
+		// bytes are not entirely inside the bound vertex buffer's range to read zero; Metal
+		// bounds-checks fixed-function vertex fetches against the bound MTLBuffer length instead,
+		// which is weaker whenever the VkBuffer is a sub-range or carries an explicit `pSizes`.
+		//
+		// The same measurement says the fixed-function fetch is SAFE for any index — past the
+		// MTLBuffer it reads zero, never a neighbouring allocation, and never faults — and that
+		// its own out-of-bounds value is already the Vulkan one: the format-expanded zero,
+		// `(0,0,0,1)` when the vertex format supplies fewer than four components (arm H).  So the
+		// fetch and Metal's format conversion are KEPT, and with this option set the entry point
+		// re-checks each `[[attribute(N)]]` member against the VULKAN bound and replaces it with
+		// that same format-expanded zero when the bound rejects it.
+		//
+		// The bound arrives per attribute LOCATION in `vertex_bounds_buffer_index`'s table, one
+		// `uint4` per location: `.x` the exclusive element bound, `.y` the divisor selector
+		// (0 = per-vertex, 1..n = the instance divisor, 0xFFFFFFFF = a zero divisor), `.z` the
+		// flags (bit 0: the OOB value's fourth component is one), `.w` reserved, written 0.
+		//
+		// A stage-in member this compiler cannot bound exactly is a structured reject, never a
+		// silently unchecked attribute — see vertex_input_robustness_reject().
+		bool vertex_input_robustness = false;
+
+		// The Metal buffer index of the table above, and how many
+		// locations it holds (the device's `maxVertexInputAttributes`).  Only read when
+		// `vertex_input_robustness` is set and the entry point is a vertex shader.  An attribute
+		// at a location the table does not cover is a structured reject, not an unchecked read
+		// past the end of the driver's array.
+		uint32_t vertex_bounds_buffer_index = 0;
+		uint32_t vertex_bounds_count = 0;
+
 		// Enables fragment shader PerVertexKHR stage inputs lowered via Metal 4 vertex_value<T> (requires MSL 4.0+).
 		bool enable_per_vertex_inputs = false;
 
@@ -1025,9 +1083,32 @@ public:
 
 	// Provide feedback to calling API to allow it to pass a buffer
 	// containing STORAGE_BUFFER buffer sizes to support OpArrayLength.
+	// The TOP-LEVEL implicit metadata buffer is needed only for a buffer whose
+	// descriptor set is NOT an argument buffer; a buffer inside one reads its record through the
+	// set's own `spvBufferSizeConstants` member instead, and the top-level argument it used to
+	// force was declared, bound and never read.
+	//
+	// It is not cosmetic. Ray-tracing stages cannot take an implicit buffer at all (the driver
+	// refuses the pipeline: "Stage N requires an implicit buffer-size buffer, which is not
+	// supported in ray tracing stages"), so with the old predicate ANY buffer size in an RT stage
+	// — every `robust_buffer_access` clamp included — failed pipeline creation even though the
+	// argument buffer already carried the record. It also gives back one of Metal's 31 buffer
+	// slots per stage, a ceiling this fork already has a title blocked by.
 	bool needs_buffer_size_buffer() const
 	{
-		return !buffers_requiring_array_length.empty();
+		for (uint32_t var_id : buffers_requiring_array_length)
+			if (!descriptor_set_is_argument_buffer(get_decoration(var_id, spv::DecorationDescriptorSet)))
+				return true;
+		return false;
+	}
+
+	// Provide feedback to the calling API that this vertex shader needs
+	// the vertex-input bounds table bound at `vertex_bounds_buffer_index`.  True only when the
+	// option is on, the entry point is a vertex shader, and the stage-in block actually carries
+	// at least one `[[attribute]]` member — a vertex shader with no vertex input needs nothing.
+	bool needs_vertex_bounds_buffer() const
+	{
+		return vertex_bounds_buffer_id != 0;
 	}
 
 	// Provide feedback to calling API to allow it to pass the device address
@@ -1070,6 +1151,12 @@ public:
 	{
 		return buffers_requiring_array_length.count(id) != 0;
 	}
+
+
+	// The id whose `spvDescMeta` record describes `img_id` — an
+	// `OpSampledImage` result unwrapped to its IMAGE half, which is the descriptor the driver
+	// writes a record for. Everything else is itself.
+	uint32_t descriptor_meta_image_id(uint32_t img_id) const;
 
 	// Provide feedback to calling API to allow it to pass a buffer
 	// containing the view mask for the current multiview subpass.
@@ -1174,6 +1261,21 @@ public:
 	// When using MSL argument buffers, we can force "classic" MSL 1.0 binding schemes for certain descriptor sets.
 	// This corresponds to VK_KHR_push_descriptor in Vulkan.
 	void add_discrete_descriptor_set(uint32_t desc_set);
+
+	// Mark a descriptor set as DRIVER-SYNTHESIZED rather than Vulkan.
+	//
+	// `robust_buffer_access_applies` already exempts the compiler's own implicit buffers on the
+	// grounds that only a real Vulkan descriptor carries a metadata record — but it recognises them
+	// by the ABSENCE of DescriptorSet/Binding decorations, and a caller that synthesizes buffers
+	// into the module (MoltenVK's GS->MeshEXT lowering does: an input SSBO, a primitive-count UBO
+	// and the transform-feedback capture interface, all at a synthetic set above the user sets)
+	// must decorate them so add_msl_resource_binding can remap them onto reserved Metal indices.
+	// Those buffers are bound directly by the driver, never through a descriptor, so nothing ever
+	// writes their entry in the buffer-size buffer: clamping against it reads ZERO and discards
+	// every access. MEASURED before this call existed — on a robustBufferAccess2 device every
+	// emulated geometry shader emitted nothing, because the mesh body's primitive count clamped to
+	// 0 and each invocation early-returned (dEQP-VK.geometry.basic.* 11 passing -> 2).
+	void add_robust_buffer_access_exempt_descriptor_set(uint32_t desc_set);
 
 	// If an argument buffer is large enough, it may need to be in the device storage space rather than
 	// constant. Opt-in to this behavior here on a per set basis.
@@ -1298,6 +1400,8 @@ protected:
 		SPVFuncImplUnsafeArrayGet, // Branchless value-select read helper for small Function spvUnsafeArray<T, N>
 		SPVFuncImplUnsafeArraySet, // Branchless value-select write helper for small Function spvUnsafeArray<T, N>
 		SPVFuncImplUnsafeArraySetComp, // Branchless value-select vector-component write helper for small Function spvUnsafeArray<vec<T, M>, N>
+		SPVFuncImplRobustZero, // Constant-space zero fallback and byte-offset helpers for branchless UBO robustBufferAccess loads
+		SPVFuncImplRobustZeroDev, // Device-space zero fallback and byte-offset helpers for branchless SSBO robustBufferAccess loads <= 128B
 		SPVFuncImplStorageMatrix, // Allow threadgroup construction of matrices
 		SPVFuncImplInverse4x4,
 		SPVFuncImplInverse3x3,
@@ -2019,7 +2123,9 @@ protected:
 	std::string ensure_valid_name(std::string name, std::string pfx);
 	std::string to_sampler_expression(uint32_t id);
 	std::string to_swizzle_expression(uint32_t id);
-	std::string to_buffer_size_expression(uint32_t id);
+	// `as_scalar` selects the record's byte-range word (`.x`) rather than the
+	// whole `spvDescMeta` record, for the callers that want a size and not a reference.
+	std::string to_buffer_size_expression(uint32_t id, bool as_scalar = false);
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
 	bool is_ray_tracing_stage() const;
@@ -2152,6 +2258,8 @@ protected:
 	                     StorageClass lhs_storage, StorageClass rhs_storage) override;
 	void build_implicit_builtins();
 	uint32_t build_constant_uint_array_pointer();
+	// The same, with the 8-byte `spvDescMeta` record as its element.
+	uint32_t build_constant_desc_meta_array_pointer();
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();
 
@@ -2181,6 +2289,9 @@ protected:
 	uint32_t builtin_frag_depth_id = 0;
 	uint32_t swizzle_buffer_id = 0;
 	uint32_t buffer_size_buffer_id = 0;
+	// The vertex-input bounds table (Options::vertex_input_robustness).
+	uint32_t vertex_bounds_buffer_id = 0;
+	uint32_t robust_zero_buffer_id = 0;
 	uint32_t view_mask_buffer_id = 0;
 	uint32_t draw_index_buffer_id = 0;
 	uint32_t dynamic_offsets_buffer_id = 0;
@@ -2245,6 +2356,7 @@ protected:
 	std::unordered_set<uint32_t> discrete_aliased_launder_vars;
 	SmallVector<uint32_t> discrete_launder_emitted;
 	std::unordered_set<uint32_t> demoted_device_ubo_ids;
+	bool is_demoted_device_ubo_id(uint32_t id, const SPIRVariable *var = nullptr) const;
 
 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
 	bool access_chain_target_is_native_c_array(uint32_t base, const SPIRType *type,
@@ -2446,7 +2558,79 @@ protected:
 	const MSLConstexprSampler *find_constexpr_sampler(uint32_t id) const;
 
 	std::unordered_set<uint32_t> buffers_requiring_array_length;
+
+	// The byte offset, inside its descriptor's bound
+	// range, that an access-chain result points at, plus the buffer variable whose
+	// `sizeBytes` bounds it. Recorded when the chain is emitted — the offset string is
+	// built from the index expressions at exactly the point where the chain builds its
+	// own, so the two have the same validity lifetime — and consumed at the load or store.
+	struct MSLRobustBufferBound
+	{
+		uint32_t var_id = 0;        // the backing buffer variable
+		std::string offset;         // byte offset expression, relative to the descriptor's base
+		std::string desc_index;     // descriptor-ARRAY index expression; empty when the binding
+		                            // holds a single descriptor.  The metadata array carries one
+		                            // record per array element, so the record is selected by this.
+		uint32_t matrix_stride = 0; // the strides in force at the end of the chain, so the
+		uint32_t array_stride = 0;  // accessed extent is computed from the SPIR-V layout
+		bool need_transpose = false; // the chain ended inside a ROW-MAJOR matrix, whose physical
+		                             // extent is strided across the stored rows rather than
+		                             // contiguous (robust_buffer_access_byte_size handles it)
+		// The bound's size word, when it does NOT come from a descriptor's
+		// metadata record.  Two producers: a pointer FUNCTION PARAMETER, whose caller passes the
+		// bytes remaining from the pointer (so the callee's own size word is that parameter and
+		// `offset` restarts at 0), and an INLINE UNIFORM BLOCK inlined into the argument buffer,
+		// whose extent is a compile-time constant.  Empty means the ordinary descriptor path.
+		std::string size_override;
+		bool has_wide_index = false;
+		bool ends_at_vector_component = false;
+		bool has_signed_ptr_offset = false;
+		uint32_t dynamic_term_count = 0;
+		std::string single_u32_dyn_index_expr; // non-empty iff offset == ulong(uint32_expr) * single_u32_dyn_stride
+		uint32_t single_u32_dyn_stride = 0;
+	};
+	std::unordered_map<uint32_t, MSLRobustBufferBound> robust_buffer_bounds;
+	// The pointer whose store is already inside its bounds guard, so the recursive call that
+	// emits the store itself does not wrap it a second time.
+	uint32_t robust_buffer_store_guarded = 0;
+	// A buffer access this compiler must clamp but cannot bound exactly.  Throws.
+	[[noreturn]] void robust_buffer_access_reject(const char *what) const;
+	// True when `var` is a buffer whose accesses robust_buffer_access must bound.
+	bool robust_buffer_access_applies(const SPIRVariable &var) const;
+	// True when `id` is a pointer into PhysicalStorageBuffer memory: not a descriptor
+	// access, so neither bounded nor refused.
+	bool robust_buffer_access_is_physical_storage(uint32_t id) const;
+	// True when `var` is an inline uniform block, whose descriptor carries no metadata record.
+	bool robust_buffer_is_inline_uniform_block(const SPIRVariable &var) const;
+	// Records the bound for an access-chain result; called before the chain is emitted.
+	void register_robust_buffer_access_chain(const uint32_t *ops, uint32_t length, spv::Op opcode);
+	// Carries a bound across an OpCopyObject of a pointer.
+	void register_robust_buffer_copy_object(uint32_t result_id, uint32_t src_id);
+	// The byte extent an access of `type` covers, from the SPIR-V layout decorations.
+	uint32_t robust_buffer_access_byte_size(const SPIRType &type, uint32_t matrix_stride,
+	                                        uint32_t array_stride, bool need_transpose);
+	// A zero of the given type, spelled out (see the definition for why not
+	// to_zero_initialized_expression).
+	std::string robust_buffer_zero_expression(uint32_t type_id);
+	std::string robust_buffer_zero_expression_type(const SPIRType &type);
+	// Zeros into a value the backend cannot assign in one expression — the
+	// out-of-bounds arm of a load the backend lowers into an array COPY.
+	void robust_buffer_emit_zero_fill(const std::string &lhs, const SPIRType &type, uint32_t depth);
+	// VARIABLE POINTERS.  A pointer this compiler cannot resolve to
+	// one compile-time access chain carries its bound as ONE `uint` — the bytes still reachable
+	// from it — exactly the word robustBufferAccess2 already threads to a pointer function PARAMETER.  Four
+	// producers, all legal only with the `VariablePointers` /`VariablePointersStorageBuffer`
+	// capability, which THIS driver advertises (MVKDevice.mm:255-256): an OpSelect, an OpPhi, a
+	// local that HOLDS a pointer, and a function that RETURNS one.
+	void register_robust_buffer_pointer_select(uint32_t result_id, uint32_t cond, uint32_t a, uint32_t b);
+	// True when `var` is a LOCAL holding a bounded pointer rather than being a descriptor.
+	bool robust_buffer_pointer_variable_applies(const SPIRVariable &var) const;
+	void emit_local_variable_side_declarations(SPIRFunction &func) override;
 	void emit_hoisted_temporary_side_declarations(uint32_t type_id, uint32_t id) override;
+	void emit_phi_side_assignment(const SPIRBlock::Phi &phi) override;
+	void append_function_call_return_bound(const SPIRFunction &callee, uint32_t call_result_id,
+	                                       SmallVector<std::string> &arglist) override;
+	void emit_return_value_side_assignment(uint32_t value_id) override;
 	bool function_returns_sampled_image_sampler(const SPIRFunction &func) const;
 	bool function_returns_sampled_image_swizzle(const SPIRFunction &func) const;
 	bool type_can_return_array(const SPIRType &type) const override;
@@ -2462,23 +2646,208 @@ protected:
 	bool ssbo_expr_decl_has_qual(uint32_t pid, const char *qual, uint32_t depth = 0);
 	bool ssbo_ptr_expr_has_msl_volatile_decl(uint32_t pid, const SPIRType &ptype);
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
+	void seed_robust_pointer_bound_strides(const SPIRType &ptr_type, MSLRobustBufferBound &bound) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
+	// The companion assignment that goes with a store INTO such a local.
+	void robust_buffer_store_pointer_bound(uint32_t lhs, uint32_t rhs);
+	// True when this function's return value is a bounded pointer, so it carries the out-parameter.
+	bool robust_buffer_function_returns_bound(const SPIRFunction &func) const;
+	// variable id -> the name of its companion `uint`, for the locals that HOLD a pointer.  A phi
+	// is not in here: its own id IS the value's id, so its bound lives in `robust_buffer_bounds`.
+	std::unordered_map<uint32_t, std::string> robust_buffer_pointer_var_bounds;
+	// The `sizeBytes` word of the descriptor this bound goes through.
+	std::string robust_buffer_size_expression(const MSLRobustBufferBound &bound);
+	// A pointer parameter's descriptor identity is threaded through the
+	// call as ONE extra `uint` argument — the bytes still reachable from the pointer — so the
+	// callee bounds its accesses against the caller's descriptor without knowing which one it is.
+	// True when this parameter is a pointer into a bounded buffer class and therefore carries one.
+	bool robust_buffer_param_needs_bound(const SPIRFunction::Parameter &arg) const;
+	// The name of that extra argument, derived from the parameter's own name.
+	std::string robust_buffer_param_bound_name(uint32_t arg_id);
+	// The value the CALLER passes for it: the bytes from `id` to the end of its descriptor.
+	std::string robust_buffer_call_bound_expression(uint32_t id);
+	// The byte extent of an inline uniform block inlined into the argument buffer.
+	uint32_t robust_buffer_inline_uniform_block_size(const SPIRVariable &var);
+	// Vertex-input robustness.  True when this entry point is a vertex
+	// shader whose stage-in attributes must be re-checked against the Vulkan binding range.
+	bool vertex_input_robustness_applies() const;
+	// A stage-in member this compiler cannot bound exactly.  Throws.
+	[[noreturn]] void vertex_input_robustness_reject(const char *what) const;
 	// A ray-tracing stage-control op (`op`) must be emitted in the entry point.
 	// Throws when the function being emitted is a helper; returns otherwise.
 	void rt_stage_control_require_entry(const char *op) const;
+	// Emits the whole guard block at the very top of the vertex entry point.
+	void emit_vertex_input_robustness_guards();
+	// A `constant uint4*` implicit-buffer pointer variable, for the bounds table.
+	uint32_t build_constant_uint4_array_pointer();
+
+	static constexpr uint32_t kMaxHoistedEntryPointers = 8;
+	static constexpr uint32_t kMaxHoistedArgbufPointers = 24;
+	struct HoistedUniformBDAPtr
+	{
+		uint32_t result_type = 0;
+		uint32_t result_id = 0;
+		std::string var_name;
+		std::string init_expr;
+		bool needs_init_refresh = false;
+	};
 	std::unordered_map<uint32_t, std::string> cached_argbuf_orig_exprs;
 	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
+	std::unordered_set<uint32_t> func_blocks_pointer_hoist;
+	std::unordered_set<uint32_t> func_blocks_argbuf_ptr_hoist;
+	std::unordered_set<uint32_t> written_descriptor_vars;
+	std::unordered_set<uint64_t> written_descriptor_set_bindings;
+	std::unordered_set<uint32_t> entry_unconditional_blocks;
+	struct PostGuardArgbufHoist
+	{
+		uint32_t var_id = 0;
+		uint32_t buf_var_id = 0;
+		std::string mbr_name;
+		std::string ptr_name;
+		bool in_loop = false;
+	};
+	std::unordered_map<uint32_t, SmallVector<PostGuardArgbufHoist>> post_guard_argbuf_hoists_by_block;
+	std::unordered_map<uint32_t, uint32_t> entry_descriptor_access_counts;
+	std::unordered_set<uint32_t> entry_descriptor_in_loop;
+	std::unordered_set<uint32_t> entry_uniform_bda_candidates;
+	std::unordered_map<uint32_t, std::string> hoisted_uniform_bda_ptrs;
+	std::vector<HoistedUniformBDAPtr> hoisted_uniform_bda_inits;
+	bool pending_bda_hoist_recompile = false;
+	uint32_t hoisted_argbuf_count = 0;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
 	void collect_static_root_vars(uint32_t id, const std::unordered_map<uint32_t, const Instruction *> &defs,
 	                              SmallVector<uint32_t> &out_vars, bool &out_unresolved,
 	                              const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs = nullptr) const;
+	void emit_hoisted_uniform_bda_declarations();
+	bool try_capture_uniform_bda_hoist(uint32_t result_type, uint32_t result_id,
+	                                   const std::string &init_expr, std::string &out_ptr_name,
+	                                   bool expr_is_dummy = false);
+	struct ImmutableRobustLoadKey
+	{
+		uint32_t var_id = 0;
+		std::string desc_index;
+		std::string offset;
+		uint32_t result_type = 0;
+		uint32_t expr_vecsize = 0;
+		bool is_packed = false;
+		bool is_remapped = false;
+		bool untranspose_here = false;
+		bool relaxed_precision = false;
+	};
+	struct ImmutableRobustLoadEntry
+	{
+		ImmutableRobustLoadKey key;
+		uint32_t temp_id = 0;
+		uint32_t block_id = 0;
+		bool is_persistent = false;
+		bool at_func_top_scope = false;
+	};
+	std::vector<ImmutableRobustLoadEntry> immutable_robust_load_cache;
+	struct BlockRobustRemKey
+	{
+		uint32_t var_id = 0;
+		std::string desc_index;
+		std::string size_override;
+		std::string exact_base_key;
+	};
+	struct BlockRobustRemEntry
+	{
+		BlockRobustRemKey key;
+		std::string rem_var_name;
+	};
+	std::vector<BlockRobustRemEntry> block_robust_rem_cache;
+	std::unordered_set<uint32_t> block_rem_eligible_load_ids;
+	uint32_t block_robust_rem_uid = 0;
+	void clear_block_robust_rem_cache();
+	struct ConstUboHoistKey
+	{
+		uint32_t var_id = 0;
+		uint32_t offset_bytes = 0;
+		uint32_t result_type = 0;
+		uint32_t expr_vecsize = 0;
+		bool is_packed = false;
+		bool is_remapped = false;
+		bool untranspose_here = false;
+		bool ptr_relaxed_precision = false;
+		bool result_relaxed_precision = false;
+		bool operator==(const ConstUboHoistKey &o) const
+		{
+			return var_id == o.var_id && offset_bytes == o.offset_bytes && result_type == o.result_type &&
+			       expr_vecsize == o.expr_vecsize && is_packed == o.is_packed && is_remapped == o.is_remapped &&
+			       untranspose_here == o.untranspose_here &&
+			       ptr_relaxed_precision == o.ptr_relaxed_precision &&
+			       result_relaxed_precision == o.result_relaxed_precision;
+		}
+	};
+	struct ConstUboHoistKeyHash
+	{
+		size_t operator()(const ConstUboHoistKey &k) const noexcept
+		{
+			size_t h = std::hash<uint32_t>{}(k.var_id);
+			h ^= std::hash<uint32_t>{}(k.offset_bytes) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			h ^= std::hash<uint32_t>{}(k.result_type) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			h ^= std::hash<uint32_t>{}(k.expr_vecsize) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			uint32_t bits = (uint32_t(k.is_packed) << 0) | (uint32_t(k.is_remapped) << 1) |
+			                (uint32_t(k.untranspose_here) << 2) |
+			                (uint32_t(k.ptr_relaxed_precision) << 3) |
+			                (uint32_t(k.result_relaxed_precision) << 4);
+			h ^= std::hash<uint32_t>{}(bits) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			return h;
+		}
+	};
+	struct ConstUboHoistCandidate
+	{
+		ConstUboHoistKey key;
+		uint32_t count = 0;
+		SmallVector<uint32_t> load_ids;
+	};
+	struct HoistedConstUboLoad
+	{
+		ConstUboHoistKey key;
+		uint32_t result_type = 0;
+		uint32_t result_id = 0;
+		std::string var_name;
+		std::string init_expr;
+		bool needs_init_refresh = false;
+	};
+	std::vector<ConstUboHoistCandidate> raw_entry_const_ubo_candidates;
+	std::unordered_set<ConstUboHoistKey, ConstUboHoistKeyHash> entry_const_ubo_hoist_candidates;
+	std::unordered_set<uint32_t> entry_const_ubo_hoist_result_ids;
+	std::unordered_map<ConstUboHoistKey, std::string, ConstUboHoistKeyHash> hoisted_const_ubo_loads;
+	std::vector<HoistedConstUboLoad> hoisted_const_ubo_inits;
+	bool pending_const_ubo_hoist_recompile = false;
+	bool is_entry_const_ubo_hoist_var_eligible(uint32_t var_id) const;
+	bool try_capture_const_ubo_hoist(const ConstUboHoistKey &key, uint32_t result_type, uint32_t result_id,
+	                                 const std::string &init_expr, std::string &out_var_name,
+	                                 bool expr_is_dummy = false);
 	std::unordered_set<uint32_t> batch_owned_forced_temporaries;
+	static std::string strip_outer_balanced_parens(std::string s);
+	static bool split_top_level_char(const std::string &s, char sep, std::vector<std::string> &out);
+	static bool try_eval_const_u32_expr(const std::string &expr, uint32_t &out);
+	static bool try_eval_const_u32_or_oob_expr(const std::string &expr, uint32_t &out_u32, bool &out_oob);
+	static bool normalize_robust_offset(const std::string &offset_str, std::string &out_base_key,
+	                                    uint64_t &out_delta, bool *out_is_wide = nullptr,
+	                                    bool allow_u32_idx_add_peel = false);
 	bool is_buffer_unsuitable_for_cse_or_pe(uint32_t var_id) const;
+	bool is_persistent_immutable_ubo_var(uint32_t var_id) const;
+	bool is_dispatch_immutable_buffer_var(uint32_t var_id) const;
+	void clear_dynamic_immutable_load_cache();
 	void flush_rt_call_state();
 	std::vector<uint32_t> rt_mutable_load_dependees;
 	bool rt_function_reads_only_immutable(uint32_t func_id, std::unordered_set<uint32_t> &visiting);
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
+	uint32_t find_cached_immutable_robust_load(const ImmutableRobustLoadKey &key, bool is_persistent) const;
+	void record_immutable_robust_load(const ImmutableRobustLoadKey &key, uint32_t id, bool is_persistent,
+	                                  uint32_t bytes);
+	std::string build_batch_guard(const MSLRobustBufferBound &bound, const std::string &base_key,
+	                              uint64_t max_end, bool base_key_is_wide = false);
+	uint32_t try_trace_chain_root_var(uint32_t id, const std::unordered_map<uint32_t, const Instruction *> &defs) const;
+	size_t try_emit_robust_load_batch(SPIRBlock &block, size_t start_idx);
+	size_t try_emit_robust_store_batch(SPIRBlock &block, size_t start_idx);
+	uint32_t robust_store_batch_uid = 0;
+	bool buffer_var_is_restrict_non_aliased(uint32_t var_id) const;
+	bool is_pure_store_batch_callee(uint32_t func_id, uint32_t depth = 0) const;
 	struct Vector16BProof
 	{
 		bool valid = false;
@@ -2531,6 +2900,8 @@ protected:
 	std::unordered_map<uint32_t, const Instruction *> func_ssa_defs;
 	std::unordered_map<uint32_t, std::pair<uint32_t, size_t>> func_ssa_def_locs;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
+	bool prove_non_negative_signed_index(uint32_t id, uint64_t &out_max) const override;
+	bool prove_non_negative_upper_bound(uint32_t id, uint64_t &out_max, uint32_t depth = 0) const;
 	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
 	std::unordered_set<uint32_t> suppressed_buffer_size_var_ids;
@@ -2610,6 +2981,10 @@ protected:
 	size_t try_emit_readonly_array_arg_copy_elision(SPIRBlock &block, size_t idx);
 	std::unordered_set<uint32_t> address_escaped_input_vars;
 	void analyze_address_escaped_input_vars();
+	bool robust_buffer_resolve_bound(uint32_t ptr, const SPIRType &access_type, MSLRobustBufferBound &out_bound,
+	                                 uint32_t &out_bytes);
+	std::string robust_buffer_predicate_for_bound(const MSLRobustBufferBound &bound, uint32_t bytes,
+	                                              bool for_load = false);
 	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
 	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
@@ -2643,11 +3018,32 @@ protected:
 	                                    uint32_t dst_pad_stride, uint32_t src_pad_stride,
 	                                    bool src_in_phys_struct, uint32_t depth = 0,
 	                                    bool dst_bool_as_short = false);
+	std::string build_robust_load_value_expr(uint32_t ptr, const SPIRType &type);
+	bool can_use_branchless_const_ubo_load(uint32_t ptr, const SPIRType &type, const MSLRobustBufferBound &bound,
+	                                       uint32_t access_bytes, bool is_volatile);
+	std::string build_branchless_const_ubo_load_expr(uint32_t ptr, const SPIRType &type,
+	                                                 const MSLRobustBufferBound &bound, uint32_t access_bytes,
+	                                                 const std::string &robust_guard);
+	bool is_flat_unremapped_pod_ssbo_struct(const SPIRType &type, uint32_t expected_bytes, uint32_t depth = 0) const;
 	bool type_has_volatile_or_coherent_member(const SPIRType &type, uint32_t depth = 0) const;
 	bool buffer_var_has_block_flag(const SPIRVariable &var, spv::Decoration flag) const;
+	void mark_used_robust_zero_dev();
+	bool can_use_device_robust_zero_ssbo_base(uint32_t ptr, const SPIRType &type, const MSLRobustBufferBound &bound,
+	                                          uint32_t access_bytes, bool is_volatile);
+	bool can_use_branchless_device_ssbo_load(uint32_t ptr, const SPIRType &type, const MSLRobustBufferBound &bound,
+	                                         uint32_t access_bytes, bool is_volatile);
 	bool can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIRType &lt, uint32_t depth) const;
+	std::string build_branchless_device_ssbo_load_expr(uint32_t ptr, const SPIRType &type,
+	                                                   const MSLRobustBufferBound &bound, uint32_t access_bytes,
+	                                                   const std::string &robust_guard);
 	bool ballot_vars_narrowed = false;
 	void narrow_local_ballot_vars_pass();
+	// False when `ptr` is not a bounded buffer access; otherwise `out` is the MSL predicate that
+	// is true exactly when the access is wholly inside the descriptor's range.
+	bool robust_buffer_in_bounds_expression(uint32_t ptr, uint32_t access_type_id, std::string &out,
+	                                        bool for_load = false);
+	bool robust_buffer_in_bounds_expression_type(uint32_t ptr, const SPIRType &access_type, std::string &out,
+	                                             bool for_load = false);
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	SmallVector<std::pair<uint32_t, uint32_t>> fbfetch_color_aliases;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
@@ -3070,6 +3466,13 @@ protected:
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;
+
+	// Sets whose buffers the driver binds directly, with no Vulkan descriptor
+	// and so no buffer-size entry behind them. Deliberately NOT a mask over kMaxArgumentBuffers the
+	// way argument_buffer_discrete_mask is: the GS->MeshEXT synthetic set is chosen as
+	// (highest user set + 1) and can therefore land AT kMaxArgumentBuffers, where a mask would
+	// silently drop it and restore the very bug this exempts.
+	std::unordered_set<uint32_t> robust_buffer_access_exempt_sets;
 
 	uint32_t argument_buffer_ids[kMaxArgumentBuffers];
 	uint32_t argument_buffer_discrete_mask = 0;

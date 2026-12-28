@@ -11534,7 +11534,7 @@ const char *CompilerGLSL::index_to_swizzle(uint32_t index)
 	}
 }
 
-void CompilerGLSL::access_chain_internal_append_index(std::string &expr, uint32_t /*base*/, const SPIRType * /*type*/,
+void CompilerGLSL::access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
                                                       AccessChainFlags flags, bool &access_chain_is_arrayed,
                                                       uint32_t index, bool offset_member, bool deref_base)
 {
@@ -11544,11 +11544,86 @@ void CompilerGLSL::access_chain_internal_append_index(std::string &expr, uint32_
 
 	string idx_expr = index_is_literal ? convert_to_string(index) : to_unpacked_expression(index, register_expression_read);
 
+	// For native-pointer buffer block structs (which emit fixed C arrays `[N]`), Clang diagnoses
+	// `-Werror,-Warray-bounds` on out-of-bounds constant indices even under dead guards. Decaying the
+	// fixed array once via `(expr + 0)[idx]` avoids the warning while keeping in-bounds output byte-identical,
+	// ONLY when the backend actually emitted a native C array (never `spvUnsafeArray` or `spvDescriptorArray`).
+	if (backend.native_pointers && !ptr_chain && !index_is_literal && base != 0 && type && !type->array.empty() &&
+	    access_chain_target_is_native_c_array(base, type, offset_member, deref_base))
+	{
+		const auto &base_t = expression_type(base);
+		if (base_t.storage == StorageClassStorageBuffer || base_t.storage == StorageClassUniform ||
+		    base_t.storage == StorageClassPushConstant || base_t.storage == StorageClassPhysicalStorageBuffer)
+		{
+			if (const auto *c = maybe_get<SPIRConstant>(index))
+			{
+				if (!c->specialization)
+				{
+					const auto &ct = get<SPIRType>(c->constant_type);
+					bool is_signed = (ct.basetype == SPIRType::SByte || ct.basetype == SPIRType::Short ||
+					                  ct.basetype == SPIRType::Int || ct.basetype == SPIRType::Int64);
+					bool check_fixed = (type->op == OpTypeArray && type->array_size_literal.back() && type->array.back() >= 1);
+					bool check_runtime = (type->op == OpTypeRuntimeArray);
+					bool oob_const = false;
+					if (is_signed)
+					{
+						int64_t sv = (ct.width == 64) ? c->scalar_i64() :
+						             (ct.width == 16) ? int64_t(c->scalar_i16()) :
+						             (ct.width == 8)  ? int64_t(c->scalar_i8())  : int64_t(c->scalar_i32());
+						if (check_fixed)
+							oob_const = (sv < 0 || uint64_t(sv) >= uint64_t(type->array.back()));
+						else if (check_runtime)
+							oob_const = (sv < 0);
+					}
+					else if (check_fixed)
+					{
+						uint64_t uv = (ct.width == 64) ? c->scalar_u64() :
+						              (ct.width == 16) ? uint64_t(c->scalar_u16()) :
+						              (ct.width == 8)  ? uint64_t(c->scalar_u8())  : uint64_t(c->scalar());
+						oob_const = (uv >= uint64_t(type->array.back()));
+					}
+					if (oob_const)
+					{
+						expr = join("(", expr, " + 0)[", idx_expr, "]");
+						return;
+					}
+				}
+			}
+		}
+	}
+
 	// For the case where the base of an OpPtrAccessChain already ends in [n],
 	// we need to use the index as an offset to the existing index, otherwise,
 	// we can just use the index directly.
 	if (ptr_chain && access_chain_is_arrayed)
 	{
+		bool decay_ptr_chain_const = false;
+		if (backend.native_pointers && !index_is_literal)
+		{
+			if (const auto *c = maybe_get<SPIRConstant>(index))
+			{
+				if (!c->specialization)
+				{
+					const auto &ct = get<SPIRType>(c->constant_type);
+					bool is_signed = (ct.basetype == SPIRType::SByte || ct.basetype == SPIRType::Short ||
+					                  ct.basetype == SPIRType::Int || ct.basetype == SPIRType::Int64);
+					if (is_signed)
+					{
+						int64_t sv = (ct.width == 64) ? c->scalar_i64() :
+						             (ct.width == 16) ? int64_t(c->scalar_i16()) :
+						             (ct.width == 8)  ? int64_t(c->scalar_i8())  : int64_t(c->scalar_i32());
+						decay_ptr_chain_const = (sv < 0 || uint64_t(sv) >= (1ULL << 31));
+					}
+					else
+					{
+						uint64_t uv = (ct.width == 64) ? c->scalar_u64() :
+						              (ct.width == 16) ? uint64_t(c->scalar_u16()) :
+						              (ct.width == 8)  ? uint64_t(c->scalar_u8())  : uint64_t(c->scalar());
+						decay_ptr_chain_const = (uv >= (1ULL << 31));
+					}
+				}
+			}
+		}
 		size_t split_pos = expr.find_last_of(']');
 		size_t enclose_split = expr.find_last_of(')');
 
@@ -11558,6 +11633,11 @@ void CompilerGLSL::access_chain_internal_append_index(std::string &expr, uint32_
 		if (split_pos != string::npos && split_pos + 1 == expr.size() &&
 		    (split_pos > enclose_split || enclose_split == string::npos))
 		{
+			if (decay_ptr_chain_const)
+			{
+				expr = join("(&", expr, ")[", enclose_expression(idx_expr), "]");
+				return;
+			}
 			string expr_front = expr.substr(0, split_pos);
 			string expr_back = expr.substr(split_pos);
 			expr = expr_front + " + " + enclose_expression(idx_expr) + expr_back;
@@ -11794,19 +11874,53 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					// We expect this to count as a de-reference.
 					// This leaks some MSL details, but feels slightly overkill to
 					// add yet another virtual interface just for this.
+					uint32_t stride = get_decoration(ptr_type_id, DecorationArrayStride);
 					auto intptr_expr = join("reinterpret_cast<", type_to_glsl(tmp_type), ">(", expr, ")");
-					intptr_expr += join(" + ", to_enclosed_unpacked_expression(index), " * ",
-					                    get_decoration(ptr_type_id, DecorationArrayStride));
-
-					if (flags & ACCESS_CHAIN_PTR_CHAIN_CAST_TO_SCALAR_BIT)
+					auto is_signed_int = [](const SPIRType &t) -> bool {
+						return t.basetype == SPIRType::SByte || t.basetype == SPIRType::Short ||
+						       t.basetype == SPIRType::Int || t.basetype == SPIRType::Int64;
+					};
+					const SPIRConstant *idx_const = !is_literal ? maybe_get<SPIRConstant>(index) : nullptr;
+					if (idx_const && !idx_const->specialization)
 					{
-						is_packed = true;
-						expr = join("*reinterpret_cast<device packed_", type_to_glsl(pointee_type),
-						            " *>(", intptr_expr, ")");
+						const auto &ct = get<SPIRType>(idx_const->constant_type);
+						if (is_signed_int(ct))
+						{
+							int64_t sv = (ct.width == 64) ? idx_const->scalar_i64() :
+							             (ct.width == 16) ? int64_t(idx_const->scalar_i16()) :
+							             (ct.width == 8)  ? int64_t(idx_const->scalar_i8())  : int64_t(idx_const->scalar_i32());
+							if (sv >= 0 && uint64_t(sv) <= (stride ? uint64_t(INT32_MAX) / uint64_t(stride) : UINT32_MAX))
+								intptr_expr += join(" + ", to_enclosed_unpacked_expression(index), " * ", stride);
+							else
+								intptr_expr += join(" + ", convert_to_string(uint64_t(sv) * uint64_t(stride)), "ul");
+						}
+						else
+						{
+							uint64_t uv = (ct.width == 64) ? idx_const->scalar_u64() :
+							              (ct.width == 16) ? uint64_t(idx_const->scalar_u16()) :
+							              (ct.width == 8)  ? uint64_t(idx_const->scalar_u8())  : uint64_t(idx_const->scalar());
+							uint64_t max_no_ovf = (ct.width < 32) ? uint64_t(INT32_MAX) : UINT32_MAX;
+							if (uv <= (stride ? max_no_ovf / uint64_t(stride) : max_no_ovf))
+								intptr_expr += join(" + ", to_enclosed_unpacked_expression(index), " * ", stride);
+							else
+								intptr_expr += join(" + ", convert_to_string(uv * uint64_t(stride)), "ul");
+						}
+					}
+					else if (!is_literal)
+					{
+						const auto &it = expression_type(index);
+						if (is_signed_int(it))
+							intptr_expr += join(" + ulong(long(", to_enclosed_unpacked_expression(index), ")) * ", stride, "ul");
+						else
+							intptr_expr += join(" + ulong(", to_enclosed_unpacked_expression(index), ") * ", stride, "ul");
+					}
+					else if (uint64_t(index) * uint64_t(stride) > uint64_t(INT32_MAX))
+					{
+						intptr_expr += join(" + ", convert_to_string(uint64_t(index) * uint64_t(stride)), "ul");
 					}
 					else
 					{
-						expr = join("*reinterpret_cast<", type_to_glsl(ptr_type), ">(", intptr_expr, ")");
+						intptr_expr += join(" + ", to_enclosed_unpacked_expression(index), " * ", stride);
 					}
 
 					expr = ptr_chain_stride_cast_expression(base, ptr_type, pointee_type, intptr_expr,
@@ -12662,12 +12776,128 @@ std::string CompilerGLSL::flattened_access_chain_vector(uint32_t base, const uin
 
 std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
     const SPIRType &basetype, const uint32_t *indices, uint32_t count, uint32_t offset, uint32_t word_stride,
-    bool *need_transpose, uint32_t *out_matrix_stride, uint32_t *out_array_stride, bool ptr_chain)
+    bool *need_transpose, uint32_t *out_matrix_stride, uint32_t *out_array_stride, bool ptr_chain,
+    bool *out_has_wide_offset)
 {
 	// Start traversing type hierarchy at the proper non-pointer types.
 	const auto *type = &get_pointee_type(basetype);
 
 	std::string expr;
+
+	auto is_signed_int_type = [](const SPIRType &t) -> bool {
+		return t.basetype == SPIRType::SByte || t.basetype == SPIRType::Short ||
+		       t.basetype == SPIRType::Int || t.basetype == SPIRType::Int64;
+	};
+
+	auto append_wide_const_bytes = [&](const SPIRConstant &c, uint32_t stride, bool is_ptr_elem) -> bool {
+		if (!out_has_wide_offset || c.specialization)
+			return false;
+		const auto &ct = get<SPIRType>(c.constant_type);
+		const uint64_t max_idx = stride ? ((1ULL << 48) / uint64_t(stride)) : (1ULL << 48);
+		const uint64_t max_ptr_idx = stride ? ((1ULL << 46) / uint64_t(stride)) : (1ULL << 46);
+		if (is_signed_int_type(ct))
+		{
+			int64_t sv = (ct.width == 64) ? c.scalar_i64() :
+			             (ct.width == 16) ? int64_t(c.scalar_i16()) :
+			             (ct.width == 8)  ? int64_t(c.scalar_i8())  : int64_t(c.scalar_i32());
+			if (!is_ptr_elem && sv < 0)
+			{
+				// Negative OpAccessChain array/matrix/vector constant indices are unconditionally OOB
+				// and must not wrap modulo 2^64 past earlier struct fields (even under OpPtrAccessChain).
+				*out_has_wide_offset = true;
+				expr += "2251799813685248ul + ";
+				return true;
+			}
+			if (sv >= 0 && uint64_t(sv) <= (stride ? UINT32_MAX / uint64_t(stride) : UINT32_MAX))
+			{
+				uint64_t prod = uint64_t(sv) * uint64_t(stride);
+				if (uint64_t(offset) + prod <= UINT32_MAX)
+				{
+					offset += uint32_t(prod);
+					return true;
+				}
+			}
+			*out_has_wide_offset = true;
+			if (sv < 0)
+			{
+				uint64_t mag = (sv == INT64_MIN) ? max_ptr_idx : std::min<uint64_t>(uint64_t(-sv), max_ptr_idx);
+				uint64_t neg_bytes = mag * uint64_t(stride);
+				expr += join("ulong(-", convert_to_string(neg_bytes), "l) + ");
+			}
+			else
+			{
+				uint64_t pos_bytes = stride ? (std::min<uint64_t>(uint64_t(sv), max_idx) * uint64_t(stride))
+				                            : 2251799813685248ULL;
+				expr += join(convert_to_string(pos_bytes), "ul + ");
+			}
+			return true;
+		}
+		else
+		{
+			uint64_t uv = (ct.width == 64) ? c.scalar_u64() :
+			              (ct.width == 16) ? uint64_t(c.scalar_u16()) :
+			              (ct.width == 8)  ? uint64_t(c.scalar_u8())  : uint64_t(c.scalar());
+			if (uv <= (stride ? UINT32_MAX / uint64_t(stride) : UINT32_MAX))
+			{
+				uint64_t prod = uv * uint64_t(stride);
+				if (uint64_t(offset) + prod <= UINT32_MAX)
+				{
+					offset += uint32_t(prod);
+					return true;
+				}
+			}
+			*out_has_wide_offset = true;
+			uint64_t pos_bytes = stride ? (std::min<uint64_t>(uv, max_idx) * uint64_t(stride))
+			                            : 2251799813685248ULL;
+			expr += join(convert_to_string(pos_bytes), "ul + ");
+			return true;
+		}
+	};
+
+	auto append_dynamic_index_bytes = [&](uint32_t idx_id, uint32_t stride, bool reg_read, bool is_ptr_elem) -> bool {
+		if (!out_has_wide_offset)
+			return false;
+		const auto &it = expression_type(idx_id);
+		*out_has_wide_offset = true;
+		const uint64_t max_idx = stride ? ((1ULL << 48) / uint64_t(stride)) : (1ULL << 48);
+		const uint64_t max_ptr_idx = stride ? ((1ULL << 46) / uint64_t(stride)) : (1ULL << 46);
+		std::string idx_expr = to_expression(idx_id, reg_read);
+		if (is_signed_int_type(it))
+		{
+			if (is_ptr_elem && !stride)
+			{
+				expr += "0ul + ";
+			}
+			else if (is_ptr_elem)
+			{
+				expr += join("ulong(clamp(long(", idx_expr, "), -", convert_to_string(max_ptr_idx), "l, ",
+				             convert_to_string(max_ptr_idx), "l) * ", convert_to_string(stride), "l) + ");
+			}
+			else if (stride)
+			{
+				expr += join("min(ulong(long(", idx_expr, ")), ", convert_to_string(max_idx), "ul) * ",
+				             convert_to_string(stride), "ul + ");
+			}
+			else
+			{
+				expr += join("(long(", idx_expr, ") < 0l ? 2251799813685248ul : 0ul) + ");
+			}
+		}
+		else if (!stride)
+		{
+			expr += "0ul + ";
+		}
+		else if (it.width <= 32 && uint64_t(stride) <= (1ULL << 16))
+		{
+			expr += join("ulong(", idx_expr, ") * ", convert_to_string(stride), "ul + ");
+		}
+		else
+		{
+			expr += join("min(ulong(", idx_expr, "), ", convert_to_string(max_idx), "ul) * ",
+			             convert_to_string(stride), "ul + ");
+		}
+		return true;
+	};
 
 	// Inherit matrix information in case we are access chaining a vector which might have come from a row major layout.
 	bool row_major_matrix_needs_conversion = need_transpose ? *need_transpose : false;
@@ -12687,10 +12917,11 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 				SPIRV_CROSS_THROW("SPIR-V does not define ArrayStride for buffer block.");
 
 			auto *constant = maybe_get<SPIRConstant>(index);
-			if (constant)
+			if (constant && (!out_has_wide_offset || !constant->specialization))
 			{
 				// Constant array access.
-				offset += constant->scalar() * array_stride;
+				if (!append_wide_const_bytes(*constant, array_stride, true))
+					offset += constant->scalar() * array_stride;
 			}
 			else
 			{
@@ -12704,20 +12935,24 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 					                  "This cannot be flattened. Try using std140 layout instead.");
 				}
 
-				expr += to_enclosed_expression(index);
-				expr += " * ";
-				expr += convert_to_string(array_stride / word_stride);
-				expr += " + ";
+				if (!append_dynamic_index_bytes(index, array_stride / word_stride, true, true))
+				{
+					expr += to_enclosed_expression(index);
+					expr += " * ";
+					expr += convert_to_string(array_stride / word_stride);
+					expr += " + ";
+				}
 			}
 		}
 		// Arrays
 		else if (is_array(*type))
 		{
 			auto *constant = maybe_get<SPIRConstant>(index);
-			if (constant)
+			if (constant && (!out_has_wide_offset || !constant->specialization))
 			{
 				// Constant array access.
-				offset += constant->scalar() * array_stride;
+				if (!append_wide_const_bytes(*constant, array_stride, false))
+					offset += constant->scalar() * array_stride;
 			}
 			else
 			{
@@ -12731,10 +12966,13 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 					                  "This cannot be flattened. Try using std140 layout instead.");
 				}
 
-				expr += to_enclosed_expression(index, false);
-				expr += " * ";
-				expr += convert_to_string(array_stride / word_stride);
-				expr += " + ";
+				if (!append_dynamic_index_bytes(index, array_stride / word_stride, false, false))
+				{
+					expr += to_enclosed_expression(index, false);
+					expr += " * ";
+					expr += convert_to_string(array_stride / word_stride);
+					expr += " + ";
+				}
 			}
 
 			uint32_t parent_type = type->parent_type;
@@ -12749,10 +12987,33 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 		{
 			index = evaluate_constant_u32(index);
 
+			// The SAME member-index redirection access_chain_internal applies
+			// (spirv_glsl.cpp, "possibly through a redirection mapping").  The MSL backend SORTS a
+			// buffer block's members into Offset order and records the map, so a raw SPIR-V index
+			// selects the WRONG member of a block whose members are declared out of offset order --
+			// wrong byte offset, wrong strides, wrong extent.  MEASURED on SPIRV-Cross's own corpus:
+			// `shaders-msl-no-opt/frag/ubo-offset-out-of-order.frag` and
+			// `shaders-msl/vert/uniform-struct-packing-nested.vert` both took the mat4 member's
+			// index and landed on a vec4, which left matrix_stride at 0 and turned a perfectly legal
+			// module into a structured refusal -- and in the reverse direction it is a silent wrong
+			// bound, not a refusal.  Empty for every caller the sorter never touched, so this is a
+			// no-op on the legacy flattened-UBO path.
+			if (index < uint32_t(type->member_type_index_redirection.size()))
+				index = type->member_type_index_redirection[index];
+
 			if (index >= type->member_types.size())
 				SPIRV_CROSS_THROW("Member index is out of bounds!");
 
-			offset += type_struct_member_offset(*type, index);
+			uint32_t mbr_off = type_struct_member_offset(*type, index);
+			if (out_has_wide_offset && uint64_t(offset) + mbr_off > UINT32_MAX)
+			{
+				*out_has_wide_offset = true;
+				expr += join(convert_to_string(mbr_off), "ul + ");
+			}
+			else
+			{
+				offset += mbr_off;
+			}
 
 			auto &struct_type = *type;
 			type = &get<SPIRType>(type->member_types[index]);
@@ -12772,15 +13033,18 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 		// Matrix -> Vector
 		else if (!type->pointer && type->columns > 1)
 		{
+			uint32_t indexing_stride = row_major_matrix_needs_conversion ? (type->width / 8) : matrix_stride;
 			auto *constant = maybe_get<SPIRConstant>(index);
-			if (constant)
+			if (constant && (!out_has_wide_offset || !constant->specialization))
 			{
-				index = evaluate_constant_u32(index);
-				offset += index * (row_major_matrix_needs_conversion ? (type->width / 8) : matrix_stride);
+				if (!append_wide_const_bytes(*constant, indexing_stride, false))
+				{
+					index = evaluate_constant_u32(index);
+					offset += index * indexing_stride;
+				}
 			}
 			else
 			{
-				uint32_t indexing_stride = row_major_matrix_needs_conversion ? (type->width / 8) : matrix_stride;
 				// Dynamic array access.
 				if (indexing_stride % word_stride)
 				{
@@ -12790,10 +13054,13 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 					                  "This cannot be flattened. Try using std140 layout instead.");
 				}
 
-				expr += to_enclosed_expression(index, false);
-				expr += " * ";
-				expr += convert_to_string(indexing_stride / word_stride);
-				expr += " + ";
+				if (!append_dynamic_index_bytes(index, indexing_stride / word_stride, false, false))
+				{
+					expr += to_enclosed_expression(index, false);
+					expr += " * ";
+					expr += convert_to_string(indexing_stride / word_stride);
+					expr += " + ";
+				}
 			}
 
 			type = &get<SPIRType>(type->parent_type);
@@ -12801,16 +13068,18 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 		// Vector -> Scalar
 		else if (!type->pointer && type->vecsize > 1)
 		{
+			uint32_t indexing_stride = row_major_matrix_needs_conversion ? matrix_stride : (type->width / 8);
 			auto *constant = maybe_get<SPIRConstant>(index);
-			if (constant)
+			if (constant && (!out_has_wide_offset || !constant->specialization))
 			{
-				index = evaluate_constant_u32(index);
-				offset += index * (row_major_matrix_needs_conversion ? matrix_stride : (type->width / 8));
+				if (!append_wide_const_bytes(*constant, indexing_stride, false))
+				{
+					index = evaluate_constant_u32(index);
+					offset += index * indexing_stride;
+				}
 			}
 			else
 			{
-				uint32_t indexing_stride = row_major_matrix_needs_conversion ? matrix_stride : (type->width / 8);
-
 				// Dynamic array access.
 				if (indexing_stride % word_stride)
 				{
@@ -12819,10 +13088,13 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 					                  "This cannot be flattened in legacy targets.");
 				}
 
-				expr += to_enclosed_expression(index, false);
-				expr += " * ";
-				expr += convert_to_string(indexing_stride / word_stride);
-				expr += " + ";
+				if (!append_dynamic_index_bytes(index, indexing_stride / word_stride, false, false))
+				{
+					expr += to_enclosed_expression(index, false);
+					expr += " * ";
+					expr += convert_to_string(indexing_stride / word_stride);
+					expr += " + ";
+				}
 			}
 
 			type = &get<SPIRType>(type->parent_type);
@@ -14398,6 +14670,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		}
 
 		append_global_func_args(callee, length, arglist);
+
+		// A callee that RETURNS a bounded pointer hands its bound back
+		// through one `thread uint&` out-parameter, which the MSL backend declares and appends
+		// here. It also forces the call to be a statement rather than a forwarded expression, so
+		// the word is written before the guard that reads it. No-op in every other backend.
+		append_function_call_return_bound(callee, id, arglist);
 
 		funexpr += merge(arglist);
 		funexpr += ")";
@@ -19630,6 +19908,14 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 		sort(begin(block.dominated_variables), end(block.dominated_variables));
 	}
 
+	// The MSL backend declares one `uint` per bounded-pointer local here, at
+	// function scope, where it is guaranteed to dominate every assignment and every read of it.
+	// It cannot piggyback on the variable's own declaration: a pointer local is usually declared by
+	// `to_expression`'s deferred-declaration branch, in the middle of building the very statement
+	// that stores to it (`device int* _33 = _34;`), where emitting a second statement would
+	// interleave. No-op in every other backend.
+	emit_local_variable_side_declarations(func);
+
 	for (auto &line : current_function->fixup_hooks_in)
 		line();
 
@@ -19757,6 +20043,11 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 				}
 				else if (!optimize_read_modify_write(phi_var_type, lhs, rhs))
 					statement(lhs, " = ", rhs, ";");
+
+				// A phi of POINTERS carries its robustBufferAccess2 bound in
+				// a companion `uint` assigned here, in the same predecessor, from the incoming
+				// pointer's own bound. No-op in every other backend.
+				emit_phi_side_assignment(phi);
 			}
 
 			register_write(phi.function_variable);
@@ -21029,6 +21320,13 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 
 		if (block.return_value)
 		{
+			// A function returning a bounded pointer writes its
+			// robustBufferAccess2 bound to an out-parameter before the return. Hooked here and not
+			// in `emit_instruction` because OpReturnValue is a block TERMINATOR — it is parsed into
+			// `block.return_value` and never reaches the instruction switch at all. No-op in every
+			// other backend.
+			emit_return_value_side_assignment(block.return_value);
+
 			auto &type = expression_type(block.return_value);
 			if (!type.array.empty() && !type_can_return_array(type))
 			{

@@ -764,7 +764,29 @@ protected:
 		return 0;
 	}
 
+	// Three hooks the MSL backend uses to carry a robustBufferAccess2 bound
+	// alongside a pointer VALUE.  A pointer this compiler cannot resolve to one compile-time access
+	// chain — an OpPhi, an OpSelect, a pointer held in a local, a pointer returned by a function —
+	// needs one extra `uint` (the bytes still reachable from it) declared, assigned and passed
+	// wherever the pointer itself is.  All three are no-ops in every other backend.
+	//
+	// 1. Declarations for a function's own bounded-pointer locals, at the top of its body.
+	virtual void emit_local_variable_side_declarations(SPIRFunction &)
+	{
+	}
 	virtual void emit_hoisted_temporary_side_declarations(uint32_t, uint32_t)
+	{
+	}
+	// 2. The assignment that goes with a phi's own assignment, in each predecessor.
+	virtual void emit_phi_side_assignment(const SPIRBlock::Phi &)
+	{
+	}
+	// 3. The out-parameter a call must pass when the callee returns a bounded pointer.
+	virtual void append_function_call_return_bound(const SPIRFunction &, uint32_t, SmallVector<std::string> &)
+	{
+	}
+	// 4. The write to that out-parameter, immediately before the return itself.
+	virtual void emit_return_value_side_assignment(uint32_t)
 	{
 	}
 	bool should_dereference(uint32_t id);
@@ -874,7 +896,14 @@ protected:
 	                                                               uint32_t word_stride, bool *need_transpose = nullptr,
 	                                                               uint32_t *matrix_stride = nullptr,
 	                                                               uint32_t *array_stride = nullptr,
-	                                                               bool ptr_chain = false);
+	                                                               bool ptr_chain = false,
+	                                                               bool *out_has_wide_offset = nullptr);
+	virtual bool prove_non_negative_signed_index(uint32_t id, uint64_t &out_max) const
+	{
+		(void)id;
+		(void)out_max;
+		return false;
+	}
 
 	const char *index_to_swizzle(uint32_t index);
 	std::string remap_swizzle(const SPIRType &result_type, uint32_t input_components, const std::string &expr);

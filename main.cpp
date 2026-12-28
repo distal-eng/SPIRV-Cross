@@ -696,11 +696,19 @@ struct CLIArguments
 	bool msl_device_atomic64_min_max = false;
 	bool msl_emulate_int64_atomics = false;
 	bool msl_demote_fp64_to_fp32 = false;
+	bool msl_robust_buffer_access = false;
+	// CLI flags matching the ray-tracing pipeline lowering options selected by drivers
+	// from pipeline stage lists (intersection function buffers, procedural hit groups,
+	// plain-triangle fast path, and monolithic/pruned traversal modes).
+	bool msl_rt_intersection_function_buffer = false;
 	bool msl_rt_procedural_hit_groups = false;
 	bool msl_rt_plain_triangle_pass = false;
 	bool msl_rt_has_closest_hit_stage = true;
 	bool msl_rt_needs_world_space_data = true;
 	bool msl_rt_monolithic_stage = false;
+	bool msl_vertex_input_robustness = false;
+	uint32_t msl_vertex_bounds_buffer_index = 0;
+	uint32_t msl_vertex_bounds_count = 0;
 	bool msl_input_attachment_is_ds_attachment = false;
 	bool msl_disable_rasterization = false;
 	bool msl_auto_disable_rasterization = false;
@@ -1373,11 +1381,16 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.supports_device_atomic64_min_max = args.msl_device_atomic64_min_max;
 		msl_opts.emulate_device_atomic64 = args.msl_emulate_int64_atomics;
 		msl_opts.demote_fp64_to_fp32 = args.msl_demote_fp64_to_fp32;
+		msl_opts.robust_buffer_access = args.msl_robust_buffer_access;
+		msl_opts.rt_intersection_function_buffer = args.msl_rt_intersection_function_buffer;
 		msl_opts.rt_procedural_hit_groups = args.msl_rt_procedural_hit_groups;
 		msl_opts.rt_plain_triangle_pass = args.msl_rt_plain_triangle_pass;
 		msl_opts.rt_has_closest_hit_stage = args.msl_rt_has_closest_hit_stage;
 		msl_opts.rt_needs_world_space_data = args.msl_rt_needs_world_space_data;
 		msl_opts.rt_monolithic_stage = args.msl_rt_monolithic_stage;
+		msl_opts.vertex_input_robustness = args.msl_vertex_input_robustness;
+		msl_opts.vertex_bounds_buffer_index = args.msl_vertex_bounds_buffer_index;
+		msl_opts.vertex_bounds_count = args.msl_vertex_bounds_count;
 		msl_opts.disable_rasterization = args.msl_disable_rasterization;
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
@@ -2013,6 +2026,9 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-device-atomic64-min-max", [&args](CLIParser &) { args.msl_device_atomic64_min_max = true; });
 	cbs.add("--msl-emulate-int64-atomics", [&args](CLIParser &) { args.msl_emulate_int64_atomics = true; });
 	cbs.add("--msl-demote-fp64-to-fp32", [&args](CLIParser &) { args.msl_demote_fp64_to_fp32 = true; });
+	cbs.add("--msl-robust-buffer-access", [&args](CLIParser &) { args.msl_robust_buffer_access = true; });
+	cbs.add("--msl-rt-intersection-function-buffer",
+	        [&args](CLIParser &) { args.msl_rt_intersection_function_buffer = true; });
 	cbs.add("--msl-rt-procedural-hit-groups",
 	        [&args](CLIParser &) { args.msl_rt_procedural_hit_groups = true; });
 	cbs.add("--msl-rt-plain-triangle-pass",
@@ -2023,6 +2039,9 @@ static int main_inner(int argc, char *argv[])
 	        [&args](CLIParser &) { args.msl_rt_needs_world_space_data = false; });
 	cbs.add("--msl-rt-monolithic-stage",
 	        [&args](CLIParser &) { args.msl_rt_monolithic_stage = true; });
+	cbs.add("--msl-vertex-input-robustness", [&args](CLIParser &) { args.msl_vertex_input_robustness = true; });
+	cbs.add("--msl-vertex-bounds-buffer-index", [&args](CLIParser &parser) { args.msl_vertex_bounds_buffer_index = parser.next_uint(); });
+	cbs.add("--msl-vertex-bounds-count", [&args](CLIParser &parser) { args.msl_vertex_bounds_count = parser.next_uint(); });
 	cbs.add("--msl-combined-sampler-suffix", [&args](CLIParser &parser) {
 		args.msl_combined_sampler_suffix = parser.next_string();
 	});
