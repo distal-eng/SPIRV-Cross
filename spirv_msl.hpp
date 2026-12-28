@@ -1003,9 +1003,14 @@ protected:
 	std::string to_function_args(const TextureFunctionArguments &args, bool *p_forward) override;
 	std::string to_initializer_expression(const SPIRVariable &var) override;
 	std::string to_zero_initialized_expression(uint32_t type_id) override;
+	bool type_can_zero_initialize(const SPIRType &type) const override;
+	bool variable_can_zero_initialize(const SPIRVariable &var) const override;
 	bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const override;
 	const char *temporary_declaration_prefix(uint32_t result_id) const override;
 	std::unordered_set<uint32_t> dead_maybe_unused_tmp_ids;
+	// Sound Def-Before-Use analysis for StorageClassFunction array OpVariables.
+	std::unordered_set<uint32_t> def_before_use_initialized_vars;
+	void analyze_def_before_use();
 	std::unordered_set<uint32_t> collect_reachable_functions() const;
 
 	std::string unpack_expression_type(std::string expr_str, const SPIRType &type, uint32_t physical_type_id,
@@ -1028,8 +1033,13 @@ protected:
 	static const std::unordered_set<std::string> &get_reserved_keyword_set();
 	static const std::unordered_set<std::string> &get_illegal_func_names();
 
-	// Constant arrays of non-primitive types (i.e. matrices) won't link properly into Metal libraries
+	// Constant arrays containing matrices won't link properly into Metal libraries.
+	// Matrix-free struct arrays can safely stay in file-scope `constant` address space.
 	void declare_complex_constant_arrays();
+	bool type_contains_matrix(const SPIRType &type, uint32_t depth = 0) const;
+	bool can_emit_file_scope_constant_array(const SPIRType &type, bool fully_inlined) const;
+	std::unordered_set<uint32_t> collect_directly_referenced_constant_arrays(
+	    const std::unordered_set<uint32_t> &reachable_funcs) const;
 
 	bool is_patch_block(const SPIRType &type);
 	bool is_non_native_row_major_matrix(uint32_t id) override;

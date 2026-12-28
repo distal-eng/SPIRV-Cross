@@ -920,7 +920,8 @@ protected:
 	virtual std::string to_initializer_expression(const SPIRVariable &var);
 	virtual std::string to_zero_initialized_expression(uint32_t type_id);
 	bool type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth = 0) const;
-	bool type_can_zero_initialize(const SPIRType &type) const;
+	virtual bool type_can_zero_initialize(const SPIRType &type) const;
+	virtual bool variable_can_zero_initialize(const SPIRVariable &var) const;
 	virtual bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const;
 	virtual const char *temporary_declaration_prefix(uint32_t) const { return ""; }
 

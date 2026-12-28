@@ -1740,7 +1740,10 @@ void CompilerMSL::emit_entry_point_declarations()
 	{
 		auto &var = get<SPIRVariable>(var_id);
 		add_local_variable_name(var_id);
-		statement(CompilerGLSL::variable_decl(var), ";");
+		string initializer;
+		if (options.force_zero_initialized_variables && type_can_zero_initialize(get_variable_data_type(var)))
+			initializer = join(" = ", to_zero_initialized_expression(get_variable_data_type_id(var)));
+		statement(CompilerGLSL::variable_decl(var), initializer, ";");
 		var.deferred_declaration = false;
 	}
 
@@ -1916,6 +1919,8 @@ string CompilerMSL::compile()
 	// the loop, so the hooks aren't added multiple times.
 	fix_up_shader_inputs_outputs();
 
+	// Analyze Sound Def-Before-Use for StorageClassFunction arrays after variable localization.
+	analyze_def_before_use();
 	// If we are using argument buffers, we create argument buffer structures for them here.
 	// These buffers will be used in the entry point, not the individual resources.
 	if (msl_options.argument_buffers)
@@ -9421,6 +9426,40 @@ static string inject_top_level_storage_qualifier(const string &expr, const strin
 	}
 }
 
+bool CompilerMSL::type_contains_matrix(const SPIRType &type, uint32_t depth) const
+{
+	if (depth > 16)
+		return true;
+
+	if (is_pointer(type))
+		return false;
+
+	if (is_array(type))
+	{
+		if (type.parent_type == 0)
+			return true;
+		return type_contains_matrix(get<SPIRType>(type.parent_type), depth + 1);
+	}
+
+	if (is_matrix(type))
+		return true;
+
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t memb : type.member_types)
+			if (type_contains_matrix(get<SPIRType>(memb), depth + 1))
+				return true;
+	}
+
+	return false;
+}
+
+bool CompilerMSL::can_emit_file_scope_constant_array(const SPIRType &type, bool fully_inlined) const
+{
+	if (!is_array(type))
+		return false;
+	return !fully_inlined || is_scalar(type) || is_vector(type) || !type_contains_matrix(type);
+}
 
 // Collect functions reachable from ir.default_entry_point.
 unordered_set<uint32_t> CompilerMSL::collect_reachable_functions() const
@@ -9448,9 +9487,391 @@ unordered_set<uint32_t> CompilerMSL::collect_reachable_functions() const
 	}
 	return visited;
 }
+
+unordered_set<uint32_t> CompilerMSL::collect_directly_referenced_constant_arrays(
+    const unordered_set<uint32_t> &reachable_funcs) const
+{
+	unordered_set<uint32_t> referenced;
+	unordered_set<uint32_t> reachable_var_ids;
+	unordered_set<uint32_t> reachable_cop_ids;
+	SmallVector<uint32_t> cop_queue;
+
+	auto mark_id = [&](uint32_t id) {
+		if (id == 0 || id >= ir.ids.size())
+			return;
+		auto kind = ir.ids[id].get_type();
+		if (kind == TypeConstant)
+		{
+			const auto &c = get<SPIRConstant>(id);
+			if (!c.specialization && is_array(get<SPIRType>(c.constant_type)))
+				referenced.insert(id);
+		}
+		else if (kind == TypeVariable)
+		{
+			reachable_var_ids.insert(id);
+		}
+		else if (kind == TypeConstantOp)
+		{
+			if (reachable_cop_ids.insert(id).second)
+				cop_queue.push_back(id);
+		}
+	};
+
+	unordered_set<uint32_t> early_decl_var_set(vars_needing_early_declaration.begin(),
+	                                           vars_needing_early_declaration.end());
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &func = get<SPIRFunction>(fn_id);
+		unordered_set<uint32_t> func_local_var_set;
+		for (uint32_t local_id : func.local_variables)
+		{
+			reachable_var_ids.insert(local_id);
+			func_local_var_set.insert(local_id);
+		}
+
+		// CompilerGLSL::reset() clears SPIRExpression and SPIRAccessChain before emit_resources(),
+		// so resolve pointer/chain SSA IDs back to root SPIRVariables directly from `func`'s IR.
+		unordered_map<uint32_t, SmallVector<uint32_t>> ptr_defs;
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				if (phi.function_variable != 0 && phi.local_variable != 0)
+					ptr_defs[phi.function_variable].push_back(phi.local_variable);
+			}
+			for (const auto &inst : block.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				switch (static_cast<Op>(inst.op))
+				{
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpCopyObject:
+				case OpBitcast:
+					if (inst.length >= 3)
+						ptr_defs[ops[1]].push_back(ops[2]);
+					break;
+				case OpUntypedAccessChainKHR:
+				case OpUntypedInBoundsAccessChainKHR:
+					if (inst.length >= 4)
+						ptr_defs[ops[1]].push_back(ops[3]);
+					break;
+				case OpSelect:
+					if (inst.length >= 5)
+					{
+						ptr_defs[ops[1]].push_back(ops[3]);
+						ptr_defs[ops[1]].push_back(ops[4]);
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+
+		auto collect_backing_vars = [&](uint32_t start_id, unordered_set<uint32_t> &out_vars) {
+			if (start_id == 0 || start_id >= ir.ids.size())
+				return;
+			if (const auto *bv = maybe_get_backing_variable_const(start_id))
+			{
+				out_vars.insert(bv->self);
+				return;
+			}
+			if (ptr_defs.find(start_id) == end(ptr_defs))
+				return;
+			SmallVector<uint32_t, 4> stack;
+			SmallVector<uint32_t, 8> visited;
+			stack.push_back(start_id);
+			visited.push_back(start_id);
+			while (!stack.empty())
+			{
+				uint32_t cur = stack.back();
+				stack.pop_back();
+				if (cur == 0 || cur >= ir.ids.size())
+					continue;
+				if (const auto *v = maybe_get<SPIRVariable>(cur))
+				{
+					out_vars.insert(v->self);
+					continue;
+				}
+				auto it = ptr_defs.find(cur);
+				if (it != end(ptr_defs))
+				{
+					for (uint32_t src : it->second)
+					{
+						if (std::find(visited.begin(), visited.end(), src) == visited.end())
+						{
+							visited.push_back(src);
+							stack.push_back(src);
+						}
+					}
+				}
+			}
+		};
+
+		// Count distinct blocks within `func` mentioning each variable so single-block first stores
+		// taking the maybe_emit_array_assignment() deferred_declaration inline fast path do not
+		// materialize unused file-scope constant arrays.
+		unordered_map<uint32_t, uint32_t> var_block_touch_count;
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			unordered_set<uint32_t> block_vars;
+			auto note_var = [&](uint32_t id) {
+				collect_backing_vars(id, block_vars);
+			};
+			for (const auto &phi : block.phi_variables)
+			{
+				note_var(phi.local_variable);
+				note_var(phi.function_variable);
+			}
+			if (block.condition != 0)
+				note_var(block.condition);
+			if (block.return_value != 0)
+				note_var(block.return_value);
+			for (const auto &inst : block.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				for (uint32_t a = 0; a < inst.length; ++a)
+					note_var(ops[a]);
+			}
+			for (uint32_t vid : block_vars)
+				var_block_touch_count[vid]++;
+		}
+
+		auto is_inline_lowered_ptr_array_const = [&](uint32_t cid) -> bool {
+			if (cid == 0 || cid >= ir.ids.size() || ir.ids[cid].get_type() != TypeConstant)
+				return false;
+			const auto &c = get<SPIRConstant>(cid);
+			if (c.specialization)
+				return false;
+			const auto &ct = get<SPIRType>(c.constant_type);
+			return is_array(ct) && type_is_array_of_pointers(ct);
+		};
+
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			bool block_is_loop_header = (block.merge == SPIRBlock::MergeLoop);
+			unordered_set<uint32_t> touched_in_block;
+			bool had_call_in_block = false;
+			auto touch_var = [&](uint32_t id) {
+				collect_backing_vars(id, touched_in_block);
+			};
+			for (const auto &phi : block.phi_variables)
+			{
+				if (!is_inline_lowered_ptr_array_const(phi.local_variable))
+					mark_id(phi.local_variable);
+				touch_var(phi.local_variable);
+				touch_var(phi.function_variable);
+			}
+
+			if (block.terminator == SPIRBlock::Return && block.return_value != 0)
+			{
+				if (!is_inline_lowered_ptr_array_const(block.return_value))
+					mark_id(block.return_value);
+				touch_var(block.return_value);
+			}
+
+			for (const auto &inst : block.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				switch (static_cast<Op>(inst.op))
+				{
+				case OpCompositeExtract:
+					if (inst.length >= 3)
+						mark_id(ops[2]);
+					break;
+
+				case OpCompositeInsert:
+					if (inst.length >= 4)
+					{
+						if (!is_inline_lowered_ptr_array_const(ops[2]))
+							mark_id(ops[2]);
+						if (!is_inline_lowered_ptr_array_const(ops[3]))
+							mark_id(ops[3]);
+					}
+					break;
+
+				case OpSelect:
+					if (inst.length >= 5)
+					{
+						mark_id(ops[2]);
+						if (!is_inline_lowered_ptr_array_const(ops[3]))
+							mark_id(ops[3]);
+						if (!is_inline_lowered_ptr_array_const(ops[4]))
+							mark_id(ops[4]);
+						touch_var(ops[2]);
+						touch_var(ops[3]);
+						touch_var(ops[4]);
+					}
+					break;
+
+				case OpCopyObject:
+					if (inst.length >= 3)
+					{
+						if (!is_inline_lowered_ptr_array_const(ops[2]))
+							mark_id(ops[2]);
+						touch_var(ops[2]);
+					}
+					break;
+
+				case OpVectorShuffle:
+					if (inst.length >= 4)
+					{
+						mark_id(ops[2]);
+						mark_id(ops[3]);
+					}
+					break;
+
+				case OpLoad:
+				case OpArrayLength:
+					if (inst.length >= 3)
+					{
+						mark_id(ops[2]);
+						touch_var(ops[2]);
+					}
+					break;
+
+				case OpStore:
+				case OpCopyMemory:
+					if (inst.length >= 2)
+					{
+						mark_id(ops[0]);
+						bool skip_rhs_const = false;
+						if (inst.op == OpStore)
+						{
+							if (const auto *dst = maybe_get<SPIRVariable>(ops[0]))
+							{
+								if (dst->remapped_variable && dst->statically_assigned && !dst->loop_variable)
+								{
+									skip_rhs_const = true;
+								}
+								else if ((!msl_options.force_native_arrays || is_inline_lowered_ptr_array_const(ops[1])) &&
+								         !dst->remapped_variable &&
+								         !variable_decl_is_remapped_storage(*dst, StorageClassWorkgroup) &&
+								         func_local_var_set.count(dst->self) != 0 &&
+								         !dst->initializer && early_decl_var_set.count(dst->self) == 0 &&
+								         !dst->loop_variable && expression_is_lvalue(dst->self) &&
+								         !block_is_loop_header && block.continue_block == 0 &&
+								         (block_id == func.entry_block || var_block_touch_count[dst->self] <= 1) &&
+								         touched_in_block.count(dst->self) == 0 &&
+								         ((dst->storage == StorageClassFunction && dst->dominator == block_id) ||
+								          (dst->storage == StorageClassPrivate &&
+								           fn_id == ir.default_entry_point &&
+								           block_id == func.entry_block && !had_call_in_block)) &&
+								         is_array(get_variable_data_type(*dst)) &&
+								         ops[1] < ir.ids.size() && ir.ids[ops[1]].get_type() == TypeConstant &&
+								         is_array(get<SPIRType>(get<SPIRConstant>(ops[1]).constant_type)))
+								{
+									skip_rhs_const = true;
+								}
+							}
+						}
+						if (!skip_rhs_const)
+							mark_id(ops[1]);
+						touch_var(ops[0]);
+						touch_var(ops[1]);
+					}
+					break;
+
+				case OpCopyMemorySized:
+					for (uint32_t i = 0; i < 3 && i < inst.length; ++i)
+					{
+						mark_id(ops[i]);
+						touch_var(ops[i]);
+					}
+					break;
+
+				case OpFunctionCall:
+					had_call_in_block = true;
+					if (inst.length >= 3)
+					{
+						for (uint32_t i = 3; i < inst.length; ++i)
+						{
+							if (!msl_options.force_native_arrays && !is_inline_lowered_ptr_array_const(ops[i]))
+								mark_id(ops[i]);
+							touch_var(ops[i]);
+						}
+					}
+					break;
+
+				case OpExtInst:
+					for (uint32_t i = 4; i < inst.length; ++i)
+					{
+						mark_id(ops[i]);
+						touch_var(ops[i]);
+					}
+					break;
+
+				case OpLine:
+				case OpNoLine:
+				case OpLoopMerge:
+				case OpSelectionMerge:
+				case OpLifetimeStart:
+				case OpLifetimeStop:
+					break;
+
+				default:
+					for (uint32_t i = 0; i < inst.length; ++i)
+					{
+						mark_id(ops[i]);
+						touch_var(ops[i]);
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	if (ir.default_entry_point != 0)
+	{
+		const auto &ep = get_entry_point();
+		for (uint32_t iface_id : ep.interface_variables)
+			reachable_var_ids.insert(iface_id);
+	}
+
+	for (uint32_t vid : reachable_var_ids)
+	{
+		if (const auto *var = maybe_get<SPIRVariable>(vid))
+		{
+			if (variable_is_lut(*var) || var->loop_variable)
+				mark_id(var->static_expression);
+			if (var->initializer != 0 &&
+			    (var->storage == StorageClassOutput || variable_is_lut(*var)))
+			{
+				mark_id(var->initializer);
+			}
+		}
+	}
+
+	for (size_t ci = 0; ci < cop_queue.size(); ++ci)
+	{
+		const auto &cop = get<SPIRConstantOp>(cop_queue[ci]);
+		if (cop.opcode == OpCompositeExtract)
+		{
+			if (!cop.arguments.empty())
+				mark_id(cop.arguments[0]);
+		}
+		else if (cop.opcode != OpVectorShuffle && cop.opcode != OpCompositeInsert)
+		{
+			for (uint32_t arg : cop.arguments)
+				mark_id(arg);
+		}
+	}
+
+	return referenced;
+}
+
 void CompilerMSL::declare_constant_arrays()
 {
-	bool fully_inlined = ir.ids_for_type[TypeFunction].size() == 1;
+	const auto reachable_funcs = collect_reachable_functions();
+	bool fully_inlined = reachable_funcs.size() == 1;
+	auto directly_referenced = collect_directly_referenced_constant_arrays(reachable_funcs);
 
 	// MSL cannot declare arrays inline (except when declaring a variable), so we must move them out to
 	// global constants directly, so we are able to use constants as variable expressions.
@@ -9461,11 +9882,11 @@ void CompilerMSL::declare_constant_arrays()
 			return;
 
 		auto &type = this->get<SPIRType>(c.constant_type);
-		// Constant arrays of non-primitive types (i.e. matrices) won't link properly into Metal libraries.
-		// FIXME: However, hoisting constants to main() means we need to pass down constant arrays to leaf functions if they are used there.
-		// If there are multiple functions in the module, drop this case to avoid breaking use cases which do not need to
-		// link into Metal libraries. This is hacky.
-		if (is_array(type) && (!fully_inlined || is_scalar(type) || is_vector(type)))
+		// Constant arrays containing matrices won't link properly into Metal libraries.
+		// Matrix-free struct arrays, scalars, and vectors are emitted in file-scope `constant` memory.
+		// Only directly referenced constant arrays need a file-scope declaration; nested subconstants
+		// are already emitted inline by constant_expression().
+		if (can_emit_file_scope_constant_array(type, fully_inlined) && directly_referenced.count(c.self) != 0)
 		{
 			add_resource_name(c.self);
 			auto name = to_name(c.self);
@@ -9479,14 +9900,15 @@ void CompilerMSL::declare_constant_arrays()
 		statement("");
 }
 
-// Constant arrays of non-primitive types (i.e. matrices) won't link properly into Metal libraries
+// Constant arrays containing matrices won't link properly into Metal libraries
 void CompilerMSL::declare_complex_constant_arrays()
 {
-	// If we do not have a fully inlined module, we did not opt in to
-	// declaring constant arrays of complex types. See CompilerMSL::declare_constant_arrays().
-	bool fully_inlined = ir.ids_for_type[TypeFunction].size() == 1;
+	const auto reachable_funcs = collect_reachable_functions();
+	bool fully_inlined = reachable_funcs.size() == 1;
 	if (!fully_inlined)
 		return;
+
+	auto directly_referenced = collect_directly_referenced_constant_arrays(reachable_funcs);
 
 	// MSL cannot declare arrays inline (except when declaring a variable), so we must move them out to
 	// global constants directly, so we are able to use constants as variable expressions.
@@ -9497,7 +9919,8 @@ void CompilerMSL::declare_complex_constant_arrays()
 			return;
 
 		auto &type = this->get<SPIRType>(c.constant_type);
-		if (is_array(type) && !(is_scalar(type) || is_vector(type)))
+		if (is_array(type) && !can_emit_file_scope_constant_array(type, fully_inlined) &&
+		    directly_referenced.count(c.self) != 0)
 		{
 			add_resource_name(c.self);
 			auto name = to_name(c.self);
@@ -32597,6 +33020,1498 @@ string CompilerMSL::to_zero_initialized_expression(uint32_t)
 	return "{}";
 }
 
+bool CompilerMSL::type_can_zero_initialize(const SPIRType &type) const
+{
+	if (type.basetype == SPIRType::RayQuery)
+		return false;
+
+	if (!type.array.empty() && options.flatten_multidimensional_arrays)
+		return false;
+
+	if (type.pointer)
+		return true;
+
+	for (auto &memb : type.member_types)
+		if (!type_can_zero_initialize(get<SPIRType>(memb)))
+			return false;
+
+	return true;
+}
+
+void CompilerMSL::analyze_def_before_use()
+{
+	def_before_use_initialized_vars.clear();
+	if (!options.force_zero_initialized_variables)
+		return;
+
+	const auto reachable_funcs = collect_reachable_functions();
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		if (fn.blocks.empty() || fn.entry_block == 0)
+			continue;
+
+		// Build raw CFG edges directly from block terminators (avoiding synthetic merge edges in CFG).
+		unordered_map<uint32_t, SmallVector<uint32_t>> raw_succs;
+		unordered_map<uint32_t, SmallVector<uint32_t>> raw_preds;
+		unordered_set<uint32_t> fn_block_set;
+		for (uint32_t bid : fn.blocks)
+		{
+			fn_block_set.insert(bid);
+			raw_succs[bid];
+			raw_preds[bid];
+		}
+
+		auto add_unique = [](SmallVector<uint32_t> &vec, uint32_t target) {
+			if (find(begin(vec), end(vec), target) == end(vec))
+				vec.push_back(target);
+		};
+
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			switch (blk.terminator)
+			{
+			case SPIRBlock::Direct:
+				if (blk.next_block != 0 && fn_block_set.count(blk.next_block) != 0)
+					add_unique(raw_succs[bid], blk.next_block);
+				break;
+			case SPIRBlock::Select:
+				if (blk.true_block != 0 && fn_block_set.count(blk.true_block) != 0)
+					add_unique(raw_succs[bid], blk.true_block);
+				if (blk.false_block != 0 && fn_block_set.count(blk.false_block) != 0)
+					add_unique(raw_succs[bid], blk.false_block);
+				break;
+			case SPIRBlock::MultiSelect:
+				if (blk.default_block != 0 && fn_block_set.count(blk.default_block) != 0)
+					add_unique(raw_succs[bid], blk.default_block);
+				for (const auto &c : blk.cases_32bit)
+					if (c.block != 0 && fn_block_set.count(c.block) != 0)
+						add_unique(raw_succs[bid], c.block);
+				for (const auto &c : blk.cases_64bit)
+					if (c.block != 0 && fn_block_set.count(c.block) != 0)
+						add_unique(raw_succs[bid], c.block);
+				break;
+			default:
+				break;
+			}
+		}
+
+		// Reachable blocks from fn.entry_block in RPO-like discovery order.
+		SmallVector<uint32_t> reachable_order;
+		unordered_set<uint32_t> reachable_blocks;
+		{
+			SmallVector<uint32_t> bfs;
+			if (fn_block_set.count(fn.entry_block) != 0 && reachable_blocks.insert(fn.entry_block).second)
+				bfs.push_back(fn.entry_block);
+			for (size_t i = 0; i < bfs.size(); ++i)
+			{
+				uint32_t cur = bfs[i];
+				reachable_order.push_back(cur);
+				for (uint32_t succ : raw_succs[cur])
+				{
+					if (reachable_blocks.insert(succ).second)
+						bfs.push_back(succ);
+				}
+			}
+		}
+
+		for (uint32_t bid : reachable_order)
+		{
+			for (uint32_t succ : raw_succs[bid])
+			{
+				if (reachable_blocks.count(succ) != 0)
+					add_unique(raw_preds[succ], bid);
+			}
+		}
+
+		// Cycle check: a block B may execute more than once iff there is a non-empty path B ->+ B.
+		auto block_on_cycle = [&](uint32_t start_bid) -> bool {
+			unordered_set<uint32_t> vis;
+			SmallVector<uint32_t> stack;
+			for (uint32_t s : raw_succs[start_bid])
+			{
+				if (s == start_bid)
+					return true;
+				if (reachable_blocks.count(s) != 0 && vis.insert(s).second)
+					stack.push_back(s);
+			}
+			while (!stack.empty())
+			{
+				uint32_t cur = stack.back();
+				stack.pop_back();
+				for (uint32_t s : raw_succs[cur])
+				{
+					if (s == start_bid)
+						return true;
+					if (reachable_blocks.count(s) != 0 && vis.insert(s).second)
+						stack.push_back(s);
+				}
+			}
+			return false;
+		};
+
+		// Map every result-producing instruction in fn.blocks (id -> (block_id, inst ptr)).
+		struct InstLoc
+		{
+			uint32_t block_id;
+			const Instruction *inst;
+			uint32_t order_in_block;
+		};
+		unordered_map<uint32_t, InstLoc> def_insts;
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); ++oi)
+			{
+				const Instruction &inst = blk.ops[oi];
+				auto op = static_cast<Op>(inst.op);
+				uint32_t rt = 0, rid = 0;
+				const uint32_t *ops = stream(inst);
+				if (instruction_to_result_type(rt, rid, op, ops, inst.length) && rid != 0 && rid < ir.ids.size())
+				{
+					InstLoc loc = { bid, &inst, oi };
+					def_insts[rid] = loc;
+				}
+			}
+		}
+
+		// Helper: resolve SPIRType of any id (Variable, Constant, ConstantOp, Undef, Expression, or un-emitted SSA Instruction)
+		// without calling expression_type() which throws on un-emitted block instructions.
+		struct TypeResolver
+		{
+			const CompilerMSL *self_msl;
+			const ParsedIR &pir;
+			const unordered_map<uint32_t, InstLoc> &defs;
+
+			const SPIRType *resolve(uint32_t id) const
+			{
+				if (id == 0 || id >= pir.ids.size())
+					return nullptr;
+				switch (pir.ids[id].get_type())
+				{
+				case TypeVariable:
+					return &self_msl->get_variable_data_type(self_msl->get<SPIRVariable>(id));
+				case TypeConstant:
+					return &self_msl->get<SPIRType>(self_msl->get<SPIRConstant>(id).constant_type);
+				case TypeConstantOp:
+					return &self_msl->get<SPIRType>(self_msl->get<SPIRConstantOp>(id).basetype);
+				case TypeUndef:
+					return &self_msl->get<SPIRType>(self_msl->get<SPIRUndef>(id).basetype);
+				case TypeExpression:
+					return &self_msl->get<SPIRType>(self_msl->get<SPIRExpression>(id).expression_type);
+				default:
+				{
+					auto dit = defs.find(id);
+					if (dit != defs.end() && dit->second.inst->length >= 1)
+					{
+						uint32_t tid = self_msl->stream(*dit->second.inst)[0];
+						if (tid != 0 && tid < pir.ids.size() && pir.ids[tid].get_type() == TypeType)
+							return &self_msl->get<SPIRType>(tid);
+					}
+					return nullptr;
+				}
+				}
+			}
+		};
+		TypeResolver type_res { this, ir, def_insts };
+
+		// Helper: decode literal scalar integer constant matching non-specialized constant.
+		auto try_get_literal_int = [&](uint32_t id, uint64_t &out_uval, bool &out_negative,
+		                               uint32_t &out_width, bool &out_signed_type) -> bool {
+			if (id == 0 || id >= ir.ids.size() || ir.ids[id].get_type() != TypeConstant)
+				return false;
+			const auto &c = get<SPIRConstant>(id);
+			if (c.specialization)
+				return false;
+			const auto &ct = get<SPIRType>(c.constant_type);
+			if (ct.vecsize != 1 || ct.columns != 1 || !ct.array.empty())
+				return false;
+			if (ct.basetype != SPIRType::Int && ct.basetype != SPIRType::UInt &&
+			    ct.basetype != SPIRType::Int64 && ct.basetype != SPIRType::UInt64 &&
+			    ct.basetype != SPIRType::Short && ct.basetype != SPIRType::UShort &&
+			    ct.basetype != SPIRType::SByte && ct.basetype != SPIRType::UByte)
+				return false;
+			out_width = ct.width;
+			out_signed_type = (ct.basetype == SPIRType::Int || ct.basetype == SPIRType::Int64 ||
+			                   ct.basetype == SPIRType::Short || ct.basetype == SPIRType::SByte);
+			if (ct.width == 64)
+			{
+				uint64_t u = c.scalar_u64(0, 0);
+				out_negative = out_signed_type && (int64_t(u) < 0);
+				out_uval = u;
+				return true;
+			}
+			if (ct.width == 32)
+			{
+				uint32_t u = c.scalar(0, 0);
+				out_negative = out_signed_type && (int32_t(u) < 0);
+				out_uval = uint64_t(u);
+				return true;
+			}
+			if (ct.width == 16)
+			{
+				uint16_t u = c.scalar_u16(0, 0);
+				out_negative = out_signed_type && (int16_t(u) < 0);
+				out_uval = uint64_t(u);
+				return true;
+			}
+			return false;
+		};
+
+		// Recursive OpUndef check for Unit A / B / C stored values (C++11-compatible functor).
+		unordered_map<uint32_t, bool> undef_memo;
+		unordered_set<uint32_t> undef_active_vis;
+		struct UndefRec
+		{
+			const CompilerMSL *self_msl;
+			const ParsedIR &pir;
+			const SPIRFunction &func;
+			const unordered_map<uint32_t, InstLoc> &defs;
+			const TypeResolver &tres;
+			const unordered_set<uint32_t> &dbu_vars;
+			unordered_map<uint32_t, bool> &memo;
+			unordered_set<uint32_t> &active;
+
+			bool check(uint32_t vid, uint32_t depth) const
+			{
+				if (depth > 64 || vid == 0 || vid >= pir.ids.size())
+					return true;
+				auto memo_it = memo.find(vid);
+				if (memo_it != memo.end())
+					return memo_it->second;
+				if (!active.insert(vid).second)
+					return true;
+
+				bool result = false;
+				auto id_kind = pir.ids[vid].get_type();
+				if (id_kind == TypeUndef)
+				{
+					result = true;
+				}
+				else if (id_kind == TypeConstant)
+				{
+					const auto &c = self_msl->get<SPIRConstant>(vid);
+					for (uint32_t sub : c.subconstants)
+					{
+						if (check(sub, depth + 1))
+						{
+							result = true;
+							break;
+						}
+					}
+				}
+				else if (id_kind == TypeConstantOp)
+				{
+					const auto &cop = self_msl->get<SPIRConstantOp>(vid);
+					if (cop.opcode == OpCompositeExtract)
+					{
+						if (!cop.arguments.empty() && check(cop.arguments[0], depth + 1))
+							result = true;
+					}
+					else if (cop.opcode == OpCompositeInsert)
+					{
+						if (cop.arguments.size() >= 2 &&
+						    (check(cop.arguments[0], depth + 1) || check(cop.arguments[1], depth + 1)))
+							result = true;
+					}
+					else if (cop.opcode == OpVectorShuffle)
+					{
+						if (cop.arguments.size() >= 2)
+						{
+							uint32_t v0_id = cop.arguments[0];
+							uint32_t v1_id = cop.arguments[1];
+							const SPIRType *v0_type = tres.resolve(v0_id);
+							uint32_t v0_size = v0_type ? v0_type->vecsize : 0;
+							if (v0_size == 0)
+							{
+								result = true;
+							}
+							else
+							{
+								for (size_t k = 2; k < cop.arguments.size(); ++k)
+								{
+									uint32_t comp = cop.arguments[k];
+									if (comp == 0xFFFFFFFFu)
+									{
+										result = true;
+										break;
+									}
+									uint32_t src_vec = (comp < v0_size) ? v0_id : v1_id;
+									if (check(src_vec, depth + 1))
+									{
+										result = true;
+										break;
+									}
+								}
+							}
+						}
+					}
+					else
+					{
+						for (uint32_t arg : cop.arguments)
+						{
+							if (arg < pir.ids.size() && check(arg, depth + 1))
+							{
+								result = true;
+								break;
+							}
+						}
+					}
+				}
+				else if (const auto *v = self_msl->maybe_get<SPIRVariable>(vid))
+				{
+					if (v->phi_variable)
+					{
+						for (uint32_t bid : func.blocks)
+						{
+							const auto &blk = self_msl->get<SPIRBlock>(bid);
+							for (const auto &phi : blk.phi_variables)
+							{
+								if (phi.function_variable == vid &&
+								    check(phi.local_variable, depth + 1))
+								{
+									result = true;
+									break;
+								}
+							}
+							if (result)
+								break;
+						}
+					}
+					else if (v->storage == StorageClassFunction)
+					{
+						result = true;
+					}
+				}
+				else
+				{
+					auto dit = defs.find(vid);
+					if (dit != defs.end())
+					{
+						const Instruction &dins = *dit->second.inst;
+						const uint32_t *dops = self_msl->stream(dins);
+						auto dop = static_cast<Op>(dins.op);
+						switch (dop)
+						{
+						case OpCompositeConstruct:
+						case OpCompositeConstructReplicateEXT:
+							for (uint32_t k = 2; k < dins.length; ++k)
+							{
+								if (check(dops[k], depth + 1))
+								{
+									result = true;
+									break;
+								}
+							}
+							break;
+						case OpCompositeInsert:
+							if (dins.length >= 4 &&
+							    (check(dops[2], depth + 1) || check(dops[3], depth + 1)))
+								result = true;
+							break;
+						case OpCopyObject:
+							if (dins.length >= 3 && check(dops[2], depth + 1))
+								result = true;
+							break;
+						case OpSelect:
+							if (dins.length >= 5 &&
+							    (check(dops[3], depth + 1) || check(dops[4], depth + 1)))
+								result = true;
+							break;
+						case OpVectorShuffle:
+						{
+							if (dins.length >= 4)
+							{
+								uint32_t v0_id = dops[2];
+								uint32_t v1_id = dops[3];
+								const SPIRType *v0_type = tres.resolve(v0_id);
+								uint32_t v0_size = v0_type ? v0_type->vecsize : 0;
+								if (v0_size == 0)
+								{
+									result = true;
+									break;
+								}
+								for (uint32_t k = 4; k < dins.length; ++k)
+								{
+									uint32_t comp = dops[k];
+									if (comp == 0xFFFFFFFFu)
+									{
+										result = true;
+										break;
+									}
+									uint32_t src_vec = (comp < v0_size) ? v0_id : v1_id;
+									if (check(src_vec, depth + 1))
+									{
+										result = true;
+										break;
+									}
+								}
+							}
+							break;
+						}
+						case OpLoad:
+							if (dins.length >= 3)
+							{
+								if (const auto *src_v = self_msl->maybe_get<SPIRVariable>(dops[2]))
+								{
+									if (src_v->storage == StorageClassFunction &&
+									    !src_v->initializer &&
+									    !src_v->static_expression &&
+									    dbu_vars.count(src_v->self) == 0)
+										result = true;
+								}
+							}
+							break;
+						default:
+							break;
+						}
+					}
+				}
+
+				active.erase(vid);
+				memo[vid] = result;
+				return result;
+			}
+		};
+		UndefRec undef_rec { this, ir, fn, def_insts, type_res, def_before_use_initialized_vars, undef_memo, undef_active_vis };
+		auto value_contains_undef = [&](uint32_t root_val_id) -> bool {
+			return undef_rec.check(root_val_id, 0);
+		};
+
+		// Collect StorageClassFunction array candidates in this function.
+		SmallVector<uint32_t> candidate_vars;
+		unordered_set<uint32_t> candidate_var_set;
+		for (uint32_t vid : fn.local_variables)
+		{
+			const auto &var = get<SPIRVariable>(vid);
+			if (var.storage != StorageClassFunction || var.initializer != 0 || var.static_expression != 0 ||
+			    var.loop_variable || var.phi_variable || var.remapped_variable)
+				continue;
+
+			const auto &arr_type = get_variable_data_type(var);
+			if (!is_array(arr_type) || arr_type.pointer)
+				continue;
+			if (arr_type.array.empty() || arr_type.array_size_literal.size() != arr_type.array.size())
+				continue;
+			if (!type_can_zero_initialize(arr_type))
+				continue;
+
+			bool all_literal_nonzero = true;
+			for (size_t di = 0; di < arr_type.array.size(); ++di)
+			{
+				if (!arr_type.array_size_literal[di] || arr_type.array[di] == 0)
+				{
+					all_literal_nonzero = false;
+					break;
+				}
+			}
+			if (!all_literal_nonzero)
+				continue;
+
+			candidate_vars.push_back(vid);
+			candidate_var_set.insert(vid);
+		}
+		if (candidate_vars.empty())
+			continue;
+
+		// Single-level 1-index OpAccessChain / OpInBoundsAccessChain map (ac_id -> (var_id, idx_id, block_id, order)).
+		struct AccessChainInfo
+		{
+			uint32_t var_id;
+			uint32_t idx_id;
+			uint32_t block_id;
+			uint32_t order_in_block;
+		};
+		unordered_map<uint32_t, AccessChainInfo> ac_info_map;
+		unordered_set<uint32_t> disqualified_vars;
+
+		// First pass: map all 1-index OpAccessChain/OpInBoundsAccessChain whose base is in candidate_var_set.
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); ++oi)
+			{
+				const Instruction &inst = blk.ops[oi];
+				auto op = static_cast<Op>(inst.op);
+				if (op != OpAccessChain && op != OpInBoundsAccessChain)
+					continue;
+				if (inst.length < 3)
+					continue;
+				const uint32_t *ops = stream(inst);
+				uint32_t res_id = ops[1];
+				uint32_t base_id = ops[2];
+				if (candidate_var_set.count(base_id) != 0)
+				{
+					if (inst.length != 4 || ops[3] == base_id)
+					{
+						disqualified_vars.insert(base_id);
+					}
+					else
+					{
+						AccessChainInfo aci = { base_id, ops[3], bid, oi };
+						if (!ac_info_map.emplace(res_id, aci).second)
+							disqualified_vars.insert(base_id);
+					}
+				}
+			}
+		}
+
+		auto disqualify_if_tracked = [&](uint32_t operand_id) {
+			if (operand_id == 0)
+				return;
+			if (candidate_var_set.count(operand_id) != 0)
+				disqualified_vars.insert(operand_id);
+			auto it = ac_info_map.find(operand_id);
+			if (it != ac_info_map.end())
+				disqualified_vars.insert(it->second.var_id);
+		};
+
+		// Second pass: positive pointer-use whitelist across ALL blocks in fn.
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+			{
+				disqualify_if_tracked(phi.local_variable);
+				disqualify_if_tracked(phi.function_variable);
+			}
+			if (blk.terminator == SPIRBlock::Select)
+				disqualify_if_tracked(blk.condition);
+			else if (blk.terminator == SPIRBlock::MultiSelect)
+				disqualify_if_tracked(blk.condition);
+			else if (blk.terminator == SPIRBlock::Return && blk.return_value != 0)
+				disqualify_if_tracked(blk.return_value);
+
+			for (const Instruction &inst : blk.ops)
+			{
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				switch (op)
+				{
+				case OpLoad:
+					// Pointer ops[2] allowed; check any trailing non-literal scope operand slots won't hold pointers.
+					break;
+				case OpStore:
+					// Pointer ops[0] allowed; RHS ops[1] must never be a tracked pointer.
+					if (inst.length >= 2)
+						disqualify_if_tracked(ops[1]);
+					break;
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+					if (inst.length >= 3)
+					{
+						// Chained OpAccessChain from an ac_id (or index containing tracked pointer) is forbidden.
+						auto base_it = ac_info_map.find(ops[2]);
+						if (base_it != ac_info_map.end())
+							disqualified_vars.insert(base_it->second.var_id);
+						for (uint32_t k = 3; k < inst.length; ++k)
+							disqualify_if_tracked(ops[k]);
+					}
+					break;
+				case OpLifetimeStart:
+				case OpLifetimeStop:
+				case OpLine:
+				case OpNoLine:
+				case OpNop:
+				case OpLoopMerge:
+				case OpSelectionMerge:
+					break;
+				case OpCompositeExtract:
+					if (inst.length >= 3)
+						disqualify_if_tracked(ops[2]);
+					break;
+				case OpCompositeInsert:
+					if (inst.length >= 4)
+					{
+						disqualify_if_tracked(ops[2]);
+						disqualify_if_tracked(ops[3]);
+					}
+					break;
+				case OpVectorShuffle:
+					if (inst.length >= 4)
+					{
+						disqualify_if_tracked(ops[2]);
+						disqualify_if_tracked(ops[3]);
+					}
+					break;
+				case OpExtInst:
+					for (uint32_t k = 4; k < inst.length; ++k)
+						disqualify_if_tracked(ops[k]);
+					break;
+				case OpSwitch:
+					if (inst.length >= 1)
+						disqualify_if_tracked(ops[0]);
+					break;
+				case OpBranchConditional:
+					if (inst.length >= 1)
+						disqualify_if_tracked(ops[0]);
+					break;
+				case OpBranch:
+				case OpReturn:
+				case OpUnreachable:
+				case OpKill:
+				case OpTerminateInvocation:
+				case OpDemoteToHelperInvocationEXT:
+				case OpIgnoreIntersectionKHR:
+				case OpTerminateRayKHR:
+					break;
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpUntypedAccessChainKHR:
+				case OpUntypedInBoundsAccessChainKHR:
+				case OpCopyObject:
+				case OpBitcast:
+				case OpSelect:
+				case OpPhi:
+				case OpFunctionCall:
+				case OpConvertPtrToU:
+				case OpPtrEqual:
+				case OpPtrNotEqual:
+				case OpPtrDiff:
+				case OpImageTexelPointer:
+				case OpCompositeConstruct:
+				case OpCompositeConstructReplicateEXT:
+				default:
+					// Conservative check across operand slots for all other opcodes.
+					for (uint32_t k = 0; k < inst.length; ++k)
+						disqualify_if_tracked(ops[k]);
+					break;
+				}
+			}
+		}
+
+		// Collect scalar counter candidate variables (`cnt` for Unit C IV-Var).
+		struct ScalarCntInfo
+		{
+			bool safe = false;
+			bool has_zero_decl_init = false;
+			uint32_t init_width = 0;
+			bool init_signed = false;
+			uint32_t total_stores = 0;
+			unordered_map<uint32_t, SmallVector<uint32_t>> stores_in_block; // block_id -> inst indices
+		};
+		unordered_map<uint32_t, ScalarCntInfo> cnt_info_map;
+		unordered_set<uint32_t> scalar_cnt_set;
+		for (uint32_t vid : fn.local_variables)
+		{
+			const auto &var = get<SPIRVariable>(vid);
+			// Note: do NOT filter out var.loop_variable here! SPIRV-Cross sets loop_variable=true on
+			// ordinary counter OpVariables (`uint cnt = 0;`) prior to codegen; blk.ops + stores checks validate safety.
+			if (var.storage != StorageClassFunction || var.phi_variable || var.remapped_variable)
+				continue;
+			const auto &vt = get_variable_data_type(var);
+			if (vt.pointer || !vt.array.empty() || vt.vecsize != 1 || vt.columns != 1)
+				continue;
+			if (vt.basetype != SPIRType::Int && vt.basetype != SPIRType::UInt &&
+			    vt.basetype != SPIRType::Int64 && vt.basetype != SPIRType::UInt64 &&
+			    vt.basetype != SPIRType::Short && vt.basetype != SPIRType::UShort)
+				continue;
+			ScalarCntInfo info;
+			info.safe = true;
+			if (var.initializer != 0)
+			{
+				uint64_t uv = 0;
+				bool neg = false;
+				if (try_get_literal_int(var.initializer, uv, neg, info.init_width, info.init_signed) &&
+				    uv == 0 && !neg)
+					info.has_zero_decl_init = true;
+			}
+			cnt_info_map[vid] = info;
+			scalar_cnt_set.insert(vid);
+		}
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+			{
+				if (scalar_cnt_set.count(phi.local_variable) != 0)
+					cnt_info_map[phi.local_variable].safe = false;
+				if (scalar_cnt_set.count(phi.function_variable) != 0)
+					cnt_info_map[phi.function_variable].safe = false;
+			}
+			for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); ++oi)
+			{
+				const Instruction &inst = blk.ops[oi];
+				const uint32_t *ops = stream(inst);
+				auto op = static_cast<Op>(inst.op);
+				if (op == OpLoad && inst.length >= 3)
+					continue;
+				if (op == OpStore && inst.length >= 2)
+				{
+					if (scalar_cnt_set.count(ops[0]) != 0)
+					{
+						auto &info = cnt_info_map[ops[0]];
+						info.total_stores++;
+						info.stores_in_block[bid].push_back(oi);
+					}
+					if (scalar_cnt_set.count(ops[1]) != 0)
+						cnt_info_map[ops[1]].safe = false;
+					continue;
+				}
+				if (op == OpLifetimeStart || op == OpLifetimeStop || op == OpLine || op == OpNoLine || op == OpNop)
+					continue;
+				for (uint32_t k = 0; k < inst.length; ++k)
+				{
+					if (scalar_cnt_set.count(ops[k]) != 0)
+						cnt_info_map[ops[k]].safe = false;
+				}
+			}
+		}
+
+		// Unit C descriptor per candidate variable: valid structured fill loop targeting var_id.
+		struct UnitCLoop
+		{
+			uint32_t header = 0;
+			uint32_t cond_block = 0;
+			uint32_t merge_block = 0;
+			uint32_t continue_block = 0;
+			unordered_set<uint32_t> loop_nodes; // {header, cond_block} U loop_body_blocks
+		};
+
+		auto match_unit_c_loop = [&](uint32_t var_id, uint64_t array_len, uint32_t H_id,
+		                             UnitCLoop &out_loop) -> bool {
+			if (reachable_blocks.count(H_id) == 0 || array_len == 0)
+				return false;
+			const auto &H = get<SPIRBlock>(H_id);
+			if (H.merge != SPIRBlock::MergeLoop)
+				return false;
+			uint32_t M_id = H.merge_block;
+			uint32_t C_id = H.continue_block;
+			if (M_id == 0 || C_id == 0 || H_id == M_id || H_id == C_id || C_id == M_id)
+				return false;
+			if (reachable_blocks.count(M_id) == 0 || reachable_blocks.count(C_id) == 0)
+				return false;
+
+			// Enforce preds(H) == { P, C } (exactly one unique preheader P and backedge C).
+			const auto &h_preds = raw_preds[H_id];
+			if (h_preds.size() != 2)
+				return false;
+			uint32_t P_id = 0;
+			if (h_preds[0] == C_id && h_preds[1] != C_id && h_preds[1] != H_id)
+				P_id = h_preds[1];
+			else if (h_preds[1] == C_id && h_preds[0] != C_id && h_preds[0] != H_id)
+				P_id = h_preds[0];
+			else
+				return false;
+
+			// Locate CondBlock: H itself, H -> CondBlock, or H -> empty single-target Switch wrapper -> CondBlock
+			// (Note: SPIRVParser stores OpSelectionMerge's merge block in blk.next_block, NOT blk.merge_block).
+			uint32_t Wrapper_id = 0;
+			uint32_t Cond_id = H_id;
+			if (H.terminator == SPIRBlock::Direct)
+			{
+				uint32_t hop1 = H.next_block;
+				if (hop1 == 0 || hop1 == H_id || hop1 == M_id || hop1 == C_id ||
+				    reachable_blocks.count(hop1) == 0)
+					return false;
+				if (raw_preds[hop1].size() != 1 || raw_preds[hop1][0] != H_id)
+					return false;
+				const auto &B1 = get<SPIRBlock>(hop1);
+				if (B1.terminator == SPIRBlock::MultiSelect &&
+				    B1.cases_32bit.empty() && B1.cases_64bit.empty())
+				{
+					for (const Instruction &wi : B1.ops)
+					{
+						auto wop = static_cast<Op>(wi.op);
+						if (wop != OpLine && wop != OpNoLine && wop != OpNop)
+							return false;
+					}
+					Wrapper_id = hop1;
+					Cond_id = B1.default_block;
+					if (Cond_id == 0 || Cond_id == H_id || Cond_id == Wrapper_id ||
+					    Cond_id == M_id || Cond_id == C_id || reachable_blocks.count(Cond_id) == 0)
+						return false;
+					if (raw_preds[Cond_id].size() != 1 || raw_preds[Cond_id][0] != Wrapper_id)
+						return false;
+				}
+				else
+				{
+					Cond_id = hop1;
+				}
+
+				const auto &CB_chk = get<SPIRBlock>(Cond_id);
+				if (CB_chk.terminator != SPIRBlock::Select)
+					return false;
+				if (CB_chk.merge != SPIRBlock::MergeNone &&
+				    !(CB_chk.merge == SPIRBlock::MergeSelection && CB_chk.next_block == CB_chk.true_block))
+					return false;
+			}
+			else if (H.terminator != SPIRBlock::Select)
+			{
+				return false;
+			}
+
+			const auto &CB = get<SPIRBlock>(Cond_id);
+			if (CB.true_block == 0 || CB.false_block != M_id || CB.true_block == M_id)
+				return false;
+			uint32_t B_entry = CB.true_block;
+			if (reachable_blocks.count(B_entry) == 0)
+				return false;
+
+			// Enforce single-exit merge: preds(M) == { CondBlock } (forbids any break targeting M).
+			const auto &m_preds = raw_preds[M_id];
+			if (m_preds.size() != 1 || m_preds[0] != Cond_id)
+				return false;
+
+			// Inspect loop exit condition in H or CondBlock: OpULessThan / OpSLessThan / OpINotEqual (iv, N).
+			auto cond_it = def_insts.find(CB.condition);
+			if (cond_it == def_insts.end())
+				return false;
+			if (cond_it->second.block_id != H_id && cond_it->second.block_id != Cond_id)
+				return false;
+			const Instruction &cond_ins = *cond_it->second.inst;
+			auto cond_op = static_cast<Op>(cond_ins.op);
+			if (cond_op != OpULessThan && cond_op != OpSLessThan && cond_op != OpINotEqual)
+				return false;
+			if (cond_ins.length < 4)
+				return false;
+			const uint32_t *cond_ops = stream(cond_ins);
+			uint32_t iv_cond_id = cond_ops[2];
+			uint32_t n_id = cond_ops[3];
+			if (iv_cond_id == 0 || iv_cond_id >= ir.ids.size())
+				return false;
+
+			uint64_t n_uval = 0;
+			bool n_neg = false;
+			uint32_t n_width = 0;
+			bool n_signed_type = false;
+			if (!try_get_literal_int(n_id, n_uval, n_neg, n_width, n_signed_type))
+				return false;
+			if (n_neg || n_uval == 0 || n_uval != array_len || n_width < 16)
+				return false;
+			const SPIRType *iv_type = type_res.resolve(iv_cond_id);
+			if (!iv_type || iv_type->pointer || iv_type->vecsize != 1 || iv_type->columns != 1 ||
+			    !iv_type->array.empty() || iv_type->width != n_width)
+				return false;
+			// Non-wrapping guarantee for iv = 0..N with +1 step:
+			// signed `<` requires N < 2^(w-1); unsigned `<` or `!=` requires N < 2^w.
+			if (cond_op == OpSLessThan)
+			{
+				uint64_t max_signed = (uint64_t(1) << (n_width - 1)) - 1u;
+				if (n_uval > max_signed)
+					return false;
+			}
+			else if (n_width < 64)
+			{
+				uint64_t max_unsigned = (uint64_t(1) << n_width) - 1u;
+				if (n_uval > max_unsigned)
+					return false;
+			}
+			else if (n_uval == UINT64_MAX)
+			{
+				return false;
+			}
+
+			// Collect loop body subgraph B_entry -> ... -> C (all blocks reachable from B_entry before backedge C -> H).
+			SmallVector<uint32_t> body_blocks;
+			unordered_set<uint32_t> body_set;
+			{
+				SmallVector<uint32_t> q;
+				if (body_set.insert(B_entry).second)
+					q.push_back(B_entry);
+				for (size_t i = 0; i < q.size(); ++i)
+				{
+					uint32_t cur = q[i];
+					if (cur == H_id || cur == Wrapper_id || cur == Cond_id || cur == M_id)
+						return false;
+					const auto &b = get<SPIRBlock>(cur);
+					if (b.terminator == SPIRBlock::Return || b.terminator == SPIRBlock::Kill ||
+					    b.terminator == SPIRBlock::Unreachable || b.terminator == SPIRBlock::Unknown)
+						return false;
+					body_blocks.push_back(cur);
+					if (cur == C_id)
+					{
+						if (raw_succs[cur].size() != 1 || raw_succs[cur][0] != H_id)
+							return false;
+						continue;
+					}
+					if (raw_succs[cur].empty())
+						return false;
+					for (uint32_t s : raw_succs[cur])
+					{
+						if (s == H_id || s == Wrapper_id || s == Cond_id || s == M_id ||
+						    reachable_blocks.count(s) == 0)
+							return false;
+						if (body_set.insert(s).second)
+							q.push_back(s);
+					}
+				}
+			}
+			if (body_set.count(C_id) == 0)
+				return false;
+
+			// Verify every body block can reach C_id within body_set (rules out isolated infinite sub-cycles).
+			{
+				unordered_set<uint32_t> can_reach_c;
+				SmallVector<uint32_t> rq;
+				can_reach_c.insert(C_id);
+				rq.push_back(C_id);
+				for (size_t i = 0; i < rq.size(); ++i)
+				{
+					uint32_t cur = rq[i];
+					for (uint32_t p : raw_preds[cur])
+					{
+						if (body_set.count(p) != 0 && can_reach_c.insert(p).second)
+							rq.push_back(p);
+					}
+				}
+				if (can_reach_c.size() != body_blocks.size())
+					return false;
+			}
+
+			// Forward AND-join fixed point over body_blocks requiring entry from B_entry,
+			// propagating `must` property per block (`hits_set.count(bid)` sets block output true).
+			auto body_must_reach_c = [&](const unordered_set<uint32_t> &hits_set) -> bool {
+				unordered_map<uint32_t, bool> in_hit;
+				unordered_map<uint32_t, bool> out_hit;
+				for (uint32_t bid : body_blocks)
+				{
+					in_hit[bid] = (bid != B_entry);
+					out_hit[bid] = true;
+				}
+				bool body_changed = true;
+				while (body_changed)
+				{
+					body_changed = false;
+					for (uint32_t bid : body_blocks)
+					{
+						bool ih = (bid != B_entry);
+						if (bid != B_entry)
+						{
+							bool has_p = false;
+							for (uint32_t p : raw_preds[bid])
+							{
+								if (body_set.count(p) != 0)
+								{
+									has_p = true;
+									if (!out_hit[p])
+									{
+										ih = false;
+										break;
+									}
+								}
+							}
+							if (!has_p)
+								ih = false;
+						}
+						if (in_hit[bid] != ih)
+						{
+							in_hit[bid] = ih;
+							body_changed = true;
+						}
+						bool oh = ih || (hits_set.count(bid) != 0);
+						if (out_hit[bid] != oh)
+						{
+							out_hit[bid] = oh;
+							body_changed = true;
+						}
+					}
+				}
+				return out_hit[C_id];
+			};
+
+			// Check exact IV provenance: either Case IV-Phi (Slang) or Case IV-Var (glslangValidator / agg_memset_lut).
+			bool use_phi_iv = false;
+			uint32_t phi_iv_id = 0;
+			uint32_t cnt_var_id = 0;
+			uint32_t cnt_store_ord_in_c = 0;
+
+			const auto *pv = maybe_get<SPIRVariable>(iv_cond_id);
+			if (pv && pv->phi_variable)
+			{
+				use_phi_iv = true;
+				phi_iv_id = iv_cond_id;
+				const SPIRBlock::Phi *from_p = nullptr;
+				const SPIRBlock::Phi *from_c = nullptr;
+				for (const auto &phi : H.phi_variables)
+				{
+					if (phi.function_variable != phi_iv_id)
+						continue;
+					if (phi.parent == P_id)
+					{
+						if (from_p)
+							return false;
+						from_p = &phi;
+					}
+					else if (phi.parent == C_id)
+					{
+						if (from_c)
+							return false;
+						from_c = &phi;
+					}
+					else
+					{
+						return false;
+					}
+				}
+				if (!from_p || !from_c)
+					return false;
+
+				uint64_t z_u = 0;
+				bool z_neg = false;
+				uint32_t z_w = 0;
+				bool z_s = false;
+				if (!try_get_literal_int(from_p->local_variable, z_u, z_neg, z_w, z_s) ||
+				    z_neg || z_u != 0 || z_w != n_width)
+					return false;
+
+				auto nxt_it = def_insts.find(from_c->local_variable);
+				if (nxt_it == def_insts.end())
+					return false;
+				if (nxt_it->second.block_id != C_id && body_set.count(nxt_it->second.block_id) == 0)
+					return false;
+				if (nxt_it->second.block_id != C_id)
+				{
+					unordered_set<uint32_t> step_blocks;
+					step_blocks.insert(nxt_it->second.block_id);
+					if (!body_must_reach_c(step_blocks))
+						return false;
+				}
+
+				const Instruction &step_ins = *nxt_it->second.inst;
+				if (static_cast<Op>(step_ins.op) != OpIAdd || step_ins.length < 4)
+					return false;
+				const uint32_t *sops = stream(step_ins);
+				uint64_t one_u = 0;
+				bool one_neg = false;
+				uint32_t one_w = 0;
+				bool one_s = false;
+				uint32_t lit_id = (sops[2] == phi_iv_id) ? sops[3] : ((sops[3] == phi_iv_id) ? sops[2] : 0);
+				if (!try_get_literal_int(lit_id, one_u, one_neg, one_w, one_s) ||
+				    one_neg || one_u != 1 || one_w != n_width)
+					return false;
+			}
+			else
+			{
+				// Check iv_cond_id is OpLoad of scalar counter cnt_var in H or CondBlock.
+				auto ld_it = def_insts.find(iv_cond_id);
+				if (ld_it == def_insts.end())
+					return false;
+				if (ld_it->second.block_id != H_id && ld_it->second.block_id != Cond_id)
+					return false;
+				const Instruction &ld_ins = *ld_it->second.inst;
+				if (static_cast<Op>(ld_ins.op) != OpLoad || ld_ins.length < 3)
+					return false;
+				cnt_var_id = stream(ld_ins)[2];
+				auto cnt_it = cnt_info_map.find(cnt_var_id);
+				if (cnt_it == cnt_info_map.end() || !cnt_it->second.safe)
+					return false;
+				const auto &cinfo = cnt_it->second;
+
+				// Inside H..C (H, Wrapper, CondBlock, body_blocks), the SOLE OpStore to cnt_var must live in C.
+				if (cinfo.stores_in_block.count(H_id) != 0 ||
+				    (Wrapper_id != 0 && cinfo.stores_in_block.count(Wrapper_id) != 0) ||
+				    (Cond_id != H_id && cinfo.stores_in_block.count(Cond_id) != 0))
+					return false;
+				for (uint32_t bid : body_blocks)
+				{
+					auto sit = cinfo.stores_in_block.find(bid);
+					if (bid != C_id && sit != cinfo.stores_in_block.end())
+						return false;
+				}
+				auto c_sit = cinfo.stores_in_block.find(C_id);
+				if (c_sit == cinfo.stores_in_block.end() || c_sit->second.size() != 1)
+					return false;
+				cnt_store_ord_in_c = c_sit->second[0];
+				const Instruction &c_store = get<SPIRBlock>(C_id).ops[cnt_store_ord_in_c];
+				uint32_t c_next_id = stream(c_store)[1];
+				auto c_step_it = def_insts.find(c_next_id);
+				if (c_step_it == def_insts.end())
+					return false;
+				if (c_step_it->second.block_id != C_id || c_step_it->second.order_in_block >= cnt_store_ord_in_c)
+					return false;
+				const Instruction &step_ins = *c_step_it->second.inst;
+				if (static_cast<Op>(step_ins.op) != OpIAdd || step_ins.length < 4)
+					return false;
+				const uint32_t *sops = stream(step_ins);
+				uint64_t one_u = 0;
+				bool one_neg = false;
+				uint32_t one_w = 0;
+				bool one_s = false;
+				uint32_t c_ld_id = 0;
+				if (try_get_literal_int(sops[3], one_u, one_neg, one_w, one_s) &&
+				    !one_neg && one_u == 1 && one_w == n_width)
+				{
+					c_ld_id = sops[2];
+				}
+				else if (try_get_literal_int(sops[2], one_u, one_neg, one_w, one_s) &&
+				         !one_neg && one_u == 1 && one_w == n_width)
+				{
+					c_ld_id = sops[3];
+				}
+				else
+				{
+					return false;
+				}
+				auto c_ld_it = def_insts.find(c_ld_id);
+				if (c_ld_it == def_insts.end())
+					return false;
+				// Allow OpLoad(cnt) in H, CondBlock, or in C before the OpStore in C (handles glslangValidator!).
+				bool c_ld_valid = false;
+				if (c_ld_it->second.block_id == H_id || c_ld_it->second.block_id == Cond_id ||
+				    (c_ld_it->second.block_id == C_id && c_ld_it->second.order_in_block < cnt_store_ord_in_c))
+				{
+					const Instruction &cl_ins = *c_ld_it->second.inst;
+					if (static_cast<Op>(cl_ins.op) == OpLoad && cl_ins.length >= 3 &&
+					    stream(cl_ins)[2] == cnt_var_id)
+						c_ld_valid = true;
+				}
+				if (!c_ld_valid)
+					return false;
+
+				// Preheader / entry counter reset: require OpStore(cnt, 0) in P whenever P can execute > once;
+				// allow decl-init cnt = 0 only when P is outside all loops/cycles and total_stores == 1.
+				bool p_has_zero_reset = false;
+				auto p_sit = cinfo.stores_in_block.find(P_id);
+				if (p_sit != cinfo.stores_in_block.end() && !p_sit->second.empty())
+				{
+					uint32_t last_store_ord = p_sit->second.back();
+					const Instruction &p_st = get<SPIRBlock>(P_id).ops[last_store_ord];
+					uint64_t p_u = 0;
+					bool p_neg = false;
+					uint32_t p_w = 0;
+					bool p_s = false;
+					if (try_get_literal_int(stream(p_st)[1], p_u, p_neg, p_w, p_s) &&
+					    !p_neg && p_u == 0 && p_w == n_width)
+						p_has_zero_reset = true;
+				}
+				if (!p_has_zero_reset)
+				{
+					bool decl_ok = cinfo.has_zero_decl_init && cinfo.init_width == n_width &&
+					               cinfo.total_stores == 1 && !block_on_cycle(P_id);
+					if (!decl_ok)
+						return false;
+				}
+			}
+
+			// Helper verifying an index id represents the exact current iteration iv (not next).
+			auto is_exact_iv_for_store = [&](uint32_t idx_id, uint32_t store_bid, uint32_t ac_ord,
+			                                 uint32_t store_ord) -> bool {
+				if (use_phi_iv)
+					return idx_id == phi_iv_id;
+				if (idx_id == iv_cond_id)
+					return true;
+				auto id_it = def_insts.find(idx_id);
+				if (id_it == def_insts.end())
+					return false;
+				const Instruction &il = *id_it->second.inst;
+				if (static_cast<Op>(il.op) != OpLoad || il.length < 3 || stream(il)[2] != cnt_var_id)
+					return false;
+				uint32_t ld_bid = id_it->second.block_id;
+				if (ld_bid == H_id || ld_bid == Cond_id)
+					return true;
+				if (ld_bid == store_bid && id_it->second.order_in_block < ac_ord && ac_ord < store_ord)
+				{
+					if (store_bid == C_id && id_it->second.order_in_block >= cnt_store_ord_in_c)
+						return false;
+					return true;
+				}
+				return false;
+			};
+
+			// Check every path B_entry -> ... -> C in body_set writes whole element arr[iv] (no undef).
+			unordered_set<uint32_t> blocks_writing_elem;
+			for (uint32_t bid : body_blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); ++oi)
+				{
+					const Instruction &inst = blk.ops[oi];
+					if (static_cast<Op>(inst.op) != OpStore || inst.length < 2)
+						continue;
+					const uint32_t *sops = stream(inst);
+					auto ait = ac_info_map.find(sops[0]);
+					if (ait == ac_info_map.end() || ait->second.var_id != var_id)
+						continue;
+					if (ait->second.block_id != bid || ait->second.order_in_block >= oi)
+						continue;
+					if (!is_exact_iv_for_store(ait->second.idx_id, bid, ait->second.order_in_block, oi))
+						continue;
+					if (value_contains_undef(sops[1]))
+						continue;
+					blocks_writing_elem.insert(bid);
+					break;
+				}
+			}
+			if (!body_must_reach_c(blocks_writing_elem))
+				return false;
+
+			out_loop.header = H_id;
+			out_loop.cond_block = Cond_id;
+			out_loop.merge_block = M_id;
+			out_loop.continue_block = C_id;
+			out_loop.loop_nodes.clear();
+			out_loop.loop_nodes.insert(H_id);
+			if (Wrapper_id != 0)
+				out_loop.loop_nodes.insert(Wrapper_id);
+			out_loop.loop_nodes.insert(Cond_id);
+			for (uint32_t bid : body_blocks)
+				out_loop.loop_nodes.insert(bid);
+			return true;
+		};
+
+		// Evaluate each surviving candidate variable with iterative AND-join CFG dataflow.
+		for (uint32_t var_id : candidate_vars)
+		{
+			if (disqualified_vars.count(var_id) != 0)
+				continue;
+
+			const auto &var = get<SPIRVariable>(var_id);
+			const auto &arr_type = get_variable_data_type(var);
+			uint64_t array_len = (arr_type.array.size() == 1) ? uint64_t(arr_type.array[0]) : 0;
+
+			// Find all valid Unit C loops for this variable (mapped by CondBlock -> UnitCLoop).
+			SmallVector<UnitCLoop> unit_c_loops;
+			unordered_map<uint32_t, const UnitCLoop *> cond_to_loop;
+			if (arr_type.array.size() == 1 && array_len >= 1)
+			{
+				for (uint32_t bid : reachable_order)
+				{
+					UnitCLoop ucl;
+					if (match_unit_c_loop(var_id, array_len, bid, ucl))
+					{
+						// Precheck whether loop_nodes contain ANY OpLoad of var_id/ac_id.
+						unit_c_loops.push_back(std::move(ucl));
+					}
+				}
+				for (const auto &ucl : unit_c_loops)
+					cond_to_loop[ucl.cond_block] = &ucl;
+			}
+
+			// Helper: check if block_id contains ANY read (OpLoad) of var_id or ac_id of var_id.
+			auto block_reads_var = [&](uint32_t bid) -> bool {
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const Instruction &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpLoad || inst.length < 3)
+						continue;
+					uint32_t ptr = stream(inst)[2];
+					if (ptr == var_id)
+						return true;
+					auto ait = ac_info_map.find(ptr);
+					if (ait != ac_info_map.end() && ait->second.var_id == var_id)
+						return true;
+				}
+				return false;
+			};
+
+			unordered_map<uint32_t, bool> loop_has_read;
+			for (const auto &ucl : unit_c_loops)
+			{
+				bool any_read = false;
+				for (uint32_t lbid : ucl.loop_nodes)
+				{
+					if (block_reads_var(lbid))
+					{
+						any_read = true;
+						break;
+					}
+				}
+				loop_has_read[ucl.header] = any_read;
+			}
+
+			// Evaluate a single block sequentially from initial_init:
+			// returns { all_reads_safe, exit_init }.
+			auto eval_block = [&](uint32_t bid, bool initial_init) -> std::pair<bool, bool> {
+				bool full_init = initial_init;
+				bool reads_safe = true;
+				bool use_unit_b = !full_init && arr_type.array.size() == 1 && array_len >= 1 && array_len <= 1024;
+				std::vector<bool> elem_written;
+				uint64_t written_count = 0;
+				if (use_unit_b)
+					elem_written.assign(size_t(array_len), false);
+
+				const auto &blk = get<SPIRBlock>(bid);
+				for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); ++oi)
+				{
+					const Instruction &inst = blk.ops[oi];
+					auto op = static_cast<Op>(inst.op);
+					const uint32_t *ops = stream(inst);
+					if (op == OpLoad && inst.length >= 3)
+					{
+						uint32_t ptr = ops[2];
+						if (ptr == var_id)
+						{
+							if (!full_init)
+								reads_safe = false;
+						}
+						else
+						{
+							auto ait = ac_info_map.find(ptr);
+							if (ait != ac_info_map.end() && ait->second.var_id == var_id)
+							{
+								if (!full_init)
+								{
+									bool elem_ok = false;
+									if (use_unit_b && ait->second.block_id == bid &&
+									    ait->second.order_in_block < oi)
+									{
+										uint64_t uv = 0;
+										bool neg = false;
+										uint32_t w = 0;
+										bool s = false;
+										if (try_get_literal_int(ait->second.idx_id, uv, neg, w, s) &&
+										    !neg && uv < array_len && elem_written[size_t(uv)])
+											elem_ok = true;
+									}
+									if (!elem_ok)
+										reads_safe = false;
+								}
+							}
+						}
+					}
+					else if (op == OpStore && inst.length >= 2)
+					{
+						uint32_t ptr = ops[0];
+						if (ptr == var_id)
+						{
+							// Unit A: whole-array store without OpUndef anywhere inside value.
+							if (!full_init && !value_contains_undef(ops[1]))
+								full_init = true;
+						}
+						else
+						{
+							auto ait = ac_info_map.find(ptr);
+							if (ait != ac_info_map.end() && ait->second.var_id == var_id)
+							{
+								// Unit B: 1-index literal element write 0 <= c_i < N without OpUndef.
+								if (use_unit_b && !full_init && ait->second.block_id == bid &&
+								    ait->second.order_in_block < oi && !value_contains_undef(ops[1]))
+								{
+									uint64_t uv = 0;
+									bool neg = false;
+									uint32_t w = 0;
+									bool s = false;
+									if (try_get_literal_int(ait->second.idx_id, uv, neg, w, s) &&
+									    !neg && uv < array_len)
+									{
+										if (!elem_written[size_t(uv)])
+										{
+											elem_written[size_t(uv)] = true;
+											written_count++;
+											if (written_count == array_len)
+												full_init = true;
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				return { reads_safe, full_init };
+			};
+
+			// Forward iterative AND-join CFG fixed-point convergence.
+			unordered_map<uint32_t, bool> in_state;
+			unordered_map<uint64_t, bool> edge_state;
+			auto edge_key = [](uint32_t u, uint32_t v) -> uint64_t {
+				return (uint64_t(u) << 32) | uint64_t(v);
+			};
+
+			for (uint32_t bid : reachable_order)
+			{
+				in_state[bid] = (bid != fn.entry_block);
+				for (uint32_t succ : raw_succs[bid])
+					edge_state[edge_key(bid, succ)] = true;
+			}
+
+			bool changed = true;
+			while (changed)
+			{
+				changed = false;
+				for (uint32_t bid : reachable_order)
+				{
+					bool cur_in = (bid == fn.entry_block) ? false : true;
+					if (bid != fn.entry_block)
+					{
+						const auto &ps = raw_preds[bid];
+						if (ps.empty())
+						{
+							cur_in = false;
+						}
+						else
+						{
+							for (uint32_t p : ps)
+							{
+								if (!edge_state[edge_key(p, bid)])
+								{
+									cur_in = false;
+									break;
+								}
+							}
+						}
+					}
+					if (in_state[bid] != cur_in)
+					{
+						in_state[bid] = cur_in;
+						changed = true;
+					}
+
+					bool normal_out = eval_block(bid, cur_in).second;
+					auto ucl_it = cond_to_loop.find(bid);
+					const UnitCLoop *ucl = (ucl_it != cond_to_loop.end()) ? ucl_it->second : nullptr;
+
+					for (uint32_t succ : raw_succs[bid])
+					{
+						bool next_edge = normal_out;
+						if (ucl && succ == ucl->merge_block)
+						{
+							bool h_in = in_state[ucl->header];
+							if (h_in || !loop_has_read[ucl->header])
+								next_edge = true;
+						}
+						uint64_t ek = edge_key(bid, succ);
+						if (edge_state[ek] != next_edge)
+						{
+							edge_state[ek] = next_edge;
+							changed = true;
+						}
+					}
+				}
+			}
+
+			// Verify every reachable block has all reads strictly after guaranteed init,
+			// and reject any Unit C loop read inside H..C unless in[H] == true.
+			bool var_is_safe = true;
+			for (uint32_t bid : reachable_order)
+			{
+				if (!eval_block(bid, in_state[bid]).first)
+				{
+					var_is_safe = false;
+					break;
+				}
+			}
+			if (var_is_safe)
+			{
+				for (const auto &ucl : unit_c_loops)
+				{
+					if (!in_state[ucl.header] && loop_has_read[ucl.header])
+					{
+						var_is_safe = false;
+						break;
+					}
+				}
+			}
+			if (var_is_safe)
+				def_before_use_initialized_vars.insert(var_id);
+		}
+	}
+}
+
+bool CompilerMSL::variable_can_zero_initialize(const SPIRVariable &var) const
+{
+	auto &type = get_variable_data_type(var);
+	if (!type_can_zero_initialize(type))
+		return false;
+
+	if (var.storage == StorageClassFunction && def_before_use_initialized_vars.count(var.self) != 0)
+		return false;
+
+	return true;
+}
 
 bool CompilerMSL::temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const
 {

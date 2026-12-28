@@ -376,6 +376,8 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
 	flushed_phi_variables.clear();
+	if (iteration_count == 0)
+		copy_logical_temporaries.clear();
 
 	current_emitting_switch_stack.clear();
 
@@ -4225,7 +4227,7 @@ void CompilerGLSL::emit_resources()
 
 				string initializer;
 				if (options.force_zero_initialized_variables && var.storage == StorageClassPrivate &&
-				    !var.initializer && !var.static_expression && type_can_zero_initialize(get_variable_data_type(var)))
+				    !var.initializer && !var.static_expression && variable_can_zero_initialize(var))
 				{
 					initializer = join(" = ", to_zero_initialized_expression(get_variable_data_type_id(var)));
 				}
@@ -7575,7 +7577,7 @@ void CompilerGLSL::emit_uninitialized_temporary(uint32_t result_type, uint32_t r
 		add_local_variable_name(result_id);
 
 		string initializer;
-		if (options.force_zero_initialized_variables && type_can_zero_initialize(type))
+		if (options.force_zero_initialized_variables && temporary_can_zero_initialize(result_id, type))
 			initializer = join(" = ", to_zero_initialized_expression(result_type));
 
 		// Buffer variable-pointer temporaries need their id so a backend can attach per-id address-space qualifiers.
@@ -14868,6 +14870,9 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t id = ops[1];
 		uint32_t rhs = ops[2];
 
+		if (!hoisted_temporaries.count(id) &&
+		    !type_contains_non_literal_array_size(get<SPIRType>(result_type)))
+			copy_logical_temporaries.insert(id);
 
 		const auto *rhs_e = maybe_get<SPIRExpression>(rhs);
 		if (rhs_e && !rhs_e->expression.empty() && rhs_e->expression.front() == '{' &&
@@ -18477,6 +18482,12 @@ bool CompilerGLSL::type_can_zero_initialize(const SPIRType &type) const
 	if (type.pointer)
 		return false;
 
+	// A ray query has no zero value in MSL, and CompilerMSL::variable_decl() co-declares its
+	// shadows after it, so an initializer appended to the declaration lands on the shadow
+	// (`..._spv_tlas = 0ul = {}`, "expression is not assignable").
+	if (type.basetype == SPIRType::RayQuery)
+		return false;
+
 	if (!type.array.empty() && options.flatten_multidimensional_arrays)
 		return false;
 
@@ -18491,6 +18502,10 @@ bool CompilerGLSL::type_can_zero_initialize(const SPIRType &type) const
 	return true;
 }
 
+bool CompilerGLSL::variable_can_zero_initialize(const SPIRVariable &var) const
+{
+	return type_can_zero_initialize(get_variable_data_type(var));
+}
 
 bool CompilerGLSL::type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth) const
 {
@@ -18548,7 +18563,7 @@ string CompilerGLSL::variable_decl(const SPIRVariable &variable)
 			uint32_t expr = variable.initializer;
 			if (ir.ids[expr].get_type() != TypeUndef)
 				res += join(" = ", to_initializer_expression(variable));
-			else if (options.force_zero_initialized_variables && type_can_zero_initialize(type))
+			else if (options.force_zero_initialized_variables && variable_can_zero_initialize(variable))
 				res += join(" = ", to_zero_initialized_expression(get_variable_data_type_id(variable)));
 		}
 		else
@@ -19884,8 +19899,7 @@ std::string CompilerGLSL::undef_loop_variable_initializer_suffix(const SPIRVaria
 	if (expr == 0 || ir.ids[expr].get_type() != TypeUndef)
 		return "";
 
-	auto &type = get<SPIRType>(var.basetype);
-	if (!type_can_zero_initialize(type))
+	if (!variable_can_zero_initialize(var))
 		return "";
 
 	return join(" = ", to_zero_initialized_expression(var.basetype));
