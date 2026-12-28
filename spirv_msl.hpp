@@ -523,6 +523,22 @@ public:
 		// transformed.
 		bool agx_manual_cube_grad_fixup = false;
 
+
+		// Demote every 64-bit float in the module to 32-bit before
+		// emission. MSL has no double type at any language version on any Metal
+		// device, and shaderFloat64 is never advertised — a module carrying
+		// OpTypeFloat 64 can appear in modules generated for targets with scalar FP64
+		// reduction accumulators; without this option compilation fails at the Metal
+		// frontend. Only layout-free shapes are demoted: scalar doubles in
+		// Function/Private storage and SSA temporaries, where precision is the
+		// only observable difference. Anything layout-bearing or
+		// bit-pattern-observable (double struct members / vectors / matrices /
+		// arrays, doubles behind non-local pointers, OpBitcast of a double
+		// value, Pack/UnpackDouble2x32, double specialization constants) is a
+		// structured reject: those modules fail loudly today and must keep
+		// failing loudly rather than silently corrupt layouts or bit patterns.
+		bool demote_fp64_to_fp32 = false;
+
 		// Metal will discard fragments with side effects under certain circumstances prematurely.
 		// Example: CTS test dEQP-VK.fragment_operations.early_fragment.discard_no_early_fragment_tests_depth
 		// Test will render a full screen quad with varying depth [0,1] for each fragment.
@@ -1367,6 +1383,12 @@ protected:
 	bool is_wrapped_task_payload_var(uint32_t id) const;
 	void emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
 	                                   const std::string &src_expr, uint32_t depth, bool parallel_outer);
+
+	// fp64->fp32 demotion (Options::demote_fp64_to_fp32). Audits that every
+	// Double in the module is a layout-free local scalar (structured reject otherwise),
+	// then rewrites the IR in place: double constants become float constants and Double
+	// types become Float, so downstream emission never sees a 64-bit float.
+	void demote_fp64_to_fp32_pass();
 
 	void preprocess_op_codes();
 	void localize_global_variables();
@@ -2527,6 +2549,29 @@ protected:
 		bool needs_sample_id = false;
 		bool needs_helper_invocation = false;
 		bool uses_cooperative_matrix = false;
+	};
+
+	// Instruction-level audit for Options::demote_fp64_to_fp32. Rejects the
+	// bit-pattern observers of a 64-bit float value (OpBitcast, Pack/UnpackDouble2x32):
+	// after demotion those would read a numerically meaningless 32-bit representation.
+	// double_value_ids tracks double-typed result ids so a bitcast FROM a double is
+	// caught as well as one TO a double (defs precede uses in the traversal). Type-,
+	// variable- and constant-level shapes are audited in demote_fp64_to_fp32_pass().
+	// Known gap, safe by construction: a double FUNCTION PARAMETER in a callee has no
+	// def instruction, so a bitcast of it escapes this audit — but the demoted emission
+	// then hits as_type<> with mismatched sizes and fails loudly at the Metal frontend;
+	// silent corruption is impossible either way.
+	struct Fp64DemotionAudit : OpcodeHandler
+	{
+		explicit Fp64DemotionAudit(CompilerMSL &compiler_)
+		    : OpcodeHandler(compiler_), self(compiler_)
+		{
+		}
+
+		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+
+		CompilerMSL &self;
+		std::unordered_set<uint32_t> double_value_ids;
 	};
 
 	// OpcodeHandler that scans for uses of sampled images

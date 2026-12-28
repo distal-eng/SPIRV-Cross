@@ -686,6 +686,7 @@ struct CLIArguments
 	bool msl_agx_manual_cube_grad_fixup = false;
 	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
+	bool msl_demote_fp64_to_fp32 = false;
 	bool msl_input_attachment_is_ds_attachment = false;
 	bool msl_disable_rasterization = false;
 	bool msl_auto_disable_rasterization = false;
@@ -1334,6 +1335,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.agx_manual_cube_grad_fixup = args.msl_agx_manual_cube_grad_fixup;
 		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
+		msl_opts.demote_fp64_to_fp32 = args.msl_demote_fp64_to_fp32;
 		msl_opts.disable_rasterization = args.msl_disable_rasterization;
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
@@ -1937,6 +1939,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-agx-manual-cube-grad-fixup", [&args](CLIParser &) { args.msl_agx_manual_cube_grad_fixup = true; });
 	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });
+	cbs.add("--msl-demote-fp64-to-fp32", [&args](CLIParser &) { args.msl_demote_fp64_to_fp32 = true; });
 	cbs.add("--msl-combined-sampler-suffix", [&args](CLIParser &parser) {
 		args.msl_combined_sampler_suffix = parser.next_string();
 	});

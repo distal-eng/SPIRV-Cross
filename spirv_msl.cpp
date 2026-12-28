@@ -1865,6 +1865,21 @@ void CompilerMSL::emit_entry_point_declarations()
 
 string CompilerMSL::compile()
 {
+
+	// fp64 demotion runs before any analysis or name fixup so every later
+	// pass sees only 32-bit floats. Gated on the Float64 capability: a valid module
+	// that never declares it cannot contain a double, and the audit walk isn't free.
+	if (msl_options.demote_fp64_to_fp32)
+	{
+		for (spv::Capability cap : get_declared_capabilities())
+		{
+			if (cap == spv::CapabilityFloat64)
+			{
+				demote_fp64_to_fp32_pass();
+				break;
+			}
+		}
+	}
 	replace_illegal_entry_point_names();
 	ir.fixup_reserved_names();
 	stage_io_leaf_paths.clear();
@@ -2119,6 +2134,109 @@ string CompilerMSL::compile()
 	} while (is_forcing_recompilation());
 
 	return buffer.str();
+}
+
+// fp64->fp32 demotion (Options::demote_fp64_to_fp32; see the option doc).
+// Phase 1 audits the whole module: only scalar doubles in Function/Private storage (and
+// the SSA temporaries / constants feeding them) may appear — any shape whose bit pattern
+// or memory layout is observable outside the invocation is a structured reject, because
+// demotion there would silently corrupt data instead of merely losing precision. Phase 2
+// rewrites the IR in place: constants first (their value unions are read through the
+// demoted type at emission time), then every Double type becomes Float. OpFConvert
+// degenerates naturally — with both sides already 32-bit the emitted cast is float(float).
+void CompilerMSL::demote_fp64_to_fp32_pass()
+{
+	// --- phase 1: audit ---
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &type) {
+		if (type.basetype == SPIRType::Struct)
+		{
+			// A struct member is layout: demoting it would shift every later member
+			// offset the app laid out against std140/std430 (or scalar-block) rules.
+			for (auto &mbr_id : type.member_types)
+				if (get<SPIRType>(mbr_id).basetype == SPIRType::Double)
+					SPIRV_CROSS_THROW("fp64->fp32 demotion: a double struct member is layout-bearing. Refusing.");
+		}
+		if (type.basetype != SPIRType::Double)
+			return;
+		if (type.vecsize > 1 || type.columns > 1 || !type.array.empty())
+			SPIRV_CROSS_THROW("fp64->fp32 demotion: only scalar doubles are demotable; "
+			                  "vector/matrix/array shapes are rejected.");
+		if (type.pointer && type.storage != StorageClassFunction && type.storage != StorageClassPrivate)
+			SPIRV_CROSS_THROW("fp64->fp32 demotion: a double behind a non-local pointer is "
+			                  "layout-bearing (externally visible memory). Refusing.");
+	});
+
+	Fp64DemotionAudit audit(*this);
+	traverse_all_reachable_opcodes(get<SPIRFunction>(ir.default_entry_point), audit);
+
+	// --- phase 2: rewrite ---
+	ir.for_each_typed_id<SPIRConstant>([&](uint32_t, SPIRConstant &c) {
+		auto &ctype = get<SPIRType>(c.constant_type);
+		if (ctype.basetype != SPIRType::Double)
+			return;
+		// The driver feeds Metal function-constant bytes straight from the app's
+		// VkSpecializationInfo — an 8-byte double payload against a demoted 4-byte
+		// float declaration would be misread, not merely rounded.
+		if (c.specialization)
+			SPIRV_CROSS_THROW("fp64->fp32 demotion: double specialization constants are not demotable "
+			                  "(the app supplies 8-byte payloads). Refusing.");
+		// Scalar shape is guaranteed by the audit above.
+		c.m.c[0].r[0].f32 = float(c.m.c[0].r[0].f64);
+	});
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, SPIRType &type) {
+		if (type.basetype == SPIRType::Double)
+		{
+			type.basetype = SPIRType::Float;
+			type.width = 32;
+		}
+	});
+}
+
+bool CompilerMSL::Fp64DemotionAudit::handle(Op opcode, const uint32_t *args, uint32_t length)
+{
+	uint32_t result_type = 0, result_id = 0;
+	if (Compiler::instruction_to_result_type(result_type, result_id, opcode, args, length))
+	{
+		auto *type = self.maybe_get<SPIRType>(result_type);
+		if (type && type->basetype == SPIRType::Double)
+			double_value_ids.insert(result_id);
+	}
+
+	switch (opcode)
+	{
+	case OpBitcast:
+	{
+		// Never return false on a malformed shape: false ABORTS the whole traversal
+		// (an aborted audit is worse than a skipped instruction).
+		if (length < 3)
+			break;
+		bool double_operand = double_value_ids.count(args[2]) != 0;
+		if (!double_operand)
+		{
+			auto *c = self.maybe_get<SPIRConstant>(args[2]);
+			if (c && self.get<SPIRType>(c->constant_type).basetype == SPIRType::Double)
+				double_operand = true;
+		}
+		if (double_operand || self.get<SPIRType>(args[0]).basetype == SPIRType::Double)
+			SPIRV_CROSS_THROW("fp64->fp32 demotion: OpBitcast observes the 64-bit float "
+			                  "representation. Refusing.");
+		break;
+	}
+	case OpExtInst:
+	{
+		if (length < 5)
+			break;
+		auto *ext = self.maybe_get<SPIRExtension>(args[2]);
+		if (ext && ext->ext == SPIRExtension::GLSL &&
+		    (args[3] == GLSLstd450PackDouble2x32 || args[3] == GLSLstd450UnpackDouble2x32))
+			SPIRV_CROSS_THROW("fp64->fp32 demotion: Pack/UnpackDouble2x32 observes the 64-bit "
+			                  "float representation. Refusing.");
+		break;
+	}
+	default:
+		break;
+	}
+	return true;
 }
 
 // Register the need to output any custom functions.
