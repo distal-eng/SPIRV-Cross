@@ -1345,6 +1345,66 @@ bool Compiler::psb_aliased_ssbo_write(uint32_t ptr_id) const
 	return bflags.get(DecorationAliased) || bflags.get(DecorationAliasedPointer);
 }
 
+bool Compiler::instruction_aliased_ssbo_or_device_atomic_flushes_psb(const Instruction &instruction) const
+{
+	if (physical_storage_buffer_dependees.empty())
+		return false;
+	ensure_psb_provenance_cache();
+	const auto *ops = stream(instruction);
+	const Op op = static_cast<Op>(instruction.op);
+	switch (op)
+	{
+	case OpStore:
+	case OpCopyMemory:
+	case OpCopyMemorySized:
+	case OpCooperativeMatrixStoreKHR:
+	case OpCooperativeVectorStoreNV:
+	case OpCooperativeVectorOuterProductAccumulateNV:
+	case OpCooperativeVectorReduceSumAccumulateNV:
+		return instruction.length >= 1 && psb_aliased_ssbo_write(ops[0]);
+	case OpExtInst:
+		if (instruction.length >= 6 && psb_id_has_value_storage(ir, ops[5]))
+		{
+			const auto *ext = maybe_get<SPIRExtension>(ops[2]);
+			if (ext && ext->ext == SPIRExtension::GLSL &&
+			    (ops[3] == GLSLstd450Modf || ops[3] == GLSLstd450Frexp))
+				return psb_aliased_ssbo_write(ops[5]);
+		}
+		return false;
+	case OpAtomicStore:
+	case OpAtomicFlagClear:
+	case OpAtomicExchange:
+	case OpAtomicCompareExchange:
+	case OpAtomicCompareExchangeWeak:
+	case OpAtomicIIncrement:
+	case OpAtomicIDecrement:
+	case OpAtomicIAdd:
+	case OpAtomicFAddEXT:
+	case OpAtomicISub:
+	case OpAtomicSMin:
+	case OpAtomicUMin:
+	case OpAtomicFMinEXT:
+	case OpAtomicSMax:
+	case OpAtomicUMax:
+	case OpAtomicFMaxEXT:
+	case OpAtomicAnd:
+	case OpAtomicOr:
+	case OpAtomicXor:
+	case OpAtomicFlagTestAndSet:
+	{
+		bool two_op = (op == OpAtomicStore || op == OpAtomicFlagClear);
+		uint32_t ptr = two_op ? (instruction.length >= 1 ? ops[0] : 0)
+		                      : (instruction.length >= 3 ? ops[2] : 0);
+		if (!psb_id_has_value_storage(ir, ptr))
+			return false;
+		const SPIRType *pt = psb_resolve_id_type(ptr);
+		return pt && (pt->storage == StorageClassStorageBuffer || pt->storage == StorageClassUniform);
+	}
+	default:
+		return false;
+	}
+}
+
 bool Compiler::instruction_writes_physical_storage_buffer(const Instruction &instruction) const
 {
 	if (static_cast<Op>(instruction.op) == OpFunctionCall)
@@ -1604,6 +1664,23 @@ void Compiler::flush_physical_storage_buffer_dependees()
 	physical_storage_buffer_dependees.clear();
 	flush_variable_pointer_dependees();
 }
+
+void Compiler::register_physical_storage_buffer_write(const Instruction &instruction)
+{
+	SmallVector<PhysicalStorageBufferDependee> surviving;
+	for (const auto &dep : physical_storage_buffer_dependees)
+	{
+		if (psb_dependee_disjoint_from_write(dep, instruction))
+			surviving.push_back(dep);
+		else
+			invalid_expressions.insert(dep.expr_id);
+	}
+	physical_storage_buffer_dependees = std::move(surviving);
+
+	// A call to this function is a write as well.
+	current_function->writes_physical_storage_buffer = true;
+}
+
 void Compiler::flush_dependees(SPIRVariable &var)
 {
 	for (auto expr : var.dependees)

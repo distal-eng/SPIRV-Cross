@@ -370,6 +370,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	forwarded_temporaries.clear();
 	suppressed_usage_tracking.clear();
 	buffer_pointer_variables.clear();
+	physical_storage_buffer_dependees.clear();
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
 	flushed_phi_variables.clear();
@@ -381,6 +382,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
 		func.active = false;
 		func.flush_undeclared = true;
+		func.writes_physical_storage_buffer = false;
 	});
 
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) { var.dependees.clear(); });
@@ -10894,6 +10896,14 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		expr = join("(", dereference_expression(*type, expr), ")");
 
 	bool access_chain_is_arrayed = expr.find_first_of('[') != string::npos;
+	// A pointer loaded from memory is a new pointer, so an OpPtrAccessChain on it
+	// must not fold its index into the [n] of the chain that produced it.
+	if (ptr_chain)
+	{
+		auto *base_expr = maybe_get<SPIRExpression>(base);
+		if (base_expr && !base_expr->access_chain)
+			access_chain_is_arrayed = false;
+	}
 	bool row_major_matrix_needs_conversion = is_non_native_row_major_matrix(base);
 	bool is_packed = has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
 	uint32_t physical_type = get_extended_decoration(base, SPIRVCrossDecorationPhysicalTypeID);
@@ -11322,6 +11332,14 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			{
 				if (expression_type(base).pointer)
 					effective_storage = get_expression_effective_storage_class(base);
+
+				// A chain rooted at a PhysicalStorageBuffer pointer accesses device memory
+				// no matter where the pointer VALUE lives. The backing-variable walk above
+				// answers with the pointer's home (commonly a Function-storage local or
+				// parameter), which would skip the scalar-access workaround below.
+				auto &base_expr_type = expression_type(base);
+				if (base_expr_type.pointer && base_expr_type.storage == StorageClassPhysicalStorageBuffer)
+					effective_storage = StorageClassPhysicalStorageBuffer;
 
 				// Special consideration for control points.
 				// Control points can only be written by InvocationID, so there is no need

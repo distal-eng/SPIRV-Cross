@@ -5539,7 +5539,17 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 
 		string cast_addr_space = "thread";
 		auto *p_var_lhs = maybe_get_backing_variable(lhs_expression);
-		if (p_var_lhs)
+		auto &lhs_expr_type = expression_type(lhs_expression);
+		if (lhs_expr_type.pointer && lhs_expr_type.storage == StorageClassPhysicalStorageBuffer)
+		{
+			// A store through a buffer-device-address pointer lives in the device address space
+			// no matter which variable the POINTER VALUE was loaded from — the backing-variable
+			// walk below lands on that holder (often a constant-space UBO/push block), and the
+			// resulting "(constant T*)" scatter cast fails the Metal compile
+			// (ssbo.phys.layout.*row_major*_store_cols).
+			cast_addr_space = "device";
+		}
+		else if (p_var_lhs)
 			cast_addr_space = get_type_address_space(get<SPIRType>(p_var_lhs->basetype), lhs_expression);
 
 		if (is_matrix(type))
