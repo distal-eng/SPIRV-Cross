@@ -41,6 +41,18 @@ static const uint32_t k_unknown_location = ~0u;
 static const uint32_t k_unknown_component = ~0u;
 static const char *force_inline = "static inline __attribute__((always_inline))";
 
+// The bits of spvDispatchContext::rtHitStatus, the ONE
+// field the traversal loop and the any-hit / intersection stages it calls use to talk to each
+// other. One word rather than a field per signal, and every other thing those stages need is
+// already a context field with the right Vulkan meaning: RayTmaxKHR (ctx.rayTMax) doubles as
+// the shrinking report range an intersection stage tests against, and ctx.shaderRecord doubles
+// as the way back to the candidate's 32-byte group handle at shaderRecord - 32. The whole
+// feature therefore costs the dispatch context exactly four bytes, which is why a hardware
+// pipeline pays nothing for it.
+static const uint32_t kRTHitStatusAccept     = 1u;   // the candidate stands (cleared by OpIgnoreIntersectionKHR)
+static const uint32_t kRTHitStatusTerminated = 2u;   // OpTerminateRayKHR, or TerminateOnFirstHitKHR after a commit
+static const uint32_t kRTHitStatusReported   = 4u;   // an OpReportIntersectionKHR was accepted this invocation
+
 CompilerMSL::CompilerMSL(std::vector<uint32_t> spirv_)
     : CompilerGLSL(std::move(spirv_))
 {
@@ -1660,6 +1672,9 @@ void CompilerMSL::emit_ray_tracing_stage_prologue()
 	// an entry hit followed by a range-rejected exit hit clobbered the committed hit attributes).
 	// The report
 	// helper's own save/restore cannot fix it — by the time it runs, the bytes are already gone.
+	bool sw_traversal_attr_local = rt_software_traversal &&
+	                               (get_execution_model() == ExecutionModelIntersectionKHR ||
+	                                get_execution_model() == ExecutionModelAnyHitKHR);
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if (!rt_var_in_entry_point(var_id))
 			return;
@@ -1668,6 +1683,25 @@ void CompilerMSL::emit_ray_tracing_stage_prologue()
 		{
 		case StorageClassIncomingRayPayloadKHR:   ctx_ptr = "payload";       break;
 		case StorageClassHitAttributeKHR:
+			if (sw_traversal_attr_local)
+			{
+				add_resource_name(var_id);
+				auto &attr_type = get_variable_data_type(var);
+				statement("uchar spvAttrStorage[32] = {};");
+				// An any-hit READS the candidate's attributes (triangle barycentrics written by
+				// the traversal loop, or the bytes an accepted report left there), so it starts
+				// from the committed copy; an intersection stage writes its own from scratch and
+				// starts zeroed, matching the hardware path in both cases. Vulkan makes
+				// HitAttributeKHR read-only in an any-hit, so the local also stops a stray write
+				// there from persisting where the hardware path would have discarded it.
+				if (get_execution_model() == ExecutionModelAnyHitKHR)
+				{
+					statement("if (spvCtx.hitAttributes != nullptr)");
+					statement("    for (uint i = 0; i < 32u; i++) { spvAttrStorage[i] = spvCtx.hitAttributes[i]; }");
+				}
+				emit_prologue_pointer_ref("thread", attr_type, var_id, "spvAttrStorage");
+				return;
+			}
 			ctx_ptr = "hitAttributes";
 			break;
 		case StorageClassIncomingCallableDataKHR: ctx_ptr = "callableData";  break;
@@ -2296,7 +2330,7 @@ string CompilerMSL::compile()
 		// traversal loop calls. The two modes are exclusive and MoltenVK never sets both, so
 		// this stays a real check rather than becoming unconditionally satisfiable — a stage
 		// that is neither in a function buffer nor in software traversal has no way to run.
-		if (!msl_options.rt_intersection_function_buffer)
+		if (!msl_options.rt_intersection_function_buffer && !rt_software_traversal)
 			SPIRV_CROSS_THROW("Any-hit/intersection stages require the intersection-function-buffer trace path (MSL 4.0) "
 			                  "or software traversal.");
 		break;
@@ -10384,9 +10418,9 @@ void CompilerMSL::analyze_rt_trace_slots(const SPIRFunction &func, bool &needs_t
 			if (static_cast<Op>(i.op) != OpTraceRayKHR || i.length < 2)
 				continue;
 			bool plain_fold = rt_trace_ray_is_plain_folded(stream(i));
-			if (msl_options.rt_intersection_function_buffer && !plain_fold)
+			if (msl_options.rt_intersection_function_buffer && !plain_fold && !rt_software_traversal)
 				needs_trav_payload = true;
-			if (true)
+			if (plain_fold || !rt_software_traversal)
 				needs_local_hit_attrs = true;
 			if (needs_trav_payload && needs_local_hit_attrs)
 				return;
@@ -14417,6 +14451,23 @@ void CompilerMSL::emit_custom_functions()
 			// the hardware layout stays byte-identical to what shipped before it.
 			// ⚠ MoltenVK emits a MATCHING scheduler variant for this mode
 			// (_MVKRTSchedulerCtxTailSW); the two layouts are per-pipeline and must move together.
+			if (rt_software_traversal)
+			{
+			// The software path's HIT ATTRIBUTE STORAGE, and it lives IN this struct rather
+			// than behind ctx.hitAttributes for a MEASURED reason: a `thread` pointer to the
+			// tracing stage's own local array does NOT give a table-dispatched visible function
+			// access to that array. Measured on the RT-pipeline smoke under
+			// Software traversal — the traversal loop wrote the barycentrics
+			// through ctx.hitAttributes, read them back correctly IN THE CALLER, and the any-hit
+			// it then called read zeros; ctx.barycentrics, an ordinary field of this struct, came
+			// through in the same call. A `volatile` store did not change it, so it is not a
+			// dropped store. Storage the context OWNS is reachable because the context itself is
+			// passed by reference; storage it merely points at is not.
+			// ⚠ Placed BEFORE rtHitStatus, immediately after a ulong, so it starts 8-aligned —
+			// the committed-hit paths store the triangle barycentrics through it as a float2.
+			statement("uchar rtHitAttrs[32];");
+			statement("uint rtHitStatus;");
+			}
 			end_scope_decl();
 			statement("");
 			// OpReportIntersectionKHR under software traversal.
@@ -14426,6 +14477,65 @@ void CompilerMSL::emit_custom_functions()
 			// the range and record the hit kind and attributes. Emitted only for software
 			// traversal; the hardware path's equivalent rides the ray_data traversal payload
 			// (spvReportIntersection, SPVFuncImplRayTravPayload).
+			if (rt_software_traversal)
+			{
+				statement(rt_preamble_inline_attr(true));
+				statement("bool spvReportIntersectionSW(thread spvDispatchContext& ctx, float t, uint kind,");
+				statement("                             const thread void* attrs, uint attrsSize)");
+				begin_scope();
+				statement("if ((ctx.rtHitStatus & ", kRTHitStatusTerminated, "u) != 0u) { return false; }");
+				statement("if (t < ctx.rayTMin || t > ctx.rayTMax) { return false; }");
+				// The running intersection stage's own record — its group handle sits 32 bytes
+				// before ShaderRecordBufferKHR — carries the any-hit's table slot in fnIndex[1].
+				// The traversal loop has no other way to hand it to this helper, and the
+				// any-hit must run HERE rather than after the stage returns: an
+				// OpIgnoreIntersectionKHR has to make this call report false.
+				// NULL-RECORD NON-SITE 1 of 3: NOT guarded, and cannot need to be. The
+				// intersection stage whose body is running RIGHT NOW was itself dispatched
+				// from this very record (site 5 above), so the record has already been
+				// proven live this call; a null one would have set spvCandStage to
+				// 4294967295u and no stage would be executing to reach this helper.
+				statement("device const spvShaderGroupHandle* spvRec = "
+				          "reinterpret_cast<device const spvShaderGroupHandle*>(");
+				statement("    reinterpret_cast<device const uchar*>(ctx.shaderRecord) - 32);");
+				statement("uint spvAH = spvRec->fnIndex[1];");
+				statement("float spvSaveTMax = ctx.rayTMax;");
+				statement("uint spvSaveKind = ctx.hitKind;");
+				statement("uchar spvSaveAttrs[32];");
+				statement("bool spvSaveAttrsLive = (spvAH != 4294967295u && ctx.hitAttributes != nullptr);");
+				statement("if (spvSaveAttrsLive)");
+				statement("    for (uint i = 0; i < 32u; i++) { spvSaveAttrs[i] = ctx.hitAttributes[i]; }");
+				statement("ctx.rayTMax = t;");
+				statement("ctx.hitKind = kind;");
+				statement("if (ctx.hitAttributes != nullptr)");
+				statement("    for (uint i = 0; i < attrsSize && i < 32u; i++)");
+				statement("        ctx.hitAttributes[i] = static_cast<const thread uchar*>(attrs)[i];");
+				statement("ctx.rtHitStatus |= ", kRTHitStatusAccept, "u;");
+				// Opaque candidates skip the any-hit. OpaqueKHR (0x1) on the ray forces every
+				// candidate opaque. Metal exposes no candidate opacity for bounding boxes, so
+				// geometry- and instance-level opacity cannot be honoured here — the same
+				// documented deviation the embedded-any-hit path carries (ABI §3a).
+				statement("if (spvAH != 4294967295u && (ctx.incomingRayFlags & 1u) == 0u)");
+				statement("    ctx.stages[spvAH](ctx);");
+				statement("if ((ctx.rtHitStatus & ", kRTHitStatusAccept, "u) == 0u)");
+				begin_scope();
+				// OpIgnoreIntersectionKHR: the range does not shrink and nothing is recorded.
+				// Payload writes the any-hit made persist, which is Vulkan's rule.
+				statement("ctx.rayTMax = spvSaveTMax;");
+				statement("ctx.hitKind = spvSaveKind;");
+				statement("if (spvSaveAttrsLive)");
+				statement("    for (uint i = 0; i < 32u; i++) { ctx.hitAttributes[i] = spvSaveAttrs[i]; }");
+				statement("return false;");
+				end_scope();
+				statement("ctx.rtHitStatus |= ", kRTHitStatusReported, "u;");
+				// TerminateOnFirstHitKHR: the first committed hit ends the ray, so later
+				// reports in this same invocation must not replace it.
+				statement("if ((ctx.incomingRayFlags & ", RayFlagsTerminateOnFirstHitKHRMask,
+				          "u) != 0u) { ctx.rtHitStatus |= ", kRTHitStatusTerminated, "u; }");
+				statement("return true;");
+				end_scope();
+				statement("");
+			}
 			}
 			// OpTraceRayKHR lowering (both intersector flavors) lives in
 			// emit_rt_trace_ray_func; SPVFuncImplRayTraceRayPlainFold appends
@@ -14438,7 +14548,7 @@ void CompilerMSL::emit_custom_functions()
 			// function can run needs no loop, in a software-traversal pipeline exactly as in
 			// a hardware one.
 			emit_rt_trace_ray_func(msl_options.rt_intersection_function_buffer, "spvTraceRay",
-			                       false);
+			                       rt_software_traversal);
 			if (true)
 				emit_rt_execute_callable_func(false);
 			break;
@@ -33645,7 +33755,7 @@ bool CompilerMSL::can_partial_extract_struct_load(const SPIRBlock &block, size_t
 		    opc == OpCopyMemory || opc == OpCopyMemorySized ||
 		    (true &&
 		     (opc == OpTraceRayKHR || opc == OpExecuteCallableKHR ||
-		      (opc == OpReportIntersectionKHR && (!rt_embedded_any_hit_name.empty())))) ||
+		      (opc == OpReportIntersectionKHR && (rt_software_traversal || !rt_embedded_any_hit_name.empty())))) ||
 		    is_atomic_spirv_op(opc) || is_ray_query_spirv_op(opc))
 			return false;
 		if (opc == OpExtInst)
@@ -38601,6 +38711,12 @@ void CompilerMSL::emit_ignore_intersection()
 	// travels in the context. Clearing the ACCEPT bit alone leaves the TERMINATE bit set
 	// if an earlier OpTerminateRayKHR raised it — which is the spec's ordering, not an
 	// accident: a terminate already ended traversal and an ignore cannot revive it.
+	if (rt_software_traversal)
+	{
+		statement("spvCtx.rtHitStatus &= ~", kRTHitStatusAccept, "u;");
+		statement("return;");
+		return;
+	}
 	statement("return false;");
 }
 
@@ -38614,6 +38730,12 @@ void CompilerMSL::emit_terminate_ray()
 	// later candidates have to reject themselves and opaque ones can still commit
 	// (the documented deviation in ABI §3a) — the query loop owns its own iteration and
 	// simply stops, so the terminate is exact here.
+	if (rt_software_traversal)
+	{
+		statement("spvCtx.rtHitStatus |= ", (kRTHitStatusAccept | kRTHitStatusTerminated), "u;");
+		statement("return;");
+		return;
+	}
 	statement("spvTrav.terminated = 1u;");
 	statement("return true;");
 }
@@ -38625,9 +38747,18 @@ bool CompilerMSL::emit_entry_point_return()
 	switch (get_execution_model())
 	{
 	case ExecutionModelAnyHitKHR:
+		// Software traversal: void return, and the ACCEPT bit the traversal loop set
+		// before the call already means "accepted" — so falling off the end accepts,
+		// exactly as `return true` does on the intersection-function path.
+		if (rt_software_traversal)
+			return false;
 		statement("return true;");
 		return true;
 	case ExecutionModelIntersectionKHR:
+		// Software traversal: void return; the accepted report is already recorded in
+		// the context by spvReportIntersectionSW and the loop commits it.
+		if (rt_software_traversal)
+			return false;
 		statement("return spvRetVal;");
 		return true;
 	default:
@@ -39727,6 +39858,14 @@ string CompilerMSL::func_type_decl(SPIRType &type, uint32_t id)
 		// traversal; accepted-or-ignored is the bool return. In embedded mode
 		// (procedural hit groups) the same module becomes a plain [[visible]]
 		// helper instead, called by the group's intersection function.
+		// Software traversal: a plain visible stage function like any other,
+		// with the verdict travelling in the context rather than in the return.
+		if (rt_software_traversal)
+		{
+			entry_type = "[[visible]]";
+			return_type = "void";
+			break;
+		}
 		entry_type = is_rt_embedded_any_hit_stage() ? "[[visible]]"
 		           : "[[intersection(triangle, triangle_data, instancing, world_space_data, intersection_function_buffer)]]";
 		return_type = "bool";
@@ -39734,6 +39873,14 @@ string CompilerMSL::func_type_decl(SPIRType &type, uint32_t id)
 	case ExecutionModelIntersectionKHR:
 		// Intersection stages become bounding-box intersection functions; the
 		// result struct carries the best accepted OpReportIntersectionKHR.
+		// Software traversal: likewise a plain visible stage function — the
+		// accepted report lands in the context and the traversal loop commits it.
+		if (rt_software_traversal)
+		{
+			entry_type = "[[visible]]";
+			return_type = "void";
+			break;
+		}
 		entry_type = "[[intersection(bounding_box, triangle_data, instancing, world_space_data, intersection_function_buffer)]]";
 		return_type = "spvIsectResult";
 		break;
@@ -41468,6 +41615,8 @@ void CompilerMSL::emit_subgroup_wyllie_helpers(const char *tag, const char *comb
 // disagree about which shape a stage has.
 bool CompilerMSL::is_intersection_function_stage() const
 {
+	if (rt_software_traversal)
+		return false;
 	auto model = get_execution_model();
 	return model == ExecutionModelAnyHitKHR || model == ExecutionModelIntersectionKHR;
 }

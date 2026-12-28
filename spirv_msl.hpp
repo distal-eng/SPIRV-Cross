@@ -908,6 +908,35 @@ public:
 	{
 		rt_embedded_any_hit_name = std::move(name);
 	}
+
+	// SOFTWARE TRAVERSAL. Metal forbids every ray-traversal builtin
+	// reached from an intersection function, call-graph-wide, so a pipeline whose any-hit
+	// or intersection stage runs a ray query cannot use Metal intersection functions for
+	// those stages at all. With
+	// this set, the whole pipeline switches lowering: those stages become ordinary
+	// [[visible]] spvDispatchContext functions like closest-hit and miss, and
+	// OpTraceRayKHR walks an intersection_query loop that calls them per candidate rather
+	// than handing Metal's traversal hardware an intersection-function buffer.
+	//
+	// ⚠ MUST BE IDENTICAL ACROSS EVERY STAGE CONVERSION OF ONE PIPELINE — it changes the
+	// spvDispatchContext layout, the entry-point signature of two stage kinds and which
+	// function table their handles index. MoltenVK carries it in
+	// SPIRVToMSLConversionOptions so it participates in conversion-config matching and in
+	// the pipeline-cache archive.
+	//
+	// ⚠ OFF BY DEFAULT AND SELECTED ONLY WHEN A RAY QUERY IS REACHABLE FROM ONE OF THOSE
+	// STAGES, which is exactly the set of pipelines that cannot be created at all today.
+	// A pipeline Metal can traverse in hardware must never take this path: the user
+	// requirement is that pipelines Metal can traverse in hardware carry no regression.
+	//
+	// Not part of Options, for the same reason as the name above: Options is compared and
+	// archived byte-wise by MoltenVK's cereal validator, and growing it breaks serialized
+	// pipeline cache compatibility.
+	void set_rt_software_traversal(bool enable)
+	{
+		rt_software_traversal = enable;
+	}
+
 	// Provide feedback to calling API to allow runtime to disable pipeline
 	// rasterization if vertex shader requires rasterization to be disabled.
 	bool get_is_rasterization_disabled() const
@@ -2131,6 +2160,7 @@ protected:
 
 	Options msl_options;
 	std::string rt_embedded_any_hit_name;
+	bool rt_software_traversal = false;   // see set_rt_software_traversal
 	std::set<SPVFuncImpl> spv_function_implementations;
 	// Must be ordered to ensure declarations are in a specific order.
 	std::map<LocationComponentPair, MSLShaderInterfaceVariable> inputs_by_location;
