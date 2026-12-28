@@ -11456,6 +11456,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 
 	bool check_discard = opcode != OpAtomicLoad && needs_frag_discard_checks() &&
 	                     ptr_type.storage != StorageClassWorkgroup;
+	bool native_store = use_native_image_atomic && opcode == OpAtomicStore;
+	bool native_store_emitted = false;
 
 	// Even compare exchange atomics are vec4 on metal for ... reasons :v
 	uint32_t vec4_temporary_id = 0;
@@ -11527,37 +11529,51 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 				image_expr = join("spvTextureCast<", type_to_glsl(img_type, obj), ">(", image_expr, ")");
 			}
 
-			exp += join(image_expr, ".", op, "(");
+			string coord_args;
 			if (ptr_type.storage == StorageClassImage && (res_type->image.arrayed || res_type->image.dim == DimCube))
 			{
 				switch (res_type->image.dim)
 				{
 				case Dim1D:
 					if (msl_options.texture_1D_as_2D)
-						exp += join("uint2(", coord, ".x, 0), ", coord, ".y");
+						coord_args += join("uint2(", coord, ".x, 0), ", coord, ".y");
 					else
-						exp += join(coord, ".x, ", coord, ".y");
+						coord_args += join(coord, ".x, ", coord, ".y");
 					break;
 				case Dim2D:
-					exp += join(coord, ".xy, ", coord, ".z");
+					coord_args += join(coord, ".xy, ", coord, ".z");
 					break;
 				case DimCube:
 					if (!msl_options.supports_msl_version(4, 0))
 						SPIRV_CROSS_THROW("Cannot do atomics on Cube textures before 4.0.");
 
 					if (res_type->image.arrayed)
-						exp += join(coord, ".xy, ", coord, ".z % 6u, ", coord, ".z / 6u");
+						coord_args += join(coord, ".xy, ", coord, ".z % 6u, ", coord, ".z / 6u");
 					else
-						exp += join(coord, ".xy, ", coord, ".z");
+						coord_args += join(coord, ".xy, ", coord, ".z");
 					break;
 				default:
 					SPIRV_CROSS_THROW("Cannot do atomics on unknown dimension.");
 				}
 			}
 			else if (ptr_type.storage == StorageClassImage && res_type->image.dim == Dim1D && msl_options.texture_1D_as_2D)
-				exp += join("uint2(", coord, ", 0)");
+				coord_args += join("uint2(", coord, ", 0)");
 			else
-				exp += coord;
+				coord_args += coord;
+
+			if (native_store)
+			{
+				// Value first, as a four-component vector of the texel type.
+				auto vec4_type = type;
+				vec4_type.basetype = expected_type;
+				vec4_type.vecsize = 4;
+				vec4_type.columns = 1;
+				string value = op1_is_literal ? to_string(op1) : bitcast_expression(expected_type, op1);
+				exp += join(image_expr, ".", op, "(", type_to_glsl(vec4_type), "(", value, "), ", coord_args);
+				native_store_emitted = true;
+			}
+			else
+				exp += join(image_expr, ".", op, "(", coord_args);
 		}
 		else
 		{
@@ -11654,7 +11670,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	{
 		assert(strcmp(op, "atomic_compare_exchange_weak") != 0);
 
-		if (op1)
+		// A native texture store already carries its value, ahead of the coordinate.
+		if (op1 && !native_store_emitted)
 		{
 			exp += ", ";
 			if (op1_is_literal)
@@ -11676,7 +11693,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		exp += ")";
 
 		// For some particular reason, atomics return vec4 in Metal ...
-		if (use_native_image_atomic)
+		// ... except the texture store, which returns void.
+		if (use_native_image_atomic && !native_store_emitted)
 			exp += ".x";
 
 		// Vulkan: (section 9.29: ...  and values returned by atomic instructions in helper invocations are undefined)
@@ -11690,7 +11708,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 			exp += ")";
 		}
 
-		if (expected_type != type.basetype)
+		// atomic_store is a void statement -- a remapped store gets no bitcast back.
+		if (expected_type != type.basetype && strcmp(op, "atomic_store") != 0)
 			exp = bitcast_expression(type, expected_type, exp);
 
 		if (strcmp(op, "atomic_store") != 0)
