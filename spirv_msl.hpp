@@ -296,6 +296,11 @@ static const uint32_t kArgumentBufferBinding = ~(3u);
 
 static const uint32_t kMaxArgumentBuffers = 8;
 
+// The [[function_constant]] index gating the mesh slab-dispatch payload
+// argument (Options::mesh_slab_dispatch). The caller specializes the mesh function with this
+// constant true for the slab companion PSO, and leaves it undefined/false for the plain PSO.
+// A module spec constant with this SpecId throws at compile (index collision).
+static const uint32_t kMeshSlabFunctionConstantID = 65500;
 // Decompiles SPIR-V to Metal Shading Language
 class CompilerMSL : public CompilerGLSL
 {
@@ -401,6 +406,24 @@ public:
 		// This ensures ABI compatibility between shaders where some resources might be unused,
 		// and would otherwise declare a different IAB.
 		bool force_active_argument_buffer_resources = false;
+
+
+		// MeshEXT only: Metal drops a directly-dispatched mesh grid whose
+		// total threadgroup count reaches maxTotalThreadgroupsPerMeshGrid (2^20 on Apple silicon;
+		// the limit is EXCLUSIVE — exactly 2^20 already drops). The caller works around it by
+		// routing oversized mesh-only dispatches through a companion object+mesh PSO whose object
+		// stub slices the grid into <=(2^20 - 1)-threadgroup slabs and passes payload
+		// {slabOrigin, fullGrid}. When set, the mesh entry point grows an OPTIONAL payload
+		// argument gated on [[function_constant(65500)]]:
+		//   const object_data spvMeshSlabArgs& spvMeshSlab [[payload, function_constant(spvMeshSlabOn)]]
+		// plus entry fixups that remap gl_WorkGroupID/gl_GlobalInvocationID (+= slabOrigin) and
+		// gl_NumWorkGroups (= fullGrid) under the same constant. One MSL source serves both PSOs:
+		// the plain mesh-only PSO specializes with the constant unset/false (remap folds away —
+		// the sub-cap fast path is unchanged), the companion with true. Throws if the module
+		// declares SpecId 65500 (index collision) or a TaskPayloadWorkgroupEXT variable (the
+		// [[payload]] slot is taken; such modules belong to task+mesh pipelines, which never
+		// need the companion).
+		bool mesh_slab_dispatch = false;
 
 		// Aligns each resource in an argument buffer to its assigned index value, id(N),
 		// by adding synthetic padding members in the argument buffer struct for any resources
@@ -923,6 +946,10 @@ public:
 	// These must only be called after a successful call to CompilerMSL::compile().
 	bool specialization_constant_is_macro(uint32_t constant_id) const;
 
+	// Query after compilation is done.
+	bool emits_mesh_slab_dispatch() const { return uses_mesh_slab_dispatch(); }
+	bool needs_mesh_slab_spec_constant() const;
+	uint32_t get_mesh_slab_spec_constant_id() const { return mesh_slab_spec_id; }
 	// Returns a mask of SPIR-V FP Fast Math Mode flags, that represents the set of flags that can be applied
 	// across all floating-point types. Each FPFastMathDefault execution mode operation identifies the flags
 	// for one floating-point type, and the value returned here is a bitwise-AND combination across all types.
@@ -1491,9 +1518,15 @@ protected:
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
 	bool is_mesh_shader() const;
+	// True when this MeshEXT compile emits the slab payload machinery
+	// (Options::mesh_slab_dispatch).
+	bool uses_mesh_slab_dispatch() const;
+	uint32_t choose_mesh_slab_function_constant_id(const std::unordered_map<uint32_t, ConstantID> &emitted_spec_ids) const;
+	void detect_task_payload_and_mesh_slab_usage();
 	void isolate_task_payload_shared_structs();
 	bool struct_has_explicit_layout_decorations(uint32_t type_id, const SPIRType &type, uint32_t depth = 0) const;
 	bool type_contains_array_with_min_elems(const SPIRType &type, uint32_t min_elems, uint32_t depth = 0) const;
+	bool is_demoted_mesh_slab_payload_var(uint32_t id) const;
 	bool is_task_payload_shadow_var(uint32_t id) const;
 	bool is_wrapped_task_payload_var(uint32_t id) const;
 	void emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
@@ -1956,8 +1989,11 @@ protected:
 	bool task_payload_shadow_uses_parallel_copy = false;
 	uint32_t task_payload_var_id = 0;
 	uint32_t spv_task_payload_out_id = 0;
+	uint32_t mesh_slab_spec_id = 0;
 	std::unordered_set<uint32_t> isolated_payload_types;
 	std::unordered_map<uint32_t, uint32_t> wrapped_task_payload_wrap_type;
+	std::unordered_set<uint32_t> demoted_mesh_slab_payload_vars;
+	std::unordered_set<uint32_t> demoted_mesh_slab_payload_referenced;
 	std::string qual_pos_var_name;
 	std::string qual_viewport_idx_var_name;
 	std::string stage_in_var_name = "in";

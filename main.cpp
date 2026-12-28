@@ -656,6 +656,7 @@ struct CLIArguments
 	bool msl_multiview_layered_rendering = true;
 	bool msl_view_index_from_device_index = false;
 	bool msl_dispatch_base = false;
+	bool msl_mesh_slab_dispatch = false;
 	bool msl_decoration_binding = false;
 	bool msl_force_active_argument_buffer_resources = false;
 	bool msl_force_native_arrays = false;
@@ -1320,6 +1321,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.multiview_layered_rendering = args.msl_multiview_layered_rendering;
 		msl_opts.view_index_from_device_index = args.msl_view_index_from_device_index;
 		msl_opts.dispatch_base = args.msl_dispatch_base;
+		msl_opts.mesh_slab_dispatch = args.msl_mesh_slab_dispatch;
 		msl_opts.enable_decoration_binding = args.msl_decoration_binding;
 		msl_opts.force_active_argument_buffer_resources = args.msl_force_active_argument_buffer_resources;
 		msl_opts.force_native_arrays = args.msl_force_native_arrays;
@@ -1837,6 +1839,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-view-index-from-device-index",
 	        [&args](CLIParser &) { args.msl_view_index_from_device_index = true; });
 	cbs.add("--msl-dispatch-base", [&args](CLIParser &) { args.msl_dispatch_base = true; });
+	cbs.add("--msl-mesh-slab-dispatch", [&args](CLIParser &) { args.msl_mesh_slab_dispatch = true; });
 	cbs.add("--msl-dynamic-buffer", [&args](CLIParser &parser) {
 		args.msl_argument_buffers = true;
 		// Make sure next_uint() is called in-order.

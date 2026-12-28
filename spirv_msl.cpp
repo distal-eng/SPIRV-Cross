@@ -1328,7 +1328,7 @@ void CompilerMSL::build_implicit_builtins()
 			ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
 				if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
 					return;
-				if (is_hidden_variable(var, true))
+				if (is_hidden_variable(var, true) || is_demoted_mesh_slab_payload_var(vid))
 					return;
 				payload_param_ids.push_back(vid);
 			});
@@ -1992,6 +1992,15 @@ string CompilerMSL::compile()
 	has_64bit_subgroup_op = false;
 	has_64bit_subgroup_all_equal = false;
 	deferred_wg_size_const_id = 0;
+	task_payload_shadow_active = false;
+	task_payload_shadow_uses_parallel_copy = false;
+	task_payload_var_id = 0;
+	spv_task_payload_out_id = 0;
+	mesh_slab_spec_id = 0;
+	isolated_payload_types.clear();
+	wrapped_task_payload_wrap_type.clear();
+	demoted_mesh_slab_payload_vars.clear();
+	demoted_mesh_slab_payload_referenced.clear();
 	for (auto &id : cached_uint_vec_type_ids)
 		id = 0;
 
@@ -2023,6 +2032,7 @@ string CompilerMSL::compile()
 	preprocess_op_codes();
 	analyze_physical_storage_buffer_immutability();
 	analyze_storage_buffer_pointer_qualifiers();
+	detect_task_payload_and_mesh_slab_usage();
 	isolate_task_payload_shared_structs();
 	build_implicit_builtins();
 
@@ -2417,7 +2427,12 @@ void CompilerMSL::localize_global_variables()
 		auto &var = get<SPIRVariable>(v_id);
 		if (var.storage == StorageClassTaskPayloadWorkgroupEXT)
 		{
-			if (!is_hidden_variable(var, true))
+			if (demoted_mesh_slab_payload_vars.count(v_id))
+			{
+				if (demoted_mesh_slab_payload_referenced.count(v_id))
+					entry_func.add_local_variable(v_id);
+			}
+			else if (!is_hidden_variable(var, true))
 				entry_func.add_local_variable(v_id);
 			iter = global_variables.erase(iter);
 		}
@@ -13783,6 +13798,26 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 		}
 	}
 
+	// The slab-dispatch gate constant, the derived optional-pattern bool,
+	// and the payload struct. Emitted after the loop above so a SpecId collision with the gate
+	// index is detectable from unique_func_constants (Metal forbids two [[function_constant]]
+	// declarations on one index, and a silent skip would leave the companion PSO running with
+	// NO remap — wrong rendering rather than a loud failure).
+	if (uses_mesh_slab_dispatch())
+	{
+		if (needs_mesh_slab_spec_constant())
+		{
+			mesh_slab_spec_id = choose_mesh_slab_function_constant_id(unique_func_constants);
+			statement("constant bool spvMeshSlabOn_tmp [[function_constant(", mesh_slab_spec_id, ")]];");
+			statement("constant bool spvMeshSlabOn = is_function_constant_defined(spvMeshSlabOn_tmp) ? spvMeshSlabOn_tmp : false;");
+		}
+		else
+		{
+			mesh_slab_spec_id = 0;
+		}
+		statement("struct spvMeshSlabArgs { uint ox, oy, oz, gx, gy, gz; };");
+		emitted = true;
+	}
 
 	// Deferred gl_WorkGroupSize for spec-constant / OpSpecConstantOp LocalSizeId across
 	// MeshEXT, TaskEXT, and GLCompute: the spec constants and TypeConstantOps it references
@@ -22023,15 +22058,21 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 	const bool bool_short_mismatch =
 	    !value_type.pointer && value_type.basetype == SPIRType::Boolean &&
 	    (lhs_bool_as_short != rhs_bool_as_short_pre);
-	const bool lhs_is_wg = lhs_storage == StorageClassWorkgroup ||
+	const bool lhs_is_shadow_pl =
+	    task_payload_shadow_active && orig_lhs_var && is_task_payload_shadow_var(orig_lhs_var->self);
+	const bool rhs_is_shadow_pl =
+	    task_payload_shadow_active && orig_rhs_var && is_task_payload_shadow_var(orig_rhs_var->self);
+	const bool lhs_is_demoted_pl = orig_lhs_var && is_demoted_mesh_slab_payload_var(orig_lhs_var->self);
+	const bool rhs_is_demoted_pl = orig_rhs_var && is_demoted_mesh_slab_payload_var(orig_rhs_var->self);
+	const bool lhs_is_wg = lhs_storage == StorageClassWorkgroup || lhs_is_shadow_pl ||
 	                       (orig_lhs_var && orig_lhs_var->storage == StorageClassWorkgroup);
-	const bool rhs_is_wg = rhs_storage == StorageClassWorkgroup ||
+	const bool rhs_is_wg = rhs_storage == StorageClassWorkgroup || rhs_is_shadow_pl ||
 	                       (orig_rhs_var && orig_rhs_var->storage == StorageClassWorkgroup);
 	const bool lhs_is_non_spvcopy_payload =
-	    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+	    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT && !lhs_is_shadow_pl && !lhs_is_demoted_pl) ||
 	    (lhs_storage == StorageClassIncomingRayPayloadKHR && is_isect_stage);
 	const bool rhs_is_non_spvcopy_payload =
-	    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+	    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT && !rhs_is_shadow_pl && !rhs_is_demoted_pl) ||
 	    (rhs_storage == StorageClassIncomingRayPayloadKHR && is_isect_stage);
 
 	// If threadgroup storage qualifiers are *not* used:
@@ -22067,12 +22108,12 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		const bool array_of_ptrs = type_is_array_of_pointers(value_type);
 		const bool lhs_is_payload_tmpl =
 		    !array_of_ptrs &&
-		    ((lhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+		    ((lhs_storage == StorageClassTaskPayloadWorkgroupEXT && !lhs_is_shadow_pl && !lhs_is_demoted_pl) ||
 		     lhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_lhs_var && !is_explicit_layout_struct_member_array(lhs_id, orig_lhs_var);
 		const bool rhs_is_payload_tmpl =
 		    !array_of_ptrs &&
-		    ((rhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+		    ((rhs_storage == StorageClassTaskPayloadWorkgroupEXT && !rhs_is_shadow_pl && !rhs_is_demoted_pl) ||
 		     rhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_rhs_var && !is_explicit_layout_struct_member_array(rhs_id, orig_rhs_var);
 		const bool lhs_needs_elements = (expr == nullptr && lhs_is_psb) ?
@@ -24181,6 +24222,17 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			auto &var = get<SPIRVariable>(v);
 			if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
 				continue;
+			if (is_task_payload_shadow_var(v) || is_demoted_mesh_slab_payload_var(v))
+				continue;
+
+			auto wrap_it = wrapped_task_payload_wrap_type.find(v);
+			if (wrap_it != wrapped_task_payload_wrap_type.end())
+			{
+				const char *as_pfx = is_mesh_shader() ? "const object_data " : "object_data ";
+				string pname = (v == spv_task_payload_out_id) ? to_name(v) : string("spvTaskPayload");
+				decl += join(", ", as_pfx, to_name(wrap_it->second), "& ", pname, " [[payload]]");
+				continue;
+			}
 
 			add_local_variable_name(v);
 			SPIRFunction::Parameter arg = {};
@@ -24189,6 +24241,19 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			arg.alias_global_variable = true;
 			decl += join(", ", argument_decl(arg), " [[payload]]");
 		}
+
+		// The slab payload. Mutually exclusive with a
+		// TaskPayloadWorkgroupEXT argument (uses_mesh_slab_dispatch() is false for modules that
+		// declare one). Deliberately UNGATED: an arg gated `[[payload,
+		// function_constant(spvMeshSlabOn)]]` specialized to false HARD-HANGS the GPU
+		// (kIOGPUCommandBufferCallbackErrorHang) for some mesh shapes on current Metal compilers —
+		// reproduced on mesh shaders (early-return without
+		// set_primitive_count + per-primitive user output); the identical MSL with a plain
+		// [[payload]] arg is clean, and a mesh-only PSO tolerates an unfed payload arg (the CTS
+		// payload_not_accessed shape has always shipped that way). Only the REMAP stays gated on
+		// spvMeshSlabOn, which is value-folded per specialization.
+		if (uses_mesh_slab_dispatch())
+			decl += ", const object_data spvMeshSlabArgs& spvMeshSlab [[payload]]";
 	}
 
 	for (auto &arg : func.arguments)
@@ -36680,6 +36745,49 @@ bool CompilerMSL::is_mesh_shader() const
 	return get_execution_model() == ExecutionModelMeshEXT;
 }
 
+bool CompilerMSL::uses_mesh_slab_dispatch() const
+{
+	return msl_options.mesh_slab_dispatch && get_execution_model() == ExecutionModelMeshEXT;
+}
+
+bool CompilerMSL::needs_mesh_slab_spec_constant() const
+{
+	return uses_mesh_slab_dispatch() &&
+	       (active_input_builtins.get(BuiltInWorkgroupId) || active_input_builtins.get(BuiltInNumWorkgroups) ||
+	        active_input_builtins.get(BuiltInGlobalInvocationId));
+}
+
+uint32_t CompilerMSL::choose_mesh_slab_function_constant_id(
+    const std::unordered_map<uint32_t, ConstantID> &emitted_spec_ids) const
+{
+	std::unordered_set<uint32_t> used;
+	for (const auto &kv : emitted_spec_ids) used.insert(kv.second);
+	for (uint32_t cand = kMeshSlabFunctionConstantID;; --cand)
+	{
+		if (!used.count(cand))
+			return cand;
+		if (cand == 0)
+			break;
+	}
+	for (uint32_t cand = kMeshSlabFunctionConstantID + 1u; cand <= 65535u; ++cand)
+	{
+		if (!used.count(cand))
+			return cand;
+	}
+	SPIRV_CROSS_THROW("MSL: no free [[function_constant]] index in [0..65535] for mesh_slab_dispatch.");
+}
+
+bool CompilerMSL::is_demoted_mesh_slab_payload_var(uint32_t id) const
+{
+	if (demoted_mesh_slab_payload_vars.empty() || id == 0)
+		return false;
+	if (demoted_mesh_slab_payload_vars.count(id))
+		return true;
+	if (const auto *v = maybe_get<SPIRVariable>(id))
+		if (v->basevariable && demoted_mesh_slab_payload_vars.count(v->basevariable))
+			return true;
+	return false;
+}
 
 bool CompilerMSL::is_task_payload_shadow_var(uint32_t id) const
 {
@@ -36749,6 +36857,259 @@ bool CompilerMSL::struct_has_explicit_layout_decorations(uint32_t type_id, const
 		}
 	}
 	return false;
+}
+
+void CompilerMSL::detect_task_payload_and_mesh_slab_usage()
+{
+	auto model = get_execution_model();
+	if (model != ExecutionModelTaskEXT && !(model == ExecutionModelMeshEXT && msl_options.mesh_slab_dispatch))
+		return;
+
+	// Collect all functions statically reachable from the active entry point.
+	std::unordered_set<uint32_t> reachable_funcs;
+	std::vector<uint32_t> fwork;
+	if (ir.default_entry_point)
+	{
+		reachable_funcs.insert(ir.default_entry_point);
+		fwork.push_back(ir.default_entry_point);
+	}
+	while (!fwork.empty())
+	{
+		uint32_t fid = fwork.back();
+		fwork.pop_back();
+		const auto *fn = maybe_get<SPIRFunction>(fid);
+		if (!fn)
+			continue;
+		for (uint32_t bid : fn->blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &ins : blk.ops)
+			{
+				if (ins.op == OpFunctionCall && ins.length >= 3)
+				{
+					uint32_t callee_id = stream(ins)[2];
+					if (reachable_funcs.insert(callee_id).second)
+						fwork.push_back(callee_id);
+				}
+			}
+		}
+	}
+
+	// Under mesh_slab_dispatch on MeshEXT (mesh-only pipelines, !pTaskSS),
+	// VUID-RuntimeSpirv-MeshEXT-12380 forbids dynamic TaskPayloadWorkgroupEXT access.
+	// Omit unreferenced TaskPayloadWorkgroupEXT globals and demote dead-code-referenced ones
+	// to zero-initialized entry locals so [[payload]] stays free for spvMeshSlab.
+	if (model == ExecutionModelMeshEXT && msl_options.mesh_slab_dispatch)
+	{
+		std::unordered_set<uint32_t> pl_vars;
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+			if (var.storage == StorageClassTaskPayloadWorkgroupEXT)
+			{
+				pl_vars.insert(vid);
+				demoted_mesh_slab_payload_vars.insert(vid);
+			}
+		});
+		if (!pl_vars.empty())
+		{
+			for (uint32_t fid : reachable_funcs)
+			{
+				const auto *fn = maybe_get<SPIRFunction>(fid);
+				if (!fn)
+					continue;
+				for (uint32_t bid : fn->blocks)
+				{
+					const auto &blk = get<SPIRBlock>(bid);
+					for (const auto &ins : blk.ops)
+					{
+						const uint32_t *ops = stream(ins);
+						for (uint32_t k = 0; k < ins.length; ++k)
+						{
+							if (pl_vars.count(ops[k]))
+								demoted_mesh_slab_payload_referenced.insert(ops[k]);
+						}
+					}
+					for (const auto &phi : blk.phi_variables)
+					{
+						if (pl_vars.count(phi.local_variable))
+							demoted_mesh_slab_payload_referenced.insert(phi.local_variable);
+					}
+				}
+			}
+		}
+		return;
+	}
+
+	// In TaskEXT, run a fixed-point pointer provenance scan over
+	// reachable functions to detect any OpAtomic* targeting TaskPayloadWorkgroupEXT.
+	std::unordered_set<uint32_t> active_pl_vars;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+		if (var.storage == StorageClassTaskPayloadWorkgroupEXT && !is_hidden_variable(var, true))
+			active_pl_vars.insert(vid);
+	});
+	if (active_pl_vars.empty())
+		return;
+
+	std::unordered_set<uint32_t> pl_ptrs = active_pl_vars;
+	std::unordered_map<uint32_t, uint32_t> ptr_root_var;
+	for (uint32_t vid : active_pl_vars)
+		ptr_root_var[vid] = vid;
+
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fid : reachable_funcs)
+		{
+			const auto *fn = maybe_get<SPIRFunction>(fid);
+			if (!fn)
+				continue;
+			for (uint32_t bid : fn->blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const auto &ins : blk.ops)
+				{
+					const uint32_t *ops = stream(ins);
+					switch (ins.op)
+					{
+					case OpAccessChain:
+					case OpInBoundsAccessChain:
+					case OpPtrAccessChain:
+					case OpInBoundsPtrAccessChain:
+					case OpCopyObject:
+					case OpBitcast:
+						if (ins.length >= 3 && pl_ptrs.count(ops[2]))
+						{
+							if (pl_ptrs.insert(ops[1]).second)
+							{
+								ptr_root_var[ops[1]] = ptr_root_var[ops[2]];
+								changed = true;
+							}
+						}
+						break;
+					case OpSelect:
+						if (ins.length >= 5)
+						{
+							uint32_t src = pl_ptrs.count(ops[3]) ? ops[3] : (pl_ptrs.count(ops[4]) ? ops[4] : 0u);
+							if (src && pl_ptrs.insert(ops[1]).second)
+							{
+								ptr_root_var[ops[1]] = ptr_root_var[src];
+								changed = true;
+							}
+						}
+						break;
+					case OpPhi:
+						for (uint32_t k = 2; k + 1 < ins.length; k += 2)
+						{
+							if (pl_ptrs.count(ops[k]) && pl_ptrs.insert(ops[1]).second)
+							{
+								ptr_root_var[ops[1]] = ptr_root_var[ops[k]];
+								changed = true;
+								break;
+							}
+						}
+						break;
+					case OpFunctionCall:
+						if (ins.length >= 3)
+						{
+							if (const auto *callee = maybe_get<SPIRFunction>(ops[2]))
+							{
+								for (size_t ai = 0; ai < callee->arguments.size() && (3 + ai) < ins.length; ++ai)
+								{
+									uint32_t arg_id = ops[3 + ai];
+									if (pl_ptrs.count(arg_id))
+									{
+										uint32_t param_id = callee->arguments[ai].id;
+										if (pl_ptrs.insert(param_id).second)
+										{
+											ptr_root_var[param_id] = ptr_root_var[arg_id];
+											changed = true;
+										}
+									}
+								}
+							}
+						}
+						break;
+					default:
+						break;
+					}
+				}
+				for (const auto &phi : blk.phi_variables)
+				{
+					if (pl_ptrs.count(phi.local_variable) && pl_ptrs.insert(phi.function_variable).second)
+					{
+						ptr_root_var[phi.function_variable] = ptr_root_var[phi.local_variable];
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+
+	uint32_t hit_pl_var = 0;
+	for (uint32_t fid : reachable_funcs)
+	{
+		const auto *fn = maybe_get<SPIRFunction>(fid);
+		if (!fn)
+			continue;
+		for (uint32_t bid : fn->blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &ins : blk.ops)
+			{
+				const uint32_t *ops = stream(ins);
+				uint32_t ptr_op = 0;
+				switch (ins.op)
+				{
+				case OpAtomicLoad:
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFAddEXT:
+				case OpAtomicFMinEXT:
+				case OpAtomicFMaxEXT:
+				case OpAtomicFlagTestAndSet:
+					if (ins.length >= 3)
+						ptr_op = ops[2];
+					break;
+				case OpAtomicStore:
+				case OpAtomicFlagClear:
+					if (ins.length >= 1)
+						ptr_op = ops[0];
+					break;
+				default:
+					break;
+				}
+				if (ptr_op && pl_ptrs.count(ptr_op))
+				{
+					hit_pl_var = ptr_root_var[ptr_op];
+					break;
+				}
+			}
+			if (hit_pl_var)
+				break;
+		}
+		if (hit_pl_var)
+			break;
+	}
+
+	if (hit_pl_var != 0)
+	{
+		task_payload_shadow_active = true;
+		task_payload_var_id = hit_pl_var;
+		const auto &pl_data_t = get_variable_data_type(get<SPIRVariable>(task_payload_var_id));
+		task_payload_shadow_uses_parallel_copy = type_contains_array_with_min_elems(pl_data_t, 4u);
+	}
 }
 
 void CompilerMSL::isolate_task_payload_shared_structs()
@@ -36842,7 +37203,7 @@ void CompilerMSL::isolate_task_payload_shared_structs()
 
 	SmallVector<uint32_t> target_pl_vars;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
-		if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
+		if (var.storage != StorageClassTaskPayloadWorkgroupEXT || is_demoted_mesh_slab_payload_var(vid))
 			return;
 		uint32_t data_tid = get<SPIRType>(var.basetype).parent_type;
 		if (!data_tid || is_top_level_explicit_layout(data_tid))
@@ -37383,8 +37744,14 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		break;
 
 	case StorageClassTaskPayloadWorkgroupEXT:
-		if (task_payload_shadow_active)
-			addr_space = "threadgroup";
+		if (msl_options.mesh_slab_dispatch && is_mesh_shader())
+			addr_space = "thread";
+		else if (task_payload_shadow_active)
+		{
+			bool is_out = (id == spv_task_payload_out_id) ||
+			              (var && (var->self == spv_task_payload_out_id || var->basevariable == spv_task_payload_out_id));
+			addr_space = is_out ? "object_data" : "threadgroup";
+		}
 		else if (is_mesh_shader())
 			addr_space = "const object_data";
 		else
@@ -39322,6 +39689,18 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 				});
 				break;
 			case BuiltInWorkgroupId:
+				// Under the slab companion PSO the Metal grid is one slab of
+				// the app's full grid; restore the app-visible ID by the payload's slab origin.
+				// The plain-PSO specialization folds spvMeshSlabOn to false and the hook away.
+				if (uses_mesh_slab_dispatch() && active_input_builtins.get(BuiltInWorkgroupId))
+				{
+					entry_func.fixup_hooks_in.push_back([=]() {
+						statement("if (spvMeshSlabOn)");
+						statement("    ", to_expression(var_id),
+						          " += uint3(spvMeshSlab.ox, spvMeshSlab.oy, spvMeshSlab.oz);");
+					});
+					break;
+				}
 				if (!msl_options.dispatch_base || !active_input_builtins.get(BuiltInWorkgroupId))
 					break;
 
@@ -39332,7 +39711,33 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 					statement(to_expression(var_id), " += ", to_dereferenced_expression(builtin_dispatch_base_id), ";");
 				});
 				break;
+			case BuiltInNumWorkgroups:
+				// [[threadgroups_per_grid]] reports the SPAWNED slab grid;
+				// the app must see its full dispatch.
+				if (uses_mesh_slab_dispatch() && active_input_builtins.get(BuiltInNumWorkgroups))
+				{
+					entry_func.fixup_hooks_in.push_back([=]() {
+						statement("if (spvMeshSlabOn)");
+						statement("    ", to_expression(var_id),
+						          " = uint3(spvMeshSlab.gx, spvMeshSlab.gy, spvMeshSlab.gz);");
+					});
+				}
+				break;
 			case BuiltInGlobalInvocationId:
+				// GlobalInvocationId = LocalInvocationId + WorkgroupId *
+				// WorkgroupSize, so it shifts by slabOrigin * WorkgroupSize. gl_WorkGroupSize is
+				// always emitted as a constant for mesh entry points (including the LocalSizeId
+				// spec-constant form, which defers past the [[function_constant]] declarations).
+				if (uses_mesh_slab_dispatch() && active_input_builtins.get(BuiltInGlobalInvocationId))
+				{
+					entry_func.fixup_hooks_in.push_back([=]() {
+						statement("if (spvMeshSlabOn)");
+						statement("    ", to_expression(var_id),
+						          " += uint3(spvMeshSlab.ox, spvMeshSlab.oy, spvMeshSlab.oz) * ",
+						          builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup), ";");
+					});
+					break;
+				}
 				if (!msl_options.dispatch_base || !active_input_builtins.get(BuiltInGlobalInvocationId))
 					break;
 
@@ -40925,7 +41330,8 @@ string CompilerMSL::to_qualifiers_glsl(uint32_t id)
 	auto *var = maybe_get<SPIRVariable>(id);
 	auto &type = expression_type(id);
 
-	if (type.storage == StorageClassTaskPayloadWorkgroupEXT)
+	if (type.storage == StorageClassTaskPayloadWorkgroupEXT && !is_task_payload_shadow_var(id) &&
+	    !is_demoted_mesh_slab_payload_var(id))
 		quals += "object_data ";
 
 	// A Function-storage local holding a Workgroup *pointer* (e.g. an OpPhi over Workgroup pointers) already prints the
@@ -43578,6 +43984,10 @@ bool CompilerMSL::variable_decl_is_remapped_storage(const SPIRVariable &variable
 
 		return variable.storage == StorageClassOutput && is_tesc_shader() && is_stage_output_variable_masked(variable);
 	}
+	else if (storage == StorageClassFunction)
+	{
+		return is_demoted_mesh_slab_payload_var(variable.self);
+	}
 	else if (storage == StorageClassStorageBuffer)
 	{
 		// These builtins are passed directly; we don't want to use remapping
@@ -43625,7 +44035,8 @@ std::string CompilerMSL::post_pointer_var_qualifiers(uint32_t id) const
 	if (!is_pointer(data_type) && !type_is_array_of_pointers(data_type))
 		return "";
 	std::string quals;
-	if (var->storage == StorageClassTaskPayloadWorkgroupEXT)
+	if (var->storage == StorageClassTaskPayloadWorkgroupEXT && !is_task_payload_shadow_var(var->self) &&
+	    !is_demoted_mesh_slab_payload_var(var->self))
 		quals += "object_data ";
 	if (var->storage == StorageClassWorkgroup || variable_decl_is_remapped_storage(*var, StorageClassWorkgroup))
 		quals += "threadgroup ";
