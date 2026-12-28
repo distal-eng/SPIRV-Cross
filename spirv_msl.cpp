@@ -5612,43 +5612,64 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 	         !temporary_to_mirror_precision_alias.count(lhs_expression) &&
 	         !temporary_to_mirror_precision_alias.count(rhs_expression))
 	{
-		uint32_t physical_type_id =
-		    lhs_remapped_type ? uint32_t(get_extended_decoration(lhs_expression, SPIRVCrossDecorationPhysicalTypeID))
-		                      : 0u;
-		const SPIRType *phys_t_ptr = physical_type_id ? &get<SPIRType>(physical_type_id) : nullptr;
-		std::string dst_aq = is_psb_lhs
-		                         ? format_psb_address_space(lhs_expression, false, true)
-		                         : ((lhs_expr_type.storage == StorageClassWorkgroup ||
-		                             (p_var_lhs && p_var_lhs->storage == StorageClassWorkgroup))
-		                                ? std::string("volatile threadgroup")
-		                                : std::string("volatile device"));
-		if (lhs_e && transpose)
-			lhs_e->need_transpose = false;
-		std::string dst_lval = to_dereferenced_expression(lhs_expression);
-		if (is_psb_lhs)
-			rewrite_psb_unsafe_array_lvalue_to_native_c_array(lhs_expression, dst_lval);
-		if (lhs_e && transpose)
-			lhs_e->need_transpose = true;
-
-		if (!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type)))
+		if (!type.pointer && type.basetype == SPIRType::Struct && type.member_types.empty())
 		{
-			begin_scope();
-			std::string sv = join("spvVolStSrc_", lhs_expression);
-			add_variable(local_variable_names, block_names, sv);
-			statement("const ", type_to_glsl(type), " ", sv, " = ", to_unpacked_expression(rhs_expression), ";");
-			emit_volatile_store_statements(dst_lval, sv, type, phys_t_ptr, lhs_packed_type, transpose,
-			                               dst_aq.c_str(), msl_options.force_native_arrays,
-			                               msl_options.force_native_arrays, 0u, 0u, false);
-			end_scope();
+			register_write(lhs_expression);
 		}
 		else
 		{
-			emit_volatile_store_statements(dst_lval, to_unpacked_expression(rhs_expression), type, phys_t_ptr,
-			                               lhs_packed_type, false, dst_aq.c_str(),
-			                               msl_options.force_native_arrays, msl_options.force_native_arrays,
-			                               0u, 0u, false);
+			flush_variable_declaration(lhs_expression);
+			if (p_var_lhs)
+				flush_variable_declaration(p_var_lhs->self);
+
+			uint32_t physical_type_id =
+			    lhs_remapped_type ? uint32_t(get_extended_decoration(lhs_expression, SPIRVCrossDecorationPhysicalTypeID))
+			                      : 0u;
+			const SPIRType *phys_t_ptr = physical_type_id ? &get<SPIRType>(physical_type_id) : nullptr;
+			if (lhs_e && transpose)
+				lhs_e->need_transpose = false;
+			std::string dst_lval = to_dereferenced_expression(lhs_expression);
+			if (is_psb_lhs)
+				rewrite_psb_unsafe_array_lvalue_to_native_c_array(lhs_expression, dst_lval);
+			if (is_descriptor_non_uniform(lhs_expression))
+				convert_non_uniform_expression(dst_lval, lhs_expression);
+			if (lhs_e && transpose)
+				lhs_e->need_transpose = true;
+
+			const bool dst_bool_as_short =
+			    !is_psb_lhs &&
+			    (lhs_expr_type.storage == StorageClassWorkgroup ||
+			     (p_var_lhs && (p_var_lhs->storage == StorageClassWorkgroup ||
+			                    get_variable_data_type(*p_var_lhs).basetype == SPIRType::Struct)));
+			std::string rhs_unpacked = to_unpacked_expression(rhs_expression);
+			if (rhs_unpacked.empty())
+			{
+				register_write(lhs_expression);
+			}
+			else if (!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type)))
+			{
+				begin_scope();
+				std::string sv = join("spvVolStSrc_", lhs_expression);
+				add_variable(local_variable_names, block_names, sv);
+				SPIRType sv_type = type;
+				sv_type.storage = StorageClassFunction;
+				statement("const ", type_to_glsl(sv_type), " ", sv, " = ", rhs_unpacked, ";");
+				emit_volatile_store_statements(dst_lval, sv, type, phys_t_ptr, lhs_packed_type, transpose,
+				                               dst_aq.c_str(), msl_options.force_native_arrays,
+				                               msl_options.force_native_arrays, 0u, 0u, false, 0u,
+				                               dst_bool_as_short);
+				end_scope();
+				register_write(lhs_expression);
+			}
+			else
+			{
+				emit_volatile_store_statements(dst_lval, rhs_unpacked, type, phys_t_ptr,
+				                               lhs_packed_type, false, dst_aq.c_str(),
+				                               msl_options.force_native_arrays, msl_options.force_native_arrays,
+				                               0u, 0u, false, 0u, dst_bool_as_short);
+				register_write(lhs_expression);
+			}
 		}
-		register_write(lhs_expression);
 	}
 	else if (!lhs_remapped_type && !lhs_packed_type)
 	{
@@ -16065,7 +16086,7 @@ void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uin
 	flush_all_active_variables();
 }
 
-static bool storage_class_array_is_thread(StorageClass storage)
+static bool storage_class_array_is_thread(StorageClass storage, bool is_intersection_stage)
 {
 	switch (storage)
 	{
@@ -16074,7 +16095,14 @@ static bool storage_class_array_is_thread(StorageClass storage)
 	case StorageClassGeneric:
 	case StorageClassFunction:
 	case StorageClassPrivate:
+	case StorageClassRayPayloadKHR:
+	case StorageClassCallableDataKHR:
+	case StorageClassIncomingCallableDataKHR:
+	case StorageClassHitAttributeKHR:
 		return true;
+
+	case StorageClassIncomingRayPayloadKHR:
+		return !is_intersection_stage;
 
 	default:
 		return false;
@@ -16093,8 +16121,9 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 	if (rhs_is_psb)
 		rhs_storage = StorageClassStorageBuffer;
 
-	bool lhs_is_thread_storage = storage_class_array_is_thread(lhs_storage);
-	bool rhs_is_thread_storage = storage_class_array_is_thread(rhs_storage);
+	const bool is_isect_stage = is_intersection_function_stage();
+	bool lhs_is_thread_storage = storage_class_array_is_thread(lhs_storage, is_isect_stage);
+	bool rhs_is_thread_storage = storage_class_array_is_thread(rhs_storage, is_isect_stage);
 
 	bool lhs_is_array_template = lhs_is_thread_storage || lhs_storage == StorageClassWorkgroup;
 	bool rhs_is_array_template = rhs_is_thread_storage || rhs_storage == StorageClassWorkgroup;
@@ -16117,16 +16146,124 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			return false;
 		return true;
 	};
+	auto is_explicit_layout_struct_member_array = [&](uint32_t operand_id, const SPIRVariable *v) -> bool {
+		if (!v)
+			return false;
+		const auto &vdata_t = get_variable_data_type(*v);
+		if (!is_array(vdata_t))
+			return type_is_explicit_layout(vdata_t);
+		if (operand_id == 0 || operand_id == v->self)
+			return false;
+		uint32_t cur = operand_id;
+		for (uint32_t hop = 0; hop < 16 && cur && !is_pointer(expression_type(cur)); hop++)
+		{
+			const auto *ve = maybe_get<SPIRExpression>(cur);
+			if (!ve || ve->unpacked_array_temporary)
+				break;
+			if (ve->loaded_from_ptr && ve->loaded_from_ptr != cur)
+			{
+				cur = ve->loaded_from_ptr;
+				break;
+			}
+			if (ve->access_chain_source_expr && ve->access_chain_source_expr != cur)
+			{
+				cur = ve->access_chain_source_expr;
+				continue;
+			}
+			break;
+		}
+		if (cur && !is_pointer(expression_type(cur)))
+		{
+			if (const auto *ve = maybe_get<SPIRExpression>(cur))
+			{
+				if (!ve->unpacked_array_temporary && ve->access_chain_offset_member)
+					return true;
+			}
+			return false;
+		}
+		if (!cur)
+			return false;
+		ensure_psb_provenance_cache();
+		for (uint32_t step = 0; step < 32 && cur; step++)
+		{
+			if (cur == v->self)
+				return false;
+			auto dit = psb_def_inst.find(cur);
+			if (dit == psb_def_inst.end())
+				break;
+			const Instruction &inst = *dit->second;
+			const uint32_t *ops = stream(inst);
+			Op op = static_cast<Op>(inst.op);
+			if (op == OpCopyObject && inst.length >= 3)
+			{
+				cur = ops[2];
+				continue;
+			}
+			if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 3)
+			{
+				const SPIRType *bt = &expression_type(ops[2]);
+				if (bt->pointer && bt->parent_type)
+				{
+					uint32_t cur_t = bt->parent_type;
+					for (uint32_t w = 3; w < inst.length && cur_t; w++)
+					{
+						const SPIRType &ct = get<SPIRType>(cur_t);
+						if (is_array(ct))
+						{
+							cur_t = ct.parent_type;
+							continue;
+						}
+						if (ct.basetype == SPIRType::Struct)
+						{
+							if (type_is_explicit_layout(ct))
+								return true;
+							const auto *c = maybe_get<SPIRConstant>(ops[w]);
+							if (!c)
+								break;
+							uint32_t mbr = c->scalar();
+							if (mbr < ct.member_type_index_redirection.size())
+								mbr = ct.member_type_index_redirection[mbr];
+							if (mbr >= ct.member_types.size())
+								break;
+							cur_t = ct.member_types[mbr];
+						}
+						else
+							break;
+					}
+				}
+				cur = ops[2];
+				continue;
+			}
+			break;
+		}
+		return false;
+	};
+	const auto *lhs_expr_pre = lhs_id ? maybe_get<SPIRExpression>(lhs_id) : nullptr;
+	const auto *rhs_expr_pre = maybe_get<SPIRExpression>(rhs_id);
+	const bool lhs_is_offset_mbr_expr = (expr == nullptr) && lhs_expr_pre && !is_pointer(expression_type(lhs_id)) &&
+	                                    !lhs_expr_pre->unpacked_array_temporary && lhs_expr_pre->access_chain_offset_member;
+	const bool rhs_is_offset_mbr_expr = rhs_expr_pre && !is_pointer(expression_type(rhs_id)) &&
+	                                    !rhs_expr_pre->unpacked_array_temporary && rhs_expr_pre->access_chain_offset_member;
+	const bool rhs_is_const_array =
+	    (ir.ids[rhs_id].get_type() == TypeConstant || ir.ids[rhs_id].get_type() == TypeConstantOp);
+	const bool lhs_is_wg_native_ptr = (expr == nullptr) && lhs_id != 0 &&
+	                                  is_pointer(expression_type(lhs_id)) && should_dereference(lhs_id) &&
+	                                  is_pointer_to_native_array(expression_type(lhs_id));
+	const bool rhs_is_wg_native_ptr = is_pointer(expression_type(rhs_id)) && should_dereference(rhs_id) &&
+	                                  is_pointer_to_native_array(expression_type(rhs_id));
+
 	auto *orig_lhs_var = maybe_get_backing_variable(lhs_id);
 	auto *lhs_var = (!lhs_is_psb && is_backing_storage_var(orig_lhs_var)) ? orig_lhs_var : nullptr;
-	if (lhs_var && lhs_storage == StorageClassStorageBuffer && storage_class_array_is_thread(lhs_var->storage))
+	if (lhs_var && lhs_storage == StorageClassStorageBuffer &&
+	    storage_class_array_is_thread(lhs_var->storage, is_isect_stage))
 		lhs_is_array_template = true;
 	else if (lhs_var && lhs_storage != StorageClassGeneric && type_is_explicit_layout(get<SPIRType>(lhs_var->basetype)))
 		lhs_is_array_template = false;
 
 	auto *orig_rhs_var = maybe_get_backing_variable(rhs_id);
 	auto *rhs_var = (!rhs_is_psb && is_backing_storage_var(orig_rhs_var)) ? orig_rhs_var : nullptr;
-	if (rhs_var && rhs_storage == StorageClassStorageBuffer && storage_class_array_is_thread(rhs_var->storage))
+	if (rhs_var && rhs_storage == StorageClassStorageBuffer &&
+	    storage_class_array_is_thread(rhs_var->storage, is_isect_stage))
 		rhs_is_array_template = true;
 	else if (rhs_var && rhs_storage != StorageClassGeneric && type_is_explicit_layout(get<SPIRType>(rhs_var->basetype)))
 		rhs_is_array_template = false;
@@ -16143,9 +16280,173 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		lhs_is_array_template = false;
 		rhs_is_array_template = false;
 	}
+
+	auto &type = expression_type(rhs_id);
+	const auto &value_type = is_pointer(type) ? get_pointee_type(type) : type;
+
+	auto unwrap_ptr_source_id = [&](uint32_t pid) -> uint32_t {
+		uint32_t pcur = pid;
+		for (uint32_t hop = 0; hop < 16 && pcur && !is_pointer(expression_type(pcur)); hop++)
+		{
+			const auto *pe = maybe_get<SPIRExpression>(pcur);
+			if (!pe || pe->unpacked_array_temporary)
+				break;
+			if (pe->loaded_from_ptr && pe->loaded_from_ptr != pcur)
+			{
+				pcur = pe->loaded_from_ptr;
+				break;
+			}
+			if (pe->access_chain_source_expr && pe->access_chain_source_expr != pcur)
+			{
+				pcur = pe->access_chain_source_expr;
+				continue;
+			}
+			break;
+		}
+		return pcur;
+	};
+	const uint32_t rhs_ptr_src = unwrap_ptr_source_id(rhs_id);
+	auto is_psb_volatile_ptr = [&](uint32_t pid) -> bool {
+		uint32_t pcur = unwrap_ptr_source_id(pid);
+		return pcur != 0 && access_chain_base_requires_volatile_device(pcur);
+	};
+	auto is_psb_coherent_ptr = [&](uint32_t pid) -> bool {
+		uint32_t pcur = unwrap_ptr_source_id(pid);
+		return pcur != 0 && access_chain_base_requires_coherent_device(pcur);
+	};
+	auto has_coherent_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side,
+	                                  StorageClass sc) -> bool {
+		if (!is_psb_side && sc != StorageClassStorageBuffer && sc != StorageClassUniform)
+			return false;
+		return has_decoration(var_expr_id, DecorationCoherent) ||
+		       (v && (has_decoration(v->self, DecorationCoherent) ||
+		              buffer_var_has_block_flag(*v, DecorationCoherent))) ||
+		       (is_psb_side && is_psb_coherent_ptr(var_expr_id));
+	};
+	auto is_volatile_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side,
+	                                 StorageClass sc) -> bool {
+		return has_decoration(var_expr_id, DecorationVolatile) ||
+		       (v && (has_decoration(v->self, DecorationVolatile) ||
+		              buffer_var_has_block_flag(*v, DecorationVolatile))) ||
+		       (is_psb_side && is_psb_volatile_ptr(var_expr_id)) ||
+		       (!msl_options.supports_msl_version(3, 2) &&
+		        has_coherent_array_var(v, var_expr_id, is_psb_side, sc));
+	};
+	uint32_t rhs_psb_align = 0u;
+	uint32_t lhs_psb_align = 0u;
+	bool rhs_load_vol = (rhs_is_psb && ((lhs_id && psb_volatile_loads.count(lhs_id) != 0) ||
+	                                    psb_volatile_loads.count(rhs_id) != 0));
+	if (current_load_instruction && current_load_instruction->length > 3 &&
+	    (stream(*current_load_instruction)[2] == rhs_id ||
+	     (lhs_id && stream(*current_load_instruction)[1] == lhs_id &&
+	      stream(*current_load_instruction)[2] == rhs_id)))
+	{
+		uint32_t widx = 3u, mask = 0u, align = 0u;
+		parse_spirv_memory_access(stream(*current_load_instruction), current_load_instruction->length,
+		                          widx, mask, align);
+		if ((mask & MemoryAccessVolatileMask) != 0)
+			rhs_load_vol = true;
+		if (rhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
+			rhs_psb_align = align;
+	}
+	else if (rhs_is_psb && !is_pointer(expression_type(rhs_id)))
+	{
+		auto ait = psb_load_alignment.find(rhs_id);
+		if (ait != psb_load_alignment.end())
+			rhs_psb_align = ait->second;
+	}
+	bool lhs_store_vol = false;
+	if (lhs_id != 0 && current_store_instruction && current_store_instruction->length > 2 &&
+	    stream(*current_store_instruction)[0] == lhs_id)
+	{
+		uint32_t widx = 2u, mask = 0u, align = 0u;
+		parse_spirv_memory_access(stream(*current_store_instruction), current_store_instruction->length,
+		                          widx, mask, align);
+		if ((mask & MemoryAccessVolatileMask) != 0)
+			lhs_store_vol = true;
+		if (lhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
+			lhs_psb_align = align;
+	}
+	auto is_materialized_value_temp = [&](uint32_t expr_id, StorageClass sc) -> bool {
+		if (!expr_id || is_pointer(expression_type(expr_id)))
+			return false;
+		if (sc == StorageClassGeneric)
+			return true;
+		return ir.ids[expr_id].get_type() == TypeExpression &&
+		       !get<SPIRExpression>(expr_id).access_chain &&
+		       (forced_temporaries.count(expr_id) != 0 || forwarded_temporaries.count(expr_id) == 0);
+	};
+	const bool lhs_is_mat_temp = (expr == nullptr) && is_materialized_value_temp(lhs_id, lhs_storage);
+	const bool rhs_is_mat_temp = is_materialized_value_temp(rhs_id, rhs_storage);
+	const uint32_t rhs_ptr_id_pre = is_pointer(expression_type(rhs_id))
+	                                    ? rhs_id
+	                                    : ((!rhs_is_mat_temp && rhs_expr_pre) ? uint32_t(unwrap_ptr_source_id(rhs_id)) : 0u);
+	const uint32_t rhs_src_id = (rhs_ptr_id_pre && is_pointer(expression_type(rhs_ptr_id_pre))) ? rhs_ptr_id_pre : rhs_id;
+
+	const bool lhs_supports_vol = (expr == nullptr) && lhs_id != 0 &&
+	                              (lhs_is_psb || (!lhs_is_mat_temp && resolve_volatile_addr_qual(lhs_id, value_type, true, /*for_store=*/true) != nullptr));
+	const bool rhs_supports_vol =
+	    rhs_is_psb || (!rhs_is_mat_temp && resolve_volatile_addr_qual(rhs_src_id, value_type, true, /*for_store=*/false) != nullptr);
+	const bool lhs_can_be_vol = (expr == nullptr) && lhs_id != 0 && !lhs_is_mat_temp &&
+	                            (is_pointer(expression_type(lhs_id)) || !lhs_is_thread_storage ||
+	                             ir.ids[lhs_id].get_type() == TypeVariable);
+	const bool rhs_can_be_vol = !rhs_is_mat_temp &&
+	                            (is_pointer(expression_type(rhs_id)) || !rhs_is_thread_storage ||
+	                             ir.ids[rhs_id].get_type() == TypeVariable);
+	const bool lhs_is_vol = lhs_supports_vol &&
+	                        (lhs_store_vol ||
+	                         (lhs_can_be_vol && is_volatile_array_var(orig_lhs_var, lhs_id, lhs_is_psb, lhs_storage)));
+	const bool rhs_is_vol = rhs_supports_vol &&
+	                        (rhs_load_vol ||
+	                         (rhs_can_be_vol && is_volatile_array_var(orig_rhs_var, rhs_src_id, rhs_is_psb, rhs_storage)));
+	const bool lhs_is_coh =
+	    msl_options.supports_msl_version(3, 2) && lhs_can_be_vol &&
+	    has_coherent_array_var(orig_lhs_var, lhs_id, lhs_is_psb, lhs_storage);
+	const bool rhs_is_coh =
+	    msl_options.supports_msl_version(3, 2) && rhs_can_be_vol &&
+	    has_coherent_array_var(orig_rhs_var, rhs_src_id, rhs_is_psb, rhs_storage);
+	auto decl_has_msl_coherent = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side) -> bool {
+		if (!is_psb_side)
+		{
+			return v && (has_decoration(v->self, DecorationCoherent) ||
+			             buffer_var_has_block_flag(*v, DecorationCoherent));
+		}
+		return var_expr_id != 0 && coherent_device_psb_exprs.count(var_expr_id) != 0 &&
+		       is_pointer(expression_type(var_expr_id)) && should_dereference(var_expr_id);
+	};
+	const bool lhs_needs_coh_cast =
+	    lhs_is_coh && !lhs_is_vol && !decl_has_msl_coherent(orig_lhs_var, lhs_id, lhs_is_psb);
+	const bool rhs_needs_coh_cast =
+	    rhs_is_coh && !rhs_is_vol && !decl_has_msl_coherent(orig_rhs_var, rhs_src_id, rhs_is_psb);
+	const bool lhs_bool_as_short =
+	    !lhs_is_psb && !lhs_is_mat_temp &&
+	    (lhs_storage == StorageClassWorkgroup ||
+	     (orig_lhs_var && (orig_lhs_var->storage == StorageClassWorkgroup ||
+	                       get_variable_data_type(*orig_lhs_var).basetype == SPIRType::Struct)));
+	const bool rhs_bool_as_short_pre =
+	    !rhs_is_psb && !rhs_is_mat_temp &&
+	    (rhs_storage == StorageClassWorkgroup ||
+	     (orig_rhs_var && (orig_rhs_var->storage == StorageClassWorkgroup ||
+	                       get_variable_data_type(*orig_rhs_var).basetype == SPIRType::Struct)));
+	const bool bool_short_mismatch =
+	    !value_type.pointer && value_type.basetype == SPIRType::Boolean &&
+	    (lhs_bool_as_short != rhs_bool_as_short_pre);
+	const bool lhs_is_wg = lhs_storage == StorageClassWorkgroup ||
+	                       (orig_lhs_var && orig_lhs_var->storage == StorageClassWorkgroup);
+	const bool rhs_is_wg = rhs_storage == StorageClassWorkgroup ||
+	                       (orig_rhs_var && orig_rhs_var->storage == StorageClassWorkgroup);
+	const bool lhs_is_non_spvcopy_payload =
+	    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+	    (lhs_storage == StorageClassIncomingRayPayloadKHR && is_isect_stage);
+	const bool rhs_is_non_spvcopy_payload =
+	    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT) ||
+	    (rhs_storage == StorageClassIncomingRayPayloadKHR && is_isect_stage);
+
 	// If threadgroup storage qualifiers are *not* used:
 	// Avoid spvCopy* wrapper functions; Otherwise, spvUnsafeArray<> template cannot be used with that storage qualifier.
-	if (lhs_is_array_template && rhs_is_array_template && !using_builtin_array())
+	if (lhs_is_array_template && rhs_is_array_template && !using_builtin_array() &&
+	    !lhs_is_vol && !rhs_is_vol && !lhs_is_coh && !rhs_is_coh &&
+	    !(bool_short_mismatch && (lhs_is_wg || rhs_is_wg)))
 	{
 		// Fall back to normal copy path.
 		return false;
@@ -16156,9 +16457,11 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			return (is_pointer(expression_type(id)) && should_dereference(id)) ? join("(*", to_enclosed_expression(id), ")") : to_expression(id);
 		};
 
-		// Ensure the LHS variable has been declared
+		// Ensure the LHS and RHS variables have been declared
 		if (orig_lhs_var)
 			flush_variable_declaration(orig_lhs_var->self);
+		if (orig_rhs_var)
+			flush_variable_declaration(orig_rhs_var->self);
 
 		string lhs;
 		if (expr)
@@ -16167,16 +16470,20 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			lhs = to_array_operand_expr(lhs_id);
 
 		// Assignment from an array initializer is fine.
-		auto &type = expression_type(rhs_id);
-		const auto &value_type = is_pointer(type) ? get_pointee_type(type) : type;
 		string rhs = to_array_operand_expr(rhs_id);
 
+		const bool lhs_is_payload_tmpl =
+		    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT || lhs_storage == StorageClassIncomingRayPayloadKHR) &&
+		    orig_lhs_var && !type_is_explicit_layout(get<SPIRType>(orig_lhs_var->basetype));
+		const bool rhs_is_payload_tmpl =
+		    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT || rhs_storage == StorageClassIncomingRayPayloadKHR) &&
+		    orig_rhs_var && !type_is_explicit_layout(get<SPIRType>(orig_rhs_var->basetype));
 		const bool lhs_needs_elements = (expr == nullptr && lhs_is_psb) ?
 		                                is_psb_spv_unsafe_array_expr(lhs_id) :
-		                                (lhs_is_array_template && !msl_options.force_native_arrays);
+		                                ((lhs_is_array_template || lhs_is_payload_tmpl) && !msl_options.force_native_arrays);
 		const bool rhs_needs_elements = rhs_is_psb ?
 		                                is_psb_spv_unsafe_array_expr(rhs_id) :
-		                                (rhs_is_array_template && !msl_options.force_native_arrays);
+		                                ((rhs_is_array_template || rhs_is_payload_tmpl) && !msl_options.force_native_arrays);
 
 		const bool array_of_ptrs = type_is_array_of_pointers(value_type);
 		uint32_t lhs_phys_id = (lhs_id && array_of_ptrs) ? get_extended_decoration(lhs_id, SPIRVCrossDecorationPhysicalTypeID) : 0;
@@ -16197,66 +16504,6 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			for (uint32_t di = uint32_t(value_type.array.size()); di > 0; di--)
 				copy_dims.push_back(to_array_size(value_type, di - 1));
 		}
-
-		auto is_psb_volatile_ptr = [&](uint32_t pid) -> bool {
-			uint32_t pcur = pid;
-			for (uint32_t hop = 0; hop < 8 && pcur && !is_pointer(expression_type(pcur)); hop++)
-			{
-				const auto *pe = maybe_get<SPIRExpression>(pcur);
-				if (!pe || !pe->loaded_from_ptr || pe->loaded_from_ptr == pcur)
-					break;
-				pcur = pe->loaded_from_ptr;
-			}
-			return pcur != 0 && access_chain_base_requires_volatile_device(pcur);
-		};
-		auto is_volatile_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side) -> bool {
-			return has_decoration(var_expr_id, DecorationVolatile) ||
-			       (v && (has_decoration(v->self, DecorationVolatile) ||
-			              buffer_var_has_block_flag(*v, DecorationVolatile))) ||
-			       (is_psb_side && is_psb_volatile_ptr(var_expr_id));
-		};
-		uint32_t rhs_psb_align = 0u;
-		uint32_t lhs_psb_align = 0u;
-		bool rhs_load_vol = (rhs_is_psb && ((lhs_id && psb_volatile_loads.count(lhs_id) != 0) ||
-		                                    psb_volatile_loads.count(rhs_id) != 0));
-		if (current_load_instruction && current_load_instruction->length > 3 &&
-		    (stream(*current_load_instruction)[2] == rhs_id ||
-		     (lhs_id && stream(*current_load_instruction)[1] == lhs_id &&
-		      stream(*current_load_instruction)[2] == rhs_id)))
-		{
-			uint32_t widx = 3u, mask = 0u, align = 0u;
-			parse_spirv_memory_access(stream(*current_load_instruction), current_load_instruction->length,
-			                          widx, mask, align);
-			if ((mask & MemoryAccessVolatileMask) != 0)
-				rhs_load_vol = true;
-			if (rhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
-				rhs_psb_align = align;
-		}
-		else if (rhs_is_psb && !is_pointer(expression_type(rhs_id)))
-		{
-			auto ait = psb_load_alignment.find(rhs_id);
-			if (ait != psb_load_alignment.end())
-				rhs_psb_align = ait->second;
-		}
-		bool lhs_store_vol = false;
-		if (lhs_id != 0 && current_store_instruction && current_store_instruction->length > 2 &&
-		    stream(*current_store_instruction)[0] == lhs_id)
-		{
-			uint32_t widx = 2u, mask = 0u, align = 0u;
-			parse_spirv_memory_access(stream(*current_store_instruction), current_store_instruction->length,
-			                          widx, mask, align);
-			if ((mask & MemoryAccessVolatileMask) != 0)
-				lhs_store_vol = true;
-			if (lhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
-				lhs_psb_align = align;
-		}
-		const bool lhs_can_be_vol = (expr == nullptr) && lhs_id != 0 &&
-		                            (is_pointer(expression_type(lhs_id)) || !lhs_is_thread_storage ||
-		                             ir.ids[lhs_id].get_type() == TypeVariable);
-		const bool rhs_can_be_vol = is_pointer(expression_type(rhs_id)) || !rhs_is_thread_storage ||
-		                            ir.ids[rhs_id].get_type() == TypeVariable;
-		const bool lhs_is_vol = lhs_store_vol || (lhs_can_be_vol && is_volatile_array_var(orig_lhs_var, lhs_id, lhs_is_psb));
-		const bool rhs_is_vol = rhs_load_vol || (rhs_can_be_vol && is_volatile_array_var(orig_rhs_var, rhs_id, rhs_is_psb));
 
 		auto *lhs_expr_node = lhs_id ? maybe_get<SPIRExpression>(lhs_id) : nullptr;
 		auto *rhs_expr_node = maybe_get<SPIRExpression>(rhs_id);
@@ -16420,7 +16667,9 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		// PhysicalStorageBuffer arrays) require per-element handling. Emit an explicit single-evaluation
 		// elementwise loop nest instead of calling spvArrayCopy*.
 		if ((lhs_needs_elements != rhs_needs_elements && copy_dims.size() > 1) ||
-		    lhs_phys_id != 0 || rhs_phys_id != 0 || lhs_is_vol || rhs_is_vol || needs_elem_layout_loop)
+		    lhs_phys_id != 0 || rhs_phys_id != 0 || lhs_is_vol || rhs_is_vol ||
+		    lhs_is_coh || rhs_is_coh || lhs_is_non_spvcopy_payload || rhs_is_non_spvcopy_payload ||
+		    bool_short_mismatch || needs_elem_layout_loop)
 		{
 			const bool clear_transpose_for_loop = lhs_is_vol || rhs_is_vol || needs_elem_layout_loop;
 			if (clear_transpose_for_loop && lhs_row_major)
@@ -16433,12 +16682,13 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				rhs = to_array_operand_expr(rhs_id);
 
 			begin_scope();
-			const auto *rhs_expr = maybe_get<SPIRExpression>(rhs_id);
-			uint32_t rhs_ptr_id = is_pointer(expression_type(rhs_id)) ? rhs_id : (rhs_expr ? uint32_t(rhs_expr->loaded_from_ptr) : 0u);
+			const auto *rhs_expr = rhs_expr_pre;
+			uint32_t rhs_ptr_id = rhs_ptr_id_pre;
 			string dst_aq = lhs_use_byte_ptr ? format_psb_address_space(lhs_id, false, lhs_is_vol) : string();
 			string src_aq = rhs_use_byte_ptr ? format_psb_address_space(rhs_ptr_id ? rhs_ptr_id : rhs_id, true, rhs_is_vol) : string();
 
 			string dst_base;
+			bool lhs_rewritten = false;
 			if (expr == nullptr && lhs_id && is_pointer(expression_type(lhs_id)) && should_dereference(lhs_id))
 			{
 				if (lhs_use_byte_ptr)
@@ -16452,16 +16702,16 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					          format_psb_native_c_array_ptr_type(lhs_id, expression_type(lhs_id), false), ">(",
 					          to_enclosed_expression(lhs_id), ");");
 					dst_base = "(*spvArrDst)";
+					lhs_rewritten = true;
 				}
 				else
 				{
 					statement("auto spvArrDst = ", to_enclosed_expression(lhs_id), ";");
-					dst_base = (lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+					dst_base = "(*spvArrDst)";
 				}
 			}
 			else
 			{
-				bool lhs_rewritten = false;
 				if ((lhs_unaligned_psb || lhs_use_byte_ptr) && expr == nullptr && lhs_id)
 					lhs_rewritten = rewrite_psb_unsafe_array_lvalue_to_native_c_array(lhs_id, lhs, false);
 				if (lhs_use_byte_ptr)
@@ -16472,14 +16722,41 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				else
 				{
 					statement("auto spvArrDst = ", address_of_expression(lhs), ";");
-					dst_base = (!lhs_rewritten && lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+					dst_base = "(*spvArrDst)";
 				}
 			}
 
 			string src_base;
+			bool rhs_rewritten = false;
+			bool rhs_bound_by_value = false;
+			const bool rhs_has_braces = (rhs.find('{') != string::npos);
 			const bool rhs_const_ident =
 			    (ir.ids[rhs_id].get_type() == TypeConstant || ir.ids[rhs_id].get_type() == TypeConstantOp) &&
-			    rhs.find('{') == string::npos && rhs.find('(') == string::npos;
+			    !rhs_has_braces && rhs.find('(') == string::npos;
+			auto emit_spv_arr_src_by_value = [&]() {
+				if (!rhs.empty() && rhs.front() == '{')
+				{
+					if (msl_options.force_native_arrays)
+					{
+						SPIRType elem_t = leaf_t;
+						elem_t.storage = StorageClassFunction;
+						statement("const ", type_to_glsl(elem_t), " spvArrSrc", type_to_array_glsl(value_type, 0),
+						          " = ", rhs, ";");
+					}
+					else
+					{
+						SPIRType val_t = value_type;
+						val_t.storage = StorageClassFunction;
+						statement("const ", type_to_glsl(val_t), " spvArrSrc = ", rhs, ";");
+					}
+				}
+				else
+				{
+					statement("auto spvArrSrc = ", rhs, ";");
+				}
+				src_base = "spvArrSrc";
+				rhs_bound_by_value = true;
+			};
 			if (is_pointer(expression_type(rhs_id)) && should_dereference(rhs_id))
 			{
 				if (rhs_use_byte_ptr)
@@ -16493,17 +16770,19 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					          format_psb_native_c_array_ptr_type(rhs_id, expression_type(rhs_id), true), ">(",
 					          to_enclosed_expression(rhs_id), ");");
 					src_base = "(*spvArrSrc)";
+					rhs_rewritten = true;
 				}
 				else
 				{
 					statement("auto spvArrSrc = ", to_enclosed_expression(rhs_id), ";");
-					src_base = (rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+					src_base = "(*spvArrSrc)";
 				}
 			}
-			else if (ir.ids[rhs_id].get_type() == TypeVariable ||
-			         ir.ids[rhs_id].get_type() == TypeAccessChain ||
-			         (rhs_expr && (rhs_expr->access_chain || rhs_expr->loaded_from_ptr != 0)) ||
-			         rhs_const_ident)
+			else if (!rhs_has_braces &&
+			         (ir.ids[rhs_id].get_type() == TypeVariable ||
+			          ir.ids[rhs_id].get_type() == TypeAccessChain ||
+			          (rhs_expr && (rhs_expr->access_chain || rhs_expr->loaded_from_ptr != 0)) ||
+			          rhs_const_ident))
 			{
 				if (rhs_use_byte_ptr)
 				{
@@ -16519,20 +16798,36 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					          format_psb_native_c_array_ptr_type(rhs_ptr_id, expression_type(rhs_ptr_id), true), ">(",
 					          address_of_expression(rhs), ");");
 					src_base = "(*spvArrSrc)";
+					rhs_rewritten = true;
 				}
 				else
 				{
-					bool rhs_rewritten = false;
 					if (rhs_unaligned_psb && rhs_ptr_id)
 						rhs_rewritten = rewrite_psb_unsafe_array_lvalue_to_native_c_array(rhs_ptr_id, rhs, true);
 					statement("auto spvArrSrc = ", address_of_expression(rhs), ";");
-					src_base = (!rhs_rewritten && rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+					src_base = "(*spvArrSrc)";
+				}
+			}
+			else if (rhs_has_braces && !rhs_is_psb && !rhs_use_byte_ptr && !rhs_unaligned_psb &&
+			         rhs_ptr_id != 0 && is_pointer(expression_type(rhs_ptr_id)) &&
+			         expression_is_lvalue(rhs_ptr_id))
+			{
+				string ptr_operand = should_dereference(rhs_ptr_id) ? to_enclosed_expression(rhs_ptr_id)
+				                                                    : to_array_operand_expr(rhs_ptr_id);
+				if (ptr_operand.find('{') == string::npos)
+				{
+					statement("auto spvArrSrc = ",
+					          should_dereference(rhs_ptr_id) ? ptr_operand : address_of_expression(ptr_operand), ";");
+					src_base = "(*spvArrSrc)";
+				}
+				else
+				{
+					emit_spv_arr_src_by_value();
 				}
 			}
 			else
 			{
-				statement("auto spvArrSrc = ", rhs, ";");
-				src_base = (rhs_is_vol && rhs_needs_elements) ? "(spvArrSrc.elements)" : "spvArrSrc";
+				emit_spv_arr_src_by_value();
 			}
 
 			if (clear_transpose_for_loop && lhs_row_major)
@@ -16540,12 +16835,20 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			if (clear_transpose_for_loop && rhs_row_major)
 				rhs_expr_node->need_transpose = true;
 
-			string idx_suffix;
+			const bool lhs_use_dot_elements =
+			    !lhs_rewritten && !lhs_unaligned_psb && lhs_needs_elements &&
+			    (lhs_is_vol || lhs_is_coh);
+			const bool rhs_use_dot_elements =
+			    !rhs_bound_by_value && !rhs_rewritten && !rhs_unaligned_psb && rhs_needs_elements &&
+			    (rhs_is_vol || rhs_is_coh);
+			string lhs_idx_suffix;
+			string rhs_idx_suffix;
 			for (size_t di = 0; di < copy_dims.size(); di++)
 			{
 				string iv = join("spvCopyIdx", di);
 				statement("for (uint ", iv, " = 0u; ", iv, " < uint(", copy_dims[di], "); ", iv, "++)");
-				idx_suffix += join("[", iv, "]");
+				lhs_idx_suffix += lhs_use_dot_elements ? join(".elements[", iv, "]") : join("[", iv, "]");
+				rhs_idx_suffix += rhs_use_dot_elements ? join(".elements[", iv, "]") : join("[", iv, "]");
 			}
 
 			bool loop_body_scoped = false;
@@ -16677,6 +16980,17 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				return 0u;
 			};
 
+			auto resolve_lhs_store_aq = [&](const SPIRType &elem_t, bool force_vol) -> string {
+				if (lhs_is_psb)
+					return format_psb_address_space(lhs_id, false, force_vol);
+				if (const char *qa = resolve_volatile_addr_qual(lhs_id, elem_t, force_vol, /*for_store=*/true))
+					return string(qa);
+				if (lhs_storage == StorageClassWorkgroup)
+					return force_vol ? "volatile threadgroup" : "threadgroup";
+				return force_vol ? "volatile device" : "device";
+			};
+			const bool rhs_bool_as_short = !rhs_bound_by_value && rhs_bool_as_short_pre;
+
 			if ((!array_of_ptrs || (lhs_phys_id == 0 && rhs_phys_id == 0)) &&
 			    (rhs_use_byte_ptr || lhs_use_byte_ptr))
 			{
@@ -16694,10 +17008,10 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 
 				string dst_elem = lhs_use_byte_ptr
 				                      ? join("spvArrDstBytes + ", build_psb_byte_off_expr(lhs_val_type_id, lhs_packed, lhs_row_major))
-				                      : join(dst_base, idx_suffix);
+				                      : join(dst_base, lhs_idx_suffix);
 				string src_elem = rhs_use_byte_ptr
 				                      ? join("spvArrSrcBytes + ", build_psb_byte_off_expr(rhs_val_type_id, rhs_packed, rhs_row_major))
-				                      : join(src_base, idx_suffix);
+				                      : join(src_base, rhs_idx_suffix);
 
 				if (rhs_use_byte_ptr && lhs_use_byte_ptr)
 				{
@@ -16714,7 +17028,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				else if (rhs_use_byte_ptr)
 				{
 					if (lhs_id != 0 && !lhs_is_thread_storage &&
-					    (lhs_is_vol || lhs_packed || lhs_elem_phys_id != 0 || lhs_pad_stride != 0 ||
+					    (lhs_is_vol || lhs_needs_coh_cast || lhs_packed || lhs_elem_phys_id != 0 || lhs_pad_stride != 0 ||
 					     (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4)))
 					{
 						string tmp_var = "spvArrElemTmp";
@@ -16725,16 +17039,14 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 						                             rhs_mat_stride, rhs_eff_align, true, false, 0u);
 						if (lhs_pad_stride != 0)
 							dst_elem = join("(", dst_elem, ").data");
-						if (lhs_is_vol || (lhs_packed && leaf_t.vecsize > 1) || lhs_elem_phys_id != 0 ||
+						if (lhs_is_vol || lhs_needs_coh_cast || (lhs_packed && leaf_t.vecsize > 1) || lhs_elem_phys_id != 0 ||
 						    (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4))
 						{
-							const char *lhs_aq =
-							    (lhs_storage == StorageClassWorkgroup)
-							        ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
-							        : (lhs_is_vol ? "volatile device" : "device");
+							string lhs_aq = resolve_lhs_store_aq(leaf_t, lhs_is_vol);
 							emit_volatile_store_statements(dst_elem, tmp_var, leaf_t, lhs_leaf_phys_ptr,
-							                               lhs_packed, lhs_row_major, lhs_aq,
-							                               !lhs_needs_elements, true, 0u, 0u, false);
+							                               lhs_packed, lhs_row_major, lhs_aq.c_str(),
+							                               !lhs_needs_elements, true, 0u, 0u, false, 0u,
+							                               lhs_bool_as_short);
 						}
 						else
 							statement(dst_elem, " = ", tmp_var, ";");
@@ -16752,14 +17064,16 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				{
 					if (rhs_pad_stride != 0)
 						src_elem = join("(", src_elem, ").data");
-					if (rhs_is_vol || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major)
+					if (rhs_is_vol || rhs_needs_coh_cast || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major ||
+					    (rhs_bool_as_short && !leaf_t.pointer && leaf_t.basetype == SPIRType::Boolean))
 					{
-						const char *raq = resolve_volatile_addr_qual(rhs_id, leaf_t, rhs_is_vol);
+						const char *raq = resolve_volatile_addr_qual(rhs_src_id, leaf_t, rhs_is_vol);
 						bool mat_ok = true;
 						string mat = materialize_volatile_value_expr(
 						    src_elem, leaf_t, rhs_leaf_phys_ptr, rhs_packed, rhs_row_major,
 						    has_decoration(rhs_id, DecorationRelaxedPrecision), leaf_t.vecsize, raq, rhs_is_vol,
-						    !rhs_needs_elements, !lhs_needs_elements, 0u, 0u, false, mat_ok);
+						    !rhs_needs_elements, !lhs_needs_elements, 0u, 0u, false, mat_ok, 0u,
+						    rhs_bool_as_short);
 						if (mat_ok)
 							src_elem = std::move(mat);
 					}
@@ -16774,8 +17088,8 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				return true;
 			}
 
-			string dst_elem = join(dst_base, idx_suffix);
-			string src_elem = join(src_base, idx_suffix);
+			string dst_elem = join(dst_base, lhs_idx_suffix);
+			string src_elem = join(src_base, rhs_idx_suffix);
 			if (lhs_phys_id != 0 || rhs_phys_id != 0)
 			{
 				const SPIRType *elem_ptr_type = &value_type;
@@ -16788,7 +17102,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					{
 						if (rhs_is_vol)
 						{
-							const char *raq = resolve_volatile_addr_qual(rhs_id, *elem_ptr_type, true);
+							const char *raq = resolve_volatile_addr_qual(rhs_src_id, *elem_ptr_type, true);
 							src_elem = join("(*reinterpret_cast<", raq ? raq : "const volatile device",
 							                " ulong*>(&(", src_elem, ")))");
 						}
@@ -16803,14 +17117,20 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					if (lp.vecsize > 1)
 					{
 						if (lhs_is_vol)
-							dst_elem = join("(*reinterpret_cast<volatile device ulong*>(&(", dst_elem, ")))");
+						{
+							string lhs_aq = resolve_lhs_store_aq(*elem_ptr_type, true);
+							dst_elem = join("(*reinterpret_cast<", lhs_aq, " ulong*>(&(", dst_elem, ")))");
+						}
 						else
 							dst_elem += ".x";
 					}
 					src_elem = join("ulong(", src_elem, ")");
 				}
 			}
-			else if (!array_of_ptrs && (lhs_is_vol || rhs_is_vol || needs_elem_layout_loop))
+			else if (!array_of_ptrs && (lhs_is_vol || rhs_is_vol || lhs_needs_coh_cast || rhs_needs_coh_cast ||
+			                            needs_elem_layout_loop ||
+			                            (!leaf_t.pointer && leaf_t.basetype == SPIRType::Boolean &&
+			                             lhs_bool_as_short != rhs_bool_as_short)))
 			{
 				if (rhs_pad_stride != 0)
 					src_elem = join("(", src_elem, ").data");
@@ -16824,8 +17144,9 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 						string scalar_glsl = type_to_glsl(scalar_t);
 						string vp = join("spvVArrSrc_", rhs_id);
 						add_variable(local_variable_names, block_names, vp);
-						statement("const volatile device ", scalar_glsl, "* ", vp,
-						          " = reinterpret_cast<const volatile device ", scalar_glsl, "*>(&(", src_elem, "));");
+						string raq = format_psb_address_space(rhs_ptr_id ? rhs_ptr_id : rhs_id, true, true);
+						statement(raq, " ", scalar_glsl, "* ", vp,
+						          " = reinterpret_cast<", raq, " ", scalar_glsl, "*>(&(", src_elem, "));");
 						string vvec = join(type_to_glsl(leaf_t), "(");
 						for (uint32_t c = 0; c < leaf_t.vecsize; c++)
 						{
@@ -16838,23 +17159,27 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					}
 					else
 					{
-						src_elem = join(type_to_glsl(leaf_t), "(*reinterpret_cast<const device packed_",
+						string raq = format_psb_address_space(rhs_ptr_id ? rhs_ptr_id : rhs_id, true, false);
+						src_elem = join(type_to_glsl(leaf_t), "(*reinterpret_cast<", raq, " packed_",
 						                type_to_glsl(leaf_t), "*>(&(", src_elem, ")))");
 					}
 				}
-				else if (rhs_is_vol || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major)
+				else if (rhs_is_vol || rhs_needs_coh_cast || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major ||
+				         (rhs_bool_as_short && !leaf_t.pointer && leaf_t.basetype == SPIRType::Boolean))
 				{
-					const char *raq = resolve_volatile_addr_qual(rhs_id, leaf_t, rhs_is_vol);
+					const char *raq = resolve_volatile_addr_qual(rhs_src_id, leaf_t, rhs_is_vol);
 					bool mat_ok = true;
 					string mat = materialize_volatile_value_expr(
 					    src_elem, leaf_t, rhs_leaf_phys_ptr, rhs_packed, rhs_row_major,
 					    has_decoration(rhs_id, DecorationRelaxedPrecision), leaf_t.vecsize, raq, rhs_is_vol,
-					    !rhs_needs_elements, !lhs_needs_elements, 0u, 0u, false, mat_ok);
+					    !rhs_needs_elements, !lhs_needs_elements, 0u, 0u, false, mat_ok, 0u,
+					    rhs_bool_as_short);
 					if (mat_ok)
 						src_elem = std::move(mat);
 				}
 
-				if (lhs_id != 0 && (!lhs_is_array_template || lhs_unaligned_psb))
+				if (lhs_id != 0 && (!lhs_is_array_template || lhs_unaligned_psb ||
+				                    (!lhs_is_thread_storage && (lhs_is_vol || lhs_needs_coh_cast))))
 				{
 					if (lhs_pad_stride != 0)
 						dst_elem = join("(", dst_elem, ").data");
@@ -16869,8 +17194,9 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 							string rv = join("spvVArrVal_", rhs_id);
 							add_variable(local_variable_names, block_names, vp);
 							add_variable(local_variable_names, block_names, rv);
-							statement("volatile device ", scalar_glsl, "* ", vp,
-							          " = reinterpret_cast<volatile device ", scalar_glsl, "*>(&(", dst_elem, "));");
+							string waq = format_psb_address_space(lhs_id, false, true);
+							statement(waq, " ", scalar_glsl, "* ", vp,
+							          " = reinterpret_cast<", waq, " ", scalar_glsl, "*>(&(", dst_elem, "));");
 							statement("const ", type_to_glsl(leaf_t), " ", rv, " = ", type_to_glsl(leaf_t), "(",
 							          src_elem, ");");
 							for (uint32_t c = 0; c < leaf_t.vecsize; c++)
@@ -16880,22 +17206,23 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 							end_scope();
 							return true;
 						}
-						dst_elem = join("(*reinterpret_cast<device packed_", type_to_glsl(leaf_t), "*>(&(", dst_elem,
+						string waq = format_psb_address_space(lhs_id, false, false);
+						dst_elem = join("(*reinterpret_cast<", waq, " packed_", type_to_glsl(leaf_t), "*>(&(", dst_elem,
 						                ")))");
 						src_elem = join("packed_", type_to_glsl(leaf_t), "(", src_elem, ")");
 					}
-					else if (lhs_is_vol || (lhs_packed && leaf_t.vecsize > 1) ||
+					else if (lhs_is_vol || lhs_needs_coh_cast || (lhs_packed && leaf_t.vecsize > 1) ||
 					         (is_matrix(leaf_t) && (lhs_elem_phys_id != 0 || lhs_row_major)))
 					{
-						const char *lhs_aq = (lhs_storage == StorageClassWorkgroup)
-						                         ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
-						                         : (lhs_is_vol ? "volatile device" : "device");
+						string lhs_aq = resolve_lhs_store_aq(leaf_t, lhs_is_vol);
 						begin_scope();
-						statement("const ", type_to_glsl(leaf_t), " spvVolSrc = ", src_elem, ";");
+						SPIRType sv_leaf_t = leaf_t;
+						sv_leaf_t.storage = StorageClassFunction;
+						statement("const ", type_to_glsl(sv_leaf_t), " spvVolSrc = ", src_elem, ";");
 						emit_volatile_store_statements(dst_elem, "spvVolSrc", leaf_t, lhs_leaf_phys_ptr,
-						                               lhs_packed, lhs_row_major, lhs_aq,
+						                               lhs_packed, lhs_row_major, lhs_aq.c_str(),
 						                               !lhs_needs_elements, !lhs_needs_elements,
-						                               0u, 0u, false);
+						                               0u, 0u, false, 0u, lhs_bool_as_short);
 						end_scope();
 						if (loop_body_scoped)
 							end_scope();
@@ -16912,7 +17239,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					{
 						string wmsl = type_to_glsl(leaf_t);
 						string pfx = (leaf_t.vecsize == 3) ? "packed_" : "";
-						const char *waq = lhs_is_vol ? "volatile device" : "device";
+						string waq = resolve_lhs_store_aq(leaf_t, lhs_is_vol);
 						dst_elem = join("(*reinterpret_cast<", waq, " ", pfx, wmsl, "*>(&(", dst_elem, ")))");
 					}
 					else if (lhs_packed && lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > leaf_t.vecsize &&
@@ -16921,15 +17248,20 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					{
 						string wmsl = type_to_glsl(leaf_t);
 						string pfx = (leaf_t.vecsize > 1) ? "packed_" : "";
-						const char *waq = (lhs_storage == StorageClassWorkgroup)
-						                      ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
-						                      : (lhs_is_vol ? "volatile device" : "device");
+						string waq = resolve_lhs_store_aq(leaf_t, lhs_is_vol);
 						dst_elem = join("(*reinterpret_cast<", waq, " ", pfx, wmsl, "*>(&(", dst_elem, ")))");
 						if (leaf_t.vecsize > 1)
 							src_elem = join(pfx, wmsl, "(", src_elem, ")");
 					}
 					if (lhs_row_major && is_matrix(leaf_t) && !lhs_packed && lhs_elem_phys_id == 0)
 						src_elem = join("transpose(", src_elem, ")");
+				}
+				if (lhs_bool_as_short && !leaf_t.pointer && leaf_t.basetype == SPIRType::Boolean)
+				{
+					SPIRType short_t = leaf_t;
+					short_t.basetype = SPIRType::Short;
+					short_t.width = 16;
+					src_elem = join(type_to_glsl(short_t), "(", src_elem, ")");
 				}
 			}
 			statement(loop_body_scoped ? "" : "\t", dst_elem, " = ", src_elem, ";");
@@ -17883,7 +18215,7 @@ void CompilerMSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop, 
 		auto *ptr = maybe_get<SPIRExpression>(args[1]);
 		auto &type = expression_type(args[1]);
 
-		bool is_thread_storage = storage_class_array_is_thread(type.storage);
+		bool is_thread_storage = storage_class_array_is_thread(type.storage, is_intersection_function_stage());
 		if (type.storage == StorageClassOutput && capture_output_to_buffer)
 			is_thread_storage = false;
 
@@ -19512,6 +19844,37 @@ void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
 		rt_mutable_load_dependees.push_back(id);
 }
 
+bool CompilerMSL::is_aliased_binding_buffer_var(uint32_t var_id) const
+{
+	if (!aliased_binding_buffers_computed)
+	{
+		aliased_binding_buffers_computed = true;
+		aliased_binding_buffer_vars.clear();
+		std::unordered_map<uint64_t, uint32_t> first_by_sb;
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, const SPIRVariable &var) {
+			if (var.parameter)
+				return;
+			if (var.storage != StorageClassStorageBuffer && var.storage != StorageClassUniform)
+				return;
+			if (!active_interface_variables.empty() && !active_interface_variables.count(id))
+				return;
+			if (!has_decoration(id, DecorationDescriptorSet) || !has_decoration(id, DecorationBinding))
+				return;
+			uint64_t key = (uint64_t(get_decoration(id, DecorationDescriptorSet)) << 32) |
+			               uint64_t(get_decoration(id, DecorationBinding));
+			auto it = first_by_sb.find(key);
+			if (it == end(first_by_sb))
+				first_by_sb.emplace(key, id);
+			else
+			{
+				aliased_binding_buffer_vars.insert(it->second);
+				aliased_binding_buffer_vars.insert(id);
+			}
+		});
+	}
+	return aliased_binding_buffer_vars.count(var_id) != 0;
+}
+
 bool CompilerMSL::try_emit_unaligned_raw_psb_load(const Instruction &instruction)
 {
 	if (static_cast<Op>(instruction.op) != OpLoad || instruction.length < 5)
@@ -20105,7 +20468,8 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
                                                     const char *addr_qual, bool is_volatile_load,
                                                     bool rhs_builtin_arr, bool lhs_builtin_arr,
                                                     uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
-                                                    bool in_phys_struct, bool &vol_mat_ok, uint32_t depth)
+                                                    bool in_phys_struct, bool &vol_mat_ok, uint32_t depth,
+                                                    bool rhs_bool_as_short)
 {
 	if (depth > 8)
 	{
@@ -20113,6 +20477,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		return {};
 	}
 	const SPIRType &bt = m_phys_t ? *m_phys_t : t;
+	const bool is_qual_load = is_volatile_load || (addr_qual && strstr(addr_qual, "coherent") != nullptr);
 	auto cast_val = [&](const SPIRType &vt, const string &expr) -> string {
 		if (is_pointer(vt))
 			return join("((", type_to_glsl(vt), ")(", expr, "))");
@@ -20156,7 +20521,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			    is_volatile_load, rhs_builtin_arr, lhs_builtin_arr,
 			    elem_t.array.empty() ? 0u : rhs_pad_stride,
 			    elem_t.array.empty() ? 0u : lhs_pad_stride,
-			    in_phys_struct, vol_mat_ok, depth + 1);
+			    in_phys_struct, vol_mat_ok, depth + 1, rhs_bool_as_short);
 			if (!vol_mat_ok)
 				return {};
 			if (elem_t.array.empty() && lhs_pad_stride != 0)
@@ -20173,6 +20538,13 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		{
 			vol_mat_ok = false;
 			return {};
+		}
+		if (in_phys_struct && t.basetype == SPIRType::Boolean)
+		{
+			SPIRType short_arr_t = t;
+			short_arr_t.basetype = SPIRType::Short;
+			short_arr_t.width = 16;
+			return join(type_to_glsl(short_arr_t), "{ ", merge(elems, ", "), " }");
 		}
 		return join(type_to_glsl(t), "{ ", merge(elems, ", "), " }");
 	}
@@ -20232,7 +20604,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			{
 				const char *base_t = bt.width == 16 ? "half" : "float";
 				string packed_col_t = join("packed_", base_t, bt_phys_rows);
-				if (is_volatile_load)
+				if (is_qual_load)
 				{
 					SPIRType st = bt;
 					st.columns = 1;
@@ -20282,7 +20654,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			decl_mat_t.array_size_literal.clear();
 			for (uint32_t c = 0; c < bt_phys_cols; c++)
 			{
-				string clv = volatile_mat_col_lval_expr(lval, bt, bt_phys_rows, c, addr_qual, is_volatile_load, false);
+				string clv = volatile_mat_col_lval_expr(lval, bt, bt_phys_rows, c, addr_qual, is_qual_load, false);
 				cols.push_back(join(type_to_glsl(decl_col_t), "(", clv, ")"));
 			}
 			return join(type_to_glsl(decl_mat_t), "(", merge(cols, ", "), ")");
@@ -20294,6 +20666,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		SPIRType phys_mat_t = t;
 		phys_mat_t.vecsize = logical_phys_rows;
 		phys_mat_t.columns = logical_phys_cols;
+		phys_mat_t.storage = StorageClassFunction;
 		SmallVector<string> cols;
 		cols.reserve(logical_phys_cols);
 		for (uint32_t c = 0; c < logical_phys_cols; c++)
@@ -20304,14 +20677,14 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			}
 			else
 			{
-				string clv = volatile_mat_col_lval_expr(lval, bt, bt_phys_rows, c, addr_qual, is_volatile_load, m_packed);
+				string clv = volatile_mat_col_lval_expr(lval, bt, bt_phys_rows, c, addr_qual, is_qual_load, m_packed);
 				if (!m_packed && m_phys_t && bt_phys_rows > logical_phys_rows && bt_phys_rows <= 4 &&
 				    (t.basetype == SPIRType::Float || t.basetype == SPIRType::Half))
-					cols.push_back(narrow_lval_vec_expr(clv, phys_col_t, addr_qual, is_volatile_load));
+					cols.push_back(narrow_lval_vec_expr(clv, phys_col_t, addr_qual, is_qual_load));
 				else if (m_packed && m_phys_t && bt_phys_rows > logical_phys_rows && bt_phys_rows <= 4 &&
 				         (t.basetype == SPIRType::Float || t.basetype == SPIRType::Half))
 				{
-					if (is_volatile_load)
+					if (is_qual_load)
 					{
 						if (!addr_qual)
 						{
@@ -20334,7 +20707,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 						    join(type_to_glsl(full_col_t), "(", clv, ")", vector_swizzle(logical_phys_rows, 0)));
 					}
 				}
-				else if (m_packed && is_volatile_load && phys_col_t.vecsize > 1)
+				else if (m_packed && is_qual_load && phys_col_t.vecsize > 1)
 				{
 					SPIRType st = phys_col_t;
 					st.vecsize = 1;
@@ -20363,7 +20736,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 	{
 		if (m_packed && !is_pointer(bt) && !is_scalar(bt))
 		{
-			if (is_volatile_load)
+			if (is_qual_load)
 			{
 				if (!addr_qual)
 				{
@@ -20389,7 +20762,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			string orig_msl = type_to_glsl(t);
 			return join("spvPaddedStd140<", orig_msl, ">{ ", orig_msl, "((", lval, ").data) }");
 		}
-		if (is_volatile_load)
+		if (is_qual_load)
 		{
 			if (!addr_qual)
 			{
@@ -20398,13 +20771,17 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			}
 			if (is_pointer(bt))
 				return join("((", type_to_glsl(bt), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
-			if (bt.vecsize == 1)
+			if (bt.basetype == SPIRType::Boolean)
 			{
-				string sglsl = (bt.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(bt);
-				return join("(*reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", lval, ")))");
+				SPIRType short_t = bt;
+				short_t.basetype = SPIRType::Short;
+				short_t.width = 16;
+				return join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(short_t), "*>(&(", lval, ")))");
 			}
-			if (bt.vecsize == 3 && bt.basetype != SPIRType::Boolean && bt.width <= 32)
-				return narrow_lval_vec_expr(lval, bt, addr_qual, is_volatile_load);
+			if (bt.vecsize == 1)
+				return join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(bt), "*>(&(", lval, ")))");
+			if (bt.vecsize == 3 && bt.width <= 32)
+				return narrow_lval_vec_expr(lval, bt, addr_qual, is_qual_load);
 			return join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(bt), "*>(&(", lval, ")))");
 		}
 		return cast_val(bt, lval);
@@ -20424,12 +20801,12 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			vol_mat_ok = false;
 			return {};
 		}
-		v = narrow_lval_vec_expr(lval, t, addr_qual, is_volatile_load);
+		v = narrow_lval_vec_expr(lval, t, addr_qual, is_qual_load);
 	}
 	else if (m_packed && m_phys_t && bt.vecsize > t.vecsize && bt.vecsize <= 4 &&
 	         !is_pointer(t) && t.basetype != SPIRType::Boolean)
 	{
-		if (is_volatile_load)
+		if (is_qual_load)
 		{
 			if (!addr_qual)
 			{
@@ -20465,7 +20842,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			v = enclose_expression(join(type_to_glsl(full_vec_t), "(", lval, ")", vector_swizzle(t.vecsize, 0)));
 		}
 	}
-	else if (m_packed && is_volatile_load && t.vecsize > 1 && !is_pointer(t) && t.basetype != SPIRType::Boolean)
+	else if (m_packed && is_qual_load && t.vecsize > 1 && !is_pointer(t) && t.basetype != SPIRType::Boolean)
 	{
 		if (!addr_qual)
 		{
@@ -20485,7 +20862,19 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		}
 		v = join(vec_msl, "(", elems, ")");
 	}
-	else if (is_volatile_load && !is_pointer(t) && t.vecsize == 1)
+	else if (is_qual_load && rhs_bool_as_short && !is_pointer(t) && t.basetype == SPIRType::Boolean)
+	{
+		if (!addr_qual)
+		{
+			vol_mat_ok = false;
+			return {};
+		}
+		SPIRType short_t = t;
+		short_t.basetype = SPIRType::Short;
+		short_t.width = 16;
+		v = join(type_to_glsl(t), "(*reinterpret_cast<", addr_qual, " ", type_to_glsl(short_t), "*>(&(", lval, ")))");
+	}
+	else if (is_qual_load && !is_pointer(t) && t.vecsize == 1)
 	{
 		if (!addr_qual)
 		{
@@ -20494,7 +20883,19 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		}
 		v = join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(t), "*>(&(", lval, ")))");
 	}
-	else if (is_volatile_load && is_pointer(t))
+	else if (is_qual_load && !is_pointer(t) && t.vecsize > 1)
+	{
+		if (!addr_qual)
+		{
+			vol_mat_ok = false;
+			return {};
+		}
+		if (t.vecsize == 3 && t.basetype != SPIRType::Boolean && t.basetype != SPIRType::Double && t.width <= 32)
+			v = narrow_lval_vec_expr(lval, t, addr_qual, is_qual_load);
+		else
+			v = join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(t), "*>(&(", lval, ")))");
+	}
+	else if (is_qual_load && is_pointer(t))
 	{
 		if (!addr_qual)
 		{
@@ -22144,6 +22545,12 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 			return "volatile coherent device";
 		return "coherent device";
 	}
+	else if (decoration_flags_signal_coherent(flags) && strcmp(addr_space, "const device") == 0)
+	{
+		if (flags.get(DecorationVolatile))
+			return "const volatile coherent device";
+		return "const coherent device";
+	}
 	else if (decoration_flags_signal_volatile(flags) && strcmp(addr_space, "thread") != 0)
 		return join("volatile ", addr_space);
 	else
@@ -22297,6 +22704,22 @@ bool CompilerMSL::is_ray_tracing_stage() const
 	default:
 		return false;
 	}
+}
+
+// Any-hit/intersection stages become Metal intersection functions executed
+// during traversal: they take the fixed intersection-function parameter list
+// plus the ray_data traversal payload instead of the dispatch context.
+//
+// Unless the pipeline is in SOFTWARE TRAVERSAL, where these two stages
+// are ordinary [[visible]] dispatch-context functions called from an intersection_query
+// loop instead (see set_rt_software_traversal). This one predicate is deliberately the
+// whole switch: the prologue choice, the entry-point attribute, the payload address space
+// and the entry-point parameter list all key off it, so they move together and cannot
+// disagree about which shape a stage has.
+bool CompilerMSL::is_intersection_function_stage() const
+{
+	auto model = get_execution_model();
+	return model == ExecutionModelAnyHitKHR || model == ExecutionModelIntersectionKHR;
 }
 void CompilerMSL::entry_point_args_builtin(string &ep_args)
 {
@@ -25031,14 +25454,24 @@ bool CompilerMSL::access_chain_base_requires_coherent_device(uint32_t id) const
 std::string CompilerMSL::format_psb_address_space(uint32_t id, bool force_const, bool force_vol, bool force_coh) const
 {
 	const bool is_const = force_const || (id != 0 && access_chain_base_requires_const_device(id, StorageClassPhysicalStorageBuffer));
-	const bool is_vol = force_vol || (id != 0 && access_chain_base_requires_volatile_device(id));
-	const bool is_coh = !is_const && id != 0 && access_chain_base_requires_coherent_device(id);
+	const bool is_vol = force_vol || (!msl_options.supports_msl_version(3, 2) && force_coh) ||
+	                    (id != 0 && access_chain_base_requires_volatile_device(id));
+	const bool is_coh = msl_options.supports_msl_version(3, 2) &&
+	                    (force_coh || (id != 0 && access_chain_base_requires_coherent_device(id)));
+	if (is_const)
+	{
+		if (is_vol && is_coh)
+			return "const volatile coherent device";
+		if (is_vol)
+			return "const volatile device";
+		if (is_coh)
+			return "const coherent device";
+		return "const device";
+	}
 	if (is_vol && is_coh)
 		return "volatile coherent device";
 	if (is_vol)
-		return is_const ? "const volatile device" : "volatile device";
-	if (is_const)
-		return "const device";
+		return "volatile device";
 	if (is_coh)
 		return "coherent device";
 	return "device";
@@ -29074,6 +29507,8 @@ void CompilerMSL::cast_from_variable_load(uint32_t source_id, std::string &expr,
 	else
 		phys_type = &expr_type;
 
+	const auto &orig_src_type = expression_type(source_id);
+	const bool orig_is_wg_ptr = orig_src_type.pointer && orig_src_type.storage == StorageClassWorkgroup;
 	if (var)
 	{
 		source_id = var->self;
@@ -29082,7 +29517,7 @@ void CompilerMSL::cast_from_variable_load(uint32_t source_id, std::string &expr,
 
 	bool rewrite_boolean_load =
 	    expr_type.basetype == SPIRType::Boolean &&
-	    (var && (var->storage == StorageClassWorkgroup || var_type->basetype == SPIRType::Struct));
+	    (orig_is_wg_ptr || (var && (var->storage == StorageClassWorkgroup || var_type->basetype == SPIRType::Struct)));
 
 	// Type fixups for workgroup variables if they are booleans.
 	if (rewrite_boolean_load)
@@ -29096,10 +29531,11 @@ void CompilerMSL::cast_from_variable_load(uint32_t source_id, std::string &expr,
 	// Type fixups for workgroup variables if they are matrices.
 	// Don't do fixup for packed types; those are handled specially.
 	// FIXME: Maybe use a type like spvStorageMatrix for packed matrices?
-	if (!msl_options.supports_msl_version(3, 0) && var &&
-	    (var->storage == StorageClassWorkgroup ||
-	     (var_type->basetype == SPIRType::Struct &&
-	      has_extended_decoration(var_type->self, SPIRVCrossDecorationWorkgroupStruct) && !is_packed)) &&
+	if (!msl_options.supports_msl_version(3, 0) &&
+	    ((orig_is_wg_ptr && !is_packed) ||
+	     (var && (var->storage == StorageClassWorkgroup ||
+	              (var_type->basetype == SPIRType::Struct &&
+	               has_extended_decoration(var_type->self, SPIRVCrossDecorationWorkgroupStruct) && !is_packed)))) &&
 	    expr_type.columns > 1)
 	{
 		SPIRType matrix_type = *phys_type;
@@ -29221,6 +29657,8 @@ void CompilerMSL::cast_to_variable_store(uint32_t target_id, std::string &expr, 
 	else
 		phys_type = &expr_type;
 
+	const auto &orig_target_type = expression_type(target_id);
+	const bool orig_is_wg_ptr = orig_target_type.pointer && orig_target_type.storage == StorageClassWorkgroup;
 	if (var)
 	{
 		target_id = var->self;
@@ -29229,14 +29667,21 @@ void CompilerMSL::cast_to_variable_store(uint32_t target_id, std::string &expr, 
 
 	bool rewrite_boolean_store =
 		expr_type.basetype == SPIRType::Boolean &&
-		(var && (var->storage == StorageClassWorkgroup || var_type->basetype == SPIRType::Struct));
+		(orig_is_wg_ptr || (var && (var->storage == StorageClassWorkgroup || var_type->basetype == SPIRType::Struct)));
 
 	// Type fixups for workgroup variables or struct members if they are booleans.
 	if (rewrite_boolean_store)
 	{
 		if (is_array(expr_type))
 		{
-			expr = to_rerolled_array_expression(*var_type, expr, expr_type);
+			if (var_type)
+				expr = to_rerolled_array_expression(*var_type, expr, expr_type);
+			else
+			{
+				SPIRType short_parent(OpTypeStruct);
+				short_parent.basetype = SPIRType::Struct;
+				expr = to_rerolled_array_expression(short_parent, expr, expr_type);
+			}
 		}
 		else
 		{
@@ -29249,10 +29694,11 @@ void CompilerMSL::cast_to_variable_store(uint32_t target_id, std::string &expr, 
 	// Type fixups for workgroup variables if they are matrices.
 	// Don't do fixup for packed types; those are handled specially.
 	// FIXME: Maybe use a type like spvStorageMatrix for packed matrices?
-	if (!msl_options.supports_msl_version(3, 0) && var &&
-	    (var->storage == StorageClassWorkgroup ||
-	     (var_type->basetype == SPIRType::Struct &&
-	      has_extended_decoration(var_type->self, SPIRVCrossDecorationWorkgroupStruct) && !is_packed)) &&
+	if (!msl_options.supports_msl_version(3, 0) &&
+	    ((orig_is_wg_ptr && !is_packed) ||
+	     (var && (var->storage == StorageClassWorkgroup ||
+	              (var_type->basetype == SPIRType::Struct &&
+	               has_extended_decoration(var_type->self, SPIRVCrossDecorationWorkgroupStruct) && !is_packed)))) &&
 	    expr_type.columns > 1)
 	{
 		SPIRType matrix_type = *phys_type;

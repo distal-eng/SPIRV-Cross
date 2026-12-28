@@ -1471,7 +1471,7 @@ protected:
 	                                            bool rhs_builtin_arr, bool lhs_builtin_arr,
 	                                            uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
 	                                            bool in_phys_struct, bool &vol_mat_ok,
-	                                            uint32_t depth = 0);
+	                                            uint32_t depth = 0, bool rhs_bool_as_short = false);
 	void emit_volatile_store_statements(const std::string &dst_lval, const std::string &src_rval,
 	                                    const SPIRType &t, const SPIRType *m_phys_t,
 	                                    bool m_packed, bool m_tr,

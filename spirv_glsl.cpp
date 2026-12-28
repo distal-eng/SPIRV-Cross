@@ -10931,6 +10931,8 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 	bool is_packed = base_is_packed || has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
 	uint32_t physical_type = get_extended_decoration(base, SPIRVCrossDecorationPhysicalTypeID);
 	bool is_invariant = has_decoration(base, DecorationInvariant);
+	bool is_volatile = has_decoration(base, DecorationVolatile);
+	bool is_coherent = has_decoration(base, DecorationCoherent);
 	bool relaxed_precision = has_decoration(base, DecorationRelaxedPrecision);
 	bool pending_array_enclose = false;
 	bool dimension_flatten = false;
@@ -11286,6 +11288,10 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 
 			if (has_member_decoration(type->self, index, DecorationInvariant))
 				is_invariant = true;
+			if (has_member_decoration(type->self, index, DecorationVolatile))
+				is_volatile = true;
+			if (has_member_decoration(type->self, index, DecorationCoherent))
+				is_coherent = true;
 			if (has_member_decoration(type->self, index, DecorationRelaxedPrecision))
 				relaxed_precision = true;
 
@@ -11393,7 +11399,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 				// To work around this, we might have to cast the access chain reference to something which can,
 				// like a pointer to scalar, which we can then index into.
 				prepare_access_chain_for_scalar_access(expr, get<SPIRType>(type->parent_type), effective_storage,
-				                                       is_packed);
+				                                       is_packed, base, is_volatile, is_coherent);
 			}
 
 			if (is_literal)
@@ -11437,7 +11443,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			if (row_major_matrix_needs_conversion && !ignore_potential_sliced_writes)
 			{
 				if (prepare_access_chain_for_scalar_access(expr, get<SPIRType>(type->parent_type), effective_storage,
-				                                           is_packed))
+				                                           is_packed, base, is_volatile, is_coherent))
 				{
 					// We're in a pointer context now, so just remove any member dereference.
 					auto first_index = deferred_index.find_first_of('[');
@@ -11490,6 +11496,8 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		meta->need_transpose = row_major_matrix_needs_conversion;
 		meta->storage_is_packed = is_packed;
 		meta->storage_is_invariant = is_invariant;
+		meta->storage_is_volatile = is_volatile;
+		meta->storage_is_coherent = is_coherent;
 		meta->storage_physical_type = physical_type;
 		meta->relaxed_precision = relaxed_precision;
 		meta->access_meshlet_position_y = access_meshlet_position_y;
@@ -13248,6 +13256,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			set_extended_decoration(result_id, SPIRVCrossDecorationPhysicalTypeID, meta.storage_physical_type);
 		if (meta.storage_is_invariant)
 			set_decoration(result_id, DecorationInvariant);
+		if (meta.storage_is_volatile)
+			set_decoration(result_id, DecorationVolatile);
+		if (meta.storage_is_coherent)
+			set_decoration(result_id, DecorationCoherent);
 		if (meta.flattened_struct)
 			flattened_structs[result_id] = true;
 		if (meta.relaxed_precision && backend.requires_relaxed_precision_analysis)
