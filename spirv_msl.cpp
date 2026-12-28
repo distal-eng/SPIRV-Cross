@@ -1880,6 +1880,10 @@ string CompilerMSL::compile()
 			}
 		}
 	}
+
+	if (msl_options.subgroup_ballot_32bit && !ballot_vars_narrowed)
+		narrow_local_ballot_vars_pass();
+
 	replace_illegal_entry_point_names();
 	ir.fixup_reserved_names();
 	stage_io_leaf_paths.clear();
@@ -9217,6 +9221,28 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupBallot:
+			if (msl_options.subgroup_ballot_32bit)
+			{
+				statement("inline uint spvSubgroupBallot32(bool value)");
+				begin_scope();
+				if (msl_options.use_quadgroup_operation())
+					statement("return (uint)(quad_vote::vote_t)quad_ballot(value);");
+				else if (msl_options.is_ios())
+					statement("return (uint)(simd_vote::vote_t)simd_ballot(value);");
+				else
+				{
+					statement("simd_vote vote = simd_ballot(value);");
+					statement("return as_type<uint2>((simd_vote::vote_t)vote).x;");
+				}
+				end_scope();
+				statement("");
+				statement("inline uint4 spvSubgroupBallot(bool value)");
+				begin_scope();
+				statement("return uint4(spvSubgroupBallot32(value), 0, 0, 0);");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("inline uint4 spvSubgroupBallot(bool value)");
 			begin_scope();
 			if (msl_options.use_quadgroup_operation())
@@ -9246,10 +9272,34 @@ void CompilerMSL::emit_custom_functions()
 			begin_scope();
 			statement("return !!extract_bits(ballot[bit / 32], bit % 32, 1);");
 			end_scope();
+			if (msl_options.subgroup_ballot_32bit)
+			{
+				statement("");
+				statement("inline bool spvSubgroupBallotBitExtract(uint ballot, uint bit)");
+				begin_scope();
+				statement("return (bit < 32u) && (((ballot >> bit) & 1u) != 0u);");
+				end_scope();
+			}
 			statement("");
 			break;
 
 		case SPVFuncImplSubgroupBallotFindLSB:
+			if (msl_options.subgroup_ballot_32bit)
+			{
+				statement("inline uint spvSubgroupBallotFindLSB(uint ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("uint mask = extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupSize, 32u));");
+				statement("uint masked = ballot & mask;");
+				statement("return select(ctz(masked), uint(-1), masked == 0u);");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotFindLSB(uint4 ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("return spvSubgroupBallotFindLSB(ballot.x, gl_SubgroupSize);");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("inline uint spvSubgroupBallotFindLSB(uint4 ballot, uint gl_SubgroupSize)");
 			begin_scope();
 			if (msl_options.is_ios())
@@ -9269,6 +9319,22 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupBallotFindMSB:
+			if (msl_options.subgroup_ballot_32bit)
+			{
+				statement("inline uint spvSubgroupBallotFindMSB(uint ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("uint mask = extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupSize, 32u));");
+				statement("uint masked = ballot & mask;");
+				statement("return select(32u - (clz(masked) + 1u), uint(-1), masked == 0u);");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotFindMSB(uint4 ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("return spvSubgroupBallotFindMSB(ballot.x, gl_SubgroupSize);");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("inline uint spvSubgroupBallotFindMSB(uint4 ballot, uint gl_SubgroupSize)");
 			begin_scope();
 			if (msl_options.is_ios())
@@ -9289,6 +9355,40 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSubgroupBallotBitCount:
+			if (msl_options.subgroup_ballot_32bit)
+			{
+				statement("inline uint spvSubgroupBallotBitCount(uint ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("return popcount(ballot & extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupSize, 32u)));");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotBitCount(uint4 ballot, uint gl_SubgroupSize)");
+				begin_scope();
+				statement("return spvSubgroupBallotBitCount(ballot.x, gl_SubgroupSize);");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotInclusiveBitCount(uint ballot, uint gl_SubgroupInvocationID)");
+				begin_scope();
+				statement("return popcount(ballot & extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupInvocationID + 1u, 32u)));");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotInclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)");
+				begin_scope();
+				statement("return spvSubgroupBallotInclusiveBitCount(ballot.x, gl_SubgroupInvocationID);");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotExclusiveBitCount(uint ballot, uint gl_SubgroupInvocationID)");
+				begin_scope();
+				statement("return popcount(ballot & extract_bits(0xFFFFFFFFu, 0, min(gl_SubgroupInvocationID, 32u)));");
+				end_scope();
+				statement("");
+				statement("inline uint spvSubgroupBallotExclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)");
+				begin_scope();
+				statement("return spvSubgroupBallotExclusiveBitCount(ballot.x, gl_SubgroupInvocationID);");
+				end_scope();
+				statement("");
+				break;
+			}
 			statement("inline uint spvPopCount4(uint4 ballot)");
 			begin_scope();
 			statement("return popcount(ballot.x) + popcount(ballot.y) + popcount(ballot.z) + popcount(ballot.w);");
@@ -33786,6 +33886,655 @@ bool CompilerMSL::can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIR
 	return true;
 }
 
+void CompilerMSL::narrow_local_ballot_vars_pass()
+{
+	ballot_vars_narrowed = true;
+
+	struct CandidateVar
+	{
+		uint32_t var_id = 0;
+		StorageClass storage = StorageClassFunction;
+		bool is_array = false;
+		uint32_t array_len = 0;
+		bool alive = true;
+	};
+	enum PtrKind
+	{
+		PtrArray,
+		PtrElemVec,
+		PtrCompX
+	};
+	struct DerivedPtrInfo
+	{
+		uint32_t root_var_id;
+		PtrKind kind;
+	};
+	struct BallotValInfo
+	{
+		uint32_t source_var_id;
+		bool is_ballot_op;
+		bool alive;
+	};
+
+	auto is_uvec4_scalar_type = [](const SPIRType &t) {
+		return !t.pointer && t.basetype == SPIRType::UInt && t.width == 32 && t.vecsize == 4 && t.columns == 1 &&
+		       t.array.empty();
+	};
+	auto is_uvec4_array_of_len = [](const SPIRType &t, uint32_t expected_len) {
+		return !t.pointer && t.basetype == SPIRType::UInt && t.width == 32 && t.vecsize == 4 && t.columns == 1 &&
+		       t.array.size() == 1 && t.array_size_literal.size() == 1 && t.array_size_literal[0] &&
+		       t.array[0] == expected_len;
+	};
+	auto is_uint32_scalar_type = [](const SPIRType &t) {
+		return !t.pointer && t.basetype == SPIRType::UInt && t.width == 32 && t.vecsize == 1 && t.columns == 1 &&
+		       t.array.empty();
+	};
+
+	std::unordered_map<uint32_t, CandidateVar> candidate_vars;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, const SPIRVariable &var) {
+		if (var.storage != StorageClassFunction && var.storage != StorageClassPrivate)
+			return;
+		if (var.phi_variable || var.remapped_variable || var.initializer != 0)
+			return;
+		if (has_decoration(var_id, DecorationAliased) || has_decoration(var_id, DecorationBuiltIn))
+			return;
+		const auto *ptr_t = maybe_get<SPIRType>(var.basetype);
+		if (!ptr_t || ptr_t->forward_pointer || !ptr_t->pointer || ptr_t->pointer_depth != 1 ||
+		    ptr_t->storage != var.storage)
+			return;
+		const auto *val_t = maybe_get<SPIRType>(ptr_t->parent_type);
+		if (!val_t)
+			return;
+
+		CandidateVar cv;
+		cv.var_id = var_id;
+		cv.storage = var.storage;
+		if (is_uvec4_scalar_type(*val_t))
+		{
+			cv.is_array = false;
+		}
+		else if (!val_t->pointer && val_t->basetype == SPIRType::UInt && val_t->width == 32 && val_t->vecsize == 4 &&
+		         val_t->columns == 1 && val_t->array.size() == 1 && val_t->array_size_literal.size() == 1 &&
+		         val_t->array_size_literal[0] && val_t->array[0] > 0)
+		{
+			cv.is_array = true;
+			cv.array_len = val_t->array[0];
+		}
+		else
+			return;
+
+		candidate_vars[var_id] = cv;
+	});
+
+	// Parameters cannot be narrowed safely without mutating signatures.
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &func) {
+		for (const auto &arg : func.arguments)
+			candidate_vars.erase(arg.id);
+	});
+
+	std::unordered_map<uint32_t, DerivedPtrInfo> ptr_to_root;
+	std::unordered_map<uint32_t, BallotValInfo> val_infos;
+	std::unordered_set<uint32_t> comp_x_loads;
+	std::vector<uint32_t> ordered_vars;
+	ordered_vars.reserve(candidate_vars.size());
+	for (const auto &kv : candidate_vars)
+		ordered_vars.push_back(kv.first);
+	std::sort(begin(ordered_vars), end(ordered_vars));
+
+	auto find_root_ptr = [&](uint32_t ptr_id, uint32_t &out_var, PtrKind &out_kind) -> bool {
+		auto cv_it = candidate_vars.find(ptr_id);
+		if (cv_it != end(candidate_vars))
+		{
+			out_var = ptr_id;
+			out_kind = cv_it->second.is_array ? PtrArray : PtrElemVec;
+			return true;
+		}
+		auto dp_it = ptr_to_root.find(ptr_id);
+		if (dp_it != end(ptr_to_root))
+		{
+			out_var = dp_it->second.root_var_id;
+			out_kind = dp_it->second.kind;
+			return true;
+		}
+		return false;
+	};
+
+	auto is_all_zero_uvec4_const = [&](uint32_t id) -> bool {
+		const auto *c = maybe_get<SPIRConstant>(id);
+		if (!c || c->specialization)
+			return false;
+		const auto *ct = maybe_get<SPIRType>(c->constant_type);
+		if (!ct || !is_uvec4_scalar_type(*ct))
+			return false;
+		return c->constant_is_null();
+	};
+
+	auto is_const_zero_scalar_int = [&](uint32_t id) -> bool {
+		const auto *c = maybe_get<SPIRConstant>(id);
+		if (!c || c->specialization)
+			return false;
+		const auto *ct = maybe_get<SPIRType>(c->constant_type);
+		if (!ct || !ct->array.empty() || ct->vecsize != 1 || ct->columns != 1 ||
+		    (ct->basetype != SPIRType::Int && ct->basetype != SPIRType::UInt) || ct->width != 32)
+			return false;
+		return c->scalar() == 0;
+	};
+
+	// First discover all access chains and loads/ballot producers rooted at candidate variables (fixed point
+	// so chained identity/zero-index OpAccessChains and loads resolve regardless of block/instruction order).
+	bool disc_changed = true;
+	while (disc_changed)
+	{
+		disc_changed = false;
+		ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &func) {
+			for (uint32_t blk_id : func.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(blk_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (inst.length == 0)
+						continue;
+					const auto *ops = stream(inst);
+					auto op = static_cast<Op>(inst.op);
+					if ((op == OpGroupNonUniformBallot || op == OpSubgroupBallotKHR) && inst.length >= 3)
+					{
+						const auto *rt = maybe_get<SPIRType>(ops[0]);
+						if (rt && is_uvec4_scalar_type(*rt) && !val_infos.count(ops[1]))
+						{
+							val_infos[ops[1]] = BallotValInfo{ 0, true, true };
+							disc_changed = true;
+						}
+					}
+					else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 3)
+					{
+						uint32_t root_var = 0;
+						PtrKind base_kind = PtrElemVec;
+						if (!find_root_ptr(ops[2], root_var, base_kind))
+							continue;
+						auto &cv = candidate_vars[root_var];
+						if (!cv.alive)
+							continue;
+						const SPIRType *res_pt = maybe_get<SPIRType>(ops[0]);
+						if (!res_pt || !res_pt->pointer || res_pt->pointer_depth != 1 || res_pt->storage != cv.storage)
+						{
+							cv.alive = false;
+							disc_changed = true;
+							continue;
+						}
+						const SPIRType *pointee_t = maybe_get<SPIRType>(res_pt->parent_type);
+						if (!pointee_t)
+						{
+							cv.alive = false;
+							disc_changed = true;
+							continue;
+						}
+						PtrKind new_kind = PtrElemVec;
+						bool ok = false;
+						if (inst.length == 3)
+						{
+							if (base_kind == PtrArray)
+							{
+								ok = cv.is_array && is_uvec4_array_of_len(*pointee_t, cv.array_len);
+								new_kind = PtrArray;
+							}
+							else if (base_kind == PtrElemVec)
+							{
+								ok = is_uvec4_scalar_type(*pointee_t);
+								new_kind = PtrElemVec;
+							}
+							else if (base_kind == PtrCompX)
+							{
+								ok = is_uint32_scalar_type(*pointee_t);
+								new_kind = PtrCompX;
+							}
+						}
+						else if (inst.length == 4)
+						{
+							if (base_kind == PtrArray && is_uvec4_scalar_type(*pointee_t))
+							{
+								ok = true;
+								new_kind = PtrElemVec;
+							}
+							else if (base_kind == PtrElemVec && is_uint32_scalar_type(*pointee_t) &&
+							         is_const_zero_scalar_int(ops[3]))
+							{
+								ok = true;
+								new_kind = PtrCompX;
+							}
+						}
+						else if (inst.length == 5)
+						{
+							if (base_kind == PtrArray && is_uint32_scalar_type(*pointee_t) &&
+							    is_const_zero_scalar_int(ops[4]))
+							{
+								ok = true;
+								new_kind = PtrCompX;
+							}
+						}
+						if (!ok)
+						{
+							cv.alive = false;
+							disc_changed = true;
+							continue;
+						}
+						auto dp_it = ptr_to_root.find(ops[1]);
+						if (dp_it == end(ptr_to_root))
+						{
+							ptr_to_root[ops[1]] = DerivedPtrInfo{ root_var, new_kind };
+							disc_changed = true;
+						}
+						else if (dp_it->second.root_var_id != root_var || dp_it->second.kind != new_kind)
+						{
+							cv.alive = false;
+							candidate_vars[dp_it->second.root_var_id].alive = false;
+							disc_changed = true;
+						}
+					}
+					else if (op == OpLoad && inst.length >= 3)
+					{
+						uint32_t root_var = 0;
+						PtrKind pk = PtrElemVec;
+						if (!find_root_ptr(ops[2], root_var, pk))
+							continue;
+						auto &cv = candidate_vars[root_var];
+						if (!cv.alive)
+							continue;
+						if ((inst.length > 3 && (ops[3] & MemoryAccessVolatileMask)) || pk == PtrArray)
+						{
+							cv.alive = false;
+							disc_changed = true;
+							continue;
+						}
+						const auto *rt = maybe_get<SPIRType>(ops[0]);
+						if (pk == PtrCompX)
+						{
+							if (!rt || !is_uint32_scalar_type(*rt))
+							{
+								cv.alive = false;
+								disc_changed = true;
+							}
+							else if (comp_x_loads.insert(ops[1]).second)
+							{
+								disc_changed = true;
+							}
+						}
+						else
+						{
+							if (!rt || !is_uvec4_scalar_type(*rt))
+							{
+								cv.alive = false;
+								disc_changed = true;
+							}
+							else if (!val_infos.count(ops[1]))
+							{
+								val_infos[ops[1]] = BallotValInfo{ root_var, false, true };
+								disc_changed = true;
+							}
+						}
+					}
+				}
+			}
+		});
+	}
+
+	// Validate all uses across phis, terminators, and instructions to fixed point.
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		auto kill_var = [&](uint32_t vid) {
+			auto it = candidate_vars.find(vid);
+			if (it != end(candidate_vars) && it->second.alive)
+			{
+				it->second.alive = false;
+				changed = true;
+			}
+		};
+		auto kill_val = [&](uint32_t id) {
+			auto it = val_infos.find(id);
+			if (it != end(val_infos) && it->second.alive)
+			{
+				it->second.alive = false;
+				changed = true;
+				if (it->second.source_var_id != 0)
+					kill_var(it->second.source_var_id);
+			}
+		};
+		auto check_opaque_use = [&](uint32_t opnd) {
+			uint32_t rv = 0;
+			PtrKind pk = PtrElemVec;
+			if (find_root_ptr(opnd, rv, pk))
+				kill_var(rv);
+			if (val_infos.count(opnd))
+				kill_val(opnd);
+		};
+
+		ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &func) {
+			for (uint32_t blk_id : func.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(blk_id);
+				for (const auto &phi : blk.phi_variables)
+				{
+					check_opaque_use(phi.local_variable);
+					check_opaque_use(phi.function_variable);
+				}
+				if (blk.return_value)
+					check_opaque_use(blk.return_value);
+				if (blk.condition)
+					check_opaque_use(blk.condition);
+
+				for (const auto &inst : blk.ops)
+				{
+					if (inst.length == 0)
+						continue;
+					const auto *ops = stream(inst);
+					auto op = static_cast<Op>(inst.op);
+					if (op == OpAccessChain || op == OpInBoundsAccessChain)
+					{
+						if (inst.length < 3)
+						{
+							for (uint32_t k = 0; k < inst.length; ++k)
+								check_opaque_use(ops[k]);
+						}
+						else
+						{
+							uint32_t rv = 0;
+							PtrKind pk = PtrElemVec;
+							if (find_root_ptr(ops[2], rv, pk))
+							{
+								if (!ptr_to_root.count(ops[1]))
+									kill_var(rv);
+								for (uint32_t k = 3; k < inst.length; ++k)
+									check_opaque_use(ops[k]);
+							}
+							else
+							{
+								for (uint32_t k = 2; k < inst.length; ++k)
+									check_opaque_use(ops[k]);
+							}
+						}
+					}
+					else if (op == OpLoad && inst.length >= 3)
+					{
+						uint32_t rv = 0;
+						PtrKind pk = PtrElemVec;
+						if (find_root_ptr(ops[2], rv, pk))
+						{
+							if (!candidate_vars[rv].alive)
+								kill_val(ops[1]);
+						}
+						else
+							check_opaque_use(ops[2]);
+					}
+					else if (op == OpStore && inst.length >= 2)
+					{
+						uint32_t rv = 0;
+						PtrKind pk = PtrElemVec;
+						if (find_root_ptr(ops[0], rv, pk))
+						{
+							auto &cv = candidate_vars[rv];
+							if (!cv.alive)
+							{
+								check_opaque_use(ops[1]);
+								continue;
+							}
+							if (pk != PtrElemVec || (inst.length > 2 && (ops[2] & MemoryAccessVolatileMask)))
+							{
+								kill_var(rv);
+								check_opaque_use(ops[1]);
+								continue;
+							}
+							if (is_all_zero_uvec4_const(ops[1]))
+								continue;
+							auto vit = val_infos.find(ops[1]);
+							if (vit == end(val_infos) || !vit->second.alive ||
+							    (vit->second.source_var_id != 0 && !candidate_vars[vit->second.source_var_id].alive))
+							{
+								kill_var(rv);
+								check_opaque_use(ops[1]);
+							}
+						}
+						else
+						{
+							check_opaque_use(ops[0]);
+							check_opaque_use(ops[1]);
+						}
+					}
+					else if (op == OpCompositeExtract && inst.length >= 3)
+					{
+						if (val_infos.count(ops[2]))
+						{
+							const auto *rt = maybe_get<SPIRType>(ops[0]);
+							if (inst.length != 4 || ops[3] > 3u || !rt || !is_uint32_scalar_type(*rt))
+								kill_val(ops[2]);
+						}
+					}
+					else if ((op == OpGroupNonUniformInverseBallot || op == OpGroupNonUniformBallotFindLSB ||
+					          op == OpGroupNonUniformBallotFindMSB) &&
+					         inst.length >= 4)
+					{
+						check_opaque_use(ops[2]);
+						for (uint32_t k = 4; k < inst.length; ++k)
+							check_opaque_use(ops[k]);
+					}
+					else if (op == OpGroupNonUniformBallotBitExtract && inst.length >= 5)
+					{
+						check_opaque_use(ops[2]);
+						check_opaque_use(ops[4]);
+					}
+					else if (op == OpGroupNonUniformBallotBitCount && inst.length >= 5)
+					{
+						check_opaque_use(ops[2]);
+						if (ops[3] > GroupOperationExclusiveScan)
+							check_opaque_use(ops[4]);
+						for (uint32_t k = 5; k < inst.length; ++k)
+							check_opaque_use(ops[k]);
+					}
+					else if ((op == OpGroupNonUniformBallot || op == OpSubgroupBallotKHR) && inst.length >= 3)
+					{
+						for (uint32_t k = 2; k < inst.length; ++k)
+							check_opaque_use(ops[k]);
+					}
+					else
+					{
+						for (uint32_t k = 0; k < inst.length; ++k)
+							check_opaque_use(ops[k]);
+					}
+				}
+			}
+		});
+	}
+
+	std::unordered_set<uint32_t> alive_vars;
+	for (uint32_t vid : ordered_vars)
+	{
+		if (candidate_vars[vid].alive)
+			alive_vars.insert(vid);
+	}
+
+	// Determine which OpGroupNonUniformBallot ops exclusively feed narrowed storage/ops.
+	std::unordered_set<uint32_t> narrowed_ballot_ops;
+	for (const auto &kv : val_infos)
+	{
+		if (kv.second.is_ballot_op && kv.second.alive)
+			narrowed_ballot_ops.insert(kv.first);
+	}
+	// Ensure a ballot op is only rewritten if every store of it targets a surviving alive_var
+	// (an unreached/only-direct consumer ballot op isn't stored in any surviving var anyway, or it feeds extract/ballot ops directly).
+	bool have_narrowed_loads = false;
+	for (const auto &kv : val_infos)
+	{
+		if (!kv.second.is_ballot_op && alive_vars.count(kv.second.source_var_id))
+			have_narrowed_loads = true;
+	}
+	if (!have_narrowed_loads && narrowed_ballot_ops.empty())
+		return;
+
+	uint32_t base_id = ir.increase_bound_by(4);
+	uint32_t u32_type_id = base_id;
+	uint32_t ptr_func_u32_id = base_id + 1;
+	uint32_t ptr_priv_u32_id = base_id + 2;
+	uint32_t zero_u32_id = base_id + 3;
+
+	SPIRType u32_t{ OpTypeInt };
+	u32_t.basetype = SPIRType::UInt;
+	u32_t.width = 32;
+	u32_t.vecsize = 1;
+	u32_t.columns = 1;
+	set<SPIRType>(u32_type_id, u32_t);
+
+	SPIRType pf_u32 = u32_t;
+	pf_u32.op = OpTypePointer;
+	pf_u32.pointer = true;
+	pf_u32.pointer_depth = 1;
+	pf_u32.parent_type = u32_type_id;
+	pf_u32.storage = StorageClassFunction;
+	auto &pf_ref = set<SPIRType>(ptr_func_u32_id, pf_u32);
+	pf_ref.self = u32_type_id;
+
+	SPIRType pp_u32 = pf_u32;
+	pp_u32.storage = StorageClassPrivate;
+	auto &pp_ref = set<SPIRType>(ptr_priv_u32_id, pp_u32);
+	pp_ref.self = u32_type_id;
+
+	set<SPIRConstant>(zero_u32_id, u32_type_id, 0u, false);
+
+	std::unordered_map<uint64_t, uint32_t> arr_ptr_types;
+	auto get_arr_ptr_type = [&](StorageClass storage, uint32_t len) -> uint32_t {
+		uint64_t key = (uint64_t(storage) << 32) | uint64_t(len);
+		auto it = arr_ptr_types.find(key);
+		if (it != end(arr_ptr_types))
+			return it->second;
+		uint32_t ids = ir.increase_bound_by(2);
+		SPIRType arr_t = u32_t;
+		arr_t.op = OpTypeArray;
+		arr_t.parent_type = u32_type_id;
+		arr_t.array.push_back(len);
+		arr_t.array_size_literal.push_back(true);
+		set<SPIRType>(ids, arr_t);
+
+		SPIRType ptr_arr_t = arr_t;
+		ptr_arr_t.op = OpTypePointer;
+		ptr_arr_t.pointer = true;
+		ptr_arr_t.pointer_depth = 1;
+		ptr_arr_t.storage = storage;
+		ptr_arr_t.parent_type = ids;
+		auto &pa_ref = set<SPIRType>(ids + 1, ptr_arr_t);
+		pa_ref.self = ids;
+		arr_ptr_types[key] = ids + 1;
+		return ids + 1;
+	};
+
+	for (uint32_t vid : ordered_vars)
+	{
+		if (!alive_vars.count(vid))
+			continue;
+		const auto &cv = candidate_vars[vid];
+		auto &var = get<SPIRVariable>(vid);
+		var.basetype = cv.is_array ? get_arr_ptr_type(cv.storage, cv.array_len)
+		                           : (cv.storage == StorageClassPrivate ? ptr_priv_u32_id : ptr_func_u32_id);
+		if (!options.force_zero_initialized_variables && var.initializer == 0)
+		{
+			if (!cv.is_array)
+				var.initializer = zero_u32_id;
+			else
+			{
+				uint32_t null_arr_id = ir.increase_bound_by(1);
+				ir.make_constant_null(null_arr_id, get<SPIRType>(var.basetype).parent_type, false);
+				var.initializer = null_arr_id;
+			}
+		}
+	}
+
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
+		for (uint32_t blk_id : func.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			for (auto &inst : blk.ops)
+			{
+				if (inst.length == 0)
+					continue;
+				uint32_t *ops_mut = &ir.spirv[inst.offset];
+				auto op = static_cast<Op>(inst.op);
+				if ((op == OpGroupNonUniformBallot || op == OpSubgroupBallotKHR) && inst.length >= 3 &&
+				    narrowed_ballot_ops.count(ops_mut[1]))
+				{
+					ops_mut[0] = u32_type_id;
+				}
+				else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && inst.length >= 3)
+				{
+					uint32_t rv = 0;
+					PtrKind base_pk = PtrElemVec;
+					if (find_root_ptr(ops_mut[2], rv, base_pk) && alive_vars.count(rv))
+					{
+						const auto &cv = candidate_vars[rv];
+						uint32_t scalar_ptr = (cv.storage == StorageClassPrivate) ? ptr_priv_u32_id : ptr_func_u32_id;
+						auto it_self = ptr_to_root.find(ops_mut[1]);
+						if (it_self != end(ptr_to_root))
+						{
+							if (it_self->second.kind == PtrArray)
+							{
+								ops_mut[0] = get_arr_ptr_type(cv.storage, cv.array_len);
+							}
+							else if (it_self->second.kind == PtrElemVec)
+							{
+								ops_mut[0] = scalar_ptr;
+							}
+							else
+							{
+								// Drop the trailing `.x` constant-0 index so it aliases the scalar uint directly,
+								// keeping OpAccessChain opcode so extract_global_variables_from_function() sees
+								// Private globals referenced from non-entry helper functions.
+								if (base_pk != PtrCompX && inst.length >= 4)
+									inst.length--;
+								ops_mut[0] = scalar_ptr;
+							}
+						}
+					}
+				}
+				else if (op == OpLoad && inst.length >= 3)
+				{
+					uint32_t rv = 0;
+					PtrKind pk = PtrElemVec;
+					if (find_root_ptr(ops_mut[2], rv, pk) && alive_vars.count(rv) && pk == PtrElemVec)
+						ops_mut[0] = u32_type_id;
+				}
+				else if (op == OpStore && inst.length >= 2)
+				{
+					uint32_t rv = 0;
+					PtrKind pk = PtrElemVec;
+					if (find_root_ptr(ops_mut[0], rv, pk) && alive_vars.count(rv) && pk == PtrElemVec &&
+					    is_all_zero_uvec4_const(ops_mut[1]))
+						ops_mut[1] = zero_u32_id;
+				}
+				else if (op == OpCompositeExtract && inst.length == 4)
+				{
+					auto vit = val_infos.find(ops_mut[2]);
+					if (vit != end(val_infos) && vit->second.alive &&
+					    (vit->second.is_ballot_op ? narrowed_ballot_ops.count(ops_mut[2])
+					                              : alive_vars.count(vit->second.source_var_id)))
+					{
+						uint32_t c_idx = ops_mut[3];
+						if (c_idx == 0u)
+						{
+							inst.op = OpCopyObject;
+							inst.length = 3;
+						}
+						else
+						{
+							// Keep ops_mut[2] referenced via `& 0u` (constant-folded by Metal -O2) so narrowed
+							// ballot variables whose `.x` is never read do not trip -Werror,-Wunused-variable,
+							// without emitting a file-wide #pragma that would mask real unused-variable bugs.
+							inst.op = OpBitwiseAnd;
+							ops_mut[3] = zero_u32_id;
+						}
+					}
+				}
+			}
+		}
+	});
+}
+
 const SPIRVariable *CompilerMSL::maybe_get_backing_variable_const(uint32_t chain) const
 {
 	return const_cast<CompilerMSL *>(this)->maybe_get_backing_variable(chain);
@@ -35959,9 +36708,13 @@ bool CompilerMSL::stage_supports_subgroup_lane_builtin() const
 		return false; // NEVER RT [[visible]]/[[intersection]], plain Vertex, or TessellationEvaluation!
 	}
 }
+
 bool CompilerMSL::use_32bit_subgroup_active_mask() const
 {
-	return false;
+	return msl_options.use_quadgroup_operation() ||
+	       msl_options.is_ios() ||
+	       msl_options.subgroup_ballot_32bit ||
+	       (msl_options.fixed_subgroup_size > 0 && msl_options.fixed_subgroup_size <= 32);
 }
 
 bool CompilerMSL::use_uniform_shuffle_fast_path(uint32_t mask_or_delta_id) const
@@ -42496,8 +43249,13 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 
 	case OpGroupNonUniformBallot:
 	case OpSubgroupBallotKHR:
-		emit_unary_func_op(result_type, id, ops[op_idx], "spvSubgroupBallot");
+	{
+		const auto &res_type = get<SPIRType>(result_type);
+		emit_unary_func_op(result_type, id, ops[op_idx],
+		                   (msl_options.subgroup_ballot_32bit && res_type.vecsize == 1)
+		                       ? "spvSubgroupBallot32" : "spvSubgroupBallot");
 		break;
+	}
 
 	case OpGroupNonUniformInverseBallot:
 		emit_op(result_type, id,

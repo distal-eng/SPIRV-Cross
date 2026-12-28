@@ -714,6 +714,7 @@ struct CLIArguments
 	SmallVector<uint32_t> msl_device_argument_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_dynamic_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_inline_uniform_blocks;
+	bool msl_subgroup_ballot_32bit = false;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_inputs;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_outputs;
 	SmallVector<PLSArg> pls_in;
@@ -1351,6 +1352,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
 		msl_opts.default_point_size = args.msl_default_point_size;
+		msl_opts.subgroup_ballot_32bit = args.msl_subgroup_ballot_32bit;
 		msl_comp->set_msl_options(msl_opts);
 		for (auto &v : args.msl_discrete_descriptor_sets)
 			msl_comp->add_discrete_descriptor_set(v);
@@ -1829,6 +1831,7 @@ static int main_inner(int argc, char *argv[])
 		uint32_t binding = parser.next_uint();
 		args.msl_inline_uniform_blocks.push_back(make_pair(desc_set, binding));
 	});
+	cbs.add("--msl-subgroup-ballot-32bit", [&args](CLIParser &) { args.msl_subgroup_ballot_32bit = true; });
 	cbs.add("--msl-force-native-arrays", [&args](CLIParser &) { args.msl_force_native_arrays = true; });
 	cbs.add("--msl-disable-frag-depth-builtin", [&args](CLIParser &) { args.msl_enable_frag_depth_builtin = false; });
 	cbs.add("--msl-disable-frag-stencil-ref-builtin",

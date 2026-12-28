@@ -635,6 +635,9 @@ public:
 		bool use_fast_math_pragmas = false;
 
 
+		// Narrows SubgroupBallot masks/locals to 32-bit uint when max subgroup width <= 32.
+		bool subgroup_ballot_32bit = false;
+
 		// Apple Silicon AGX fixed-function clipper fails to discard primitives whose clip-space
 		// position carries w = ±inf (rasterizing exterior or center-directed rays instead of culling).
 		// When enabled, vertex, tessellation evaluation, and mesh entry points sanitize
@@ -2140,6 +2143,8 @@ protected:
 	bool type_has_volatile_or_coherent_member(const SPIRType &type, uint32_t depth = 0) const;
 	bool buffer_var_has_block_flag(const SPIRVariable &var, spv::Decoration flag) const;
 	bool can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIRType &lt, uint32_t depth) const;
+	bool ballot_vars_narrowed = false;
+	void narrow_local_ballot_vars_pass();
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
 	std::unordered_set<uint32_t> writable_psb_types;
