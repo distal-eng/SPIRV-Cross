@@ -1027,6 +1027,12 @@ public:
 		uint16_t constant_buffer_device_demote_min_descriptors = 0;
 		uint16_t constant_buffer_device_demote_min_loads = 0;
 		uint8_t constant_buffer_device_demote_min_ubos = 0;
+
+		// Emit hybrid [[function_constant]] pairs (spvSmpRecX_k, spvSmpRecY_k)
+		// guarded by is_function_constant_defined() for up to 8 scalar dynamic sampler-record bindings
+		// per stage (excluding ray-tracing/intersection stages), enabling zero-overhead specialization
+		// from one shared MTLLibrary while falling back cleanly to spvSamplerRecords[idx] when unset.
+		bool sampler_record_function_constants = false;
 		bool is_ios() const
 		{
 			return platform == iOS;
@@ -1452,6 +1458,23 @@ public:
 	bool emits_mesh_slab_dispatch() const { return uses_mesh_slab_dispatch(); }
 	bool needs_mesh_slab_spec_constant() const;
 	uint32_t get_mesh_slab_spec_constant_id() const { return mesh_slab_spec_id; }
+
+	// Reflection for hybrid [[function_constant]] sampler-record specialization.
+	struct MSLSamplerRecordFunctionConstant
+	{
+		uint32_t desc_set = 0;
+		uint32_t binding = 0;
+		uint32_t constant_id_x = 0;
+		uint32_t constant_id_y = 0;
+		bool used_for_reduction = false;
+		bool used_for_lod_bias = false;
+		bool used_for_query_lod = false;
+	};
+	const std::vector<MSLSamplerRecordFunctionConstant> &get_sampler_record_function_constants() const
+	{
+		return sampler_record_function_constants;
+	}
+
 	// Returns a mask of SPIR-V FP Fast Math Mode flags, that represents the set of flags that can be applied
 	// across all floating-point types. Each FPFastMathDefault execution mode operation identifies the flags
 	// for one floating-point type, and the value returned here is a bitwise-AND combination across all types.
@@ -2094,6 +2117,9 @@ protected:
 	// True when this MeshEXT compile emits the slab payload machinery
 	// (Options::mesh_slab_dispatch).
 	bool uses_mesh_slab_dispatch() const;
+	std::unordered_set<uint32_t> collect_occupied_function_constant_ids(
+	    const std::unordered_map<uint32_t, ConstantID> *emitted_spec_ids = nullptr,
+	    bool reserve_mesh_slab_default = true) const;
 	uint32_t choose_mesh_slab_function_constant_id(const std::unordered_map<uint32_t, ConstantID> &emitted_spec_ids) const;
 	void detect_task_payload_and_mesh_slab_usage();
 	void isolate_task_payload_shared_structs();
@@ -3340,6 +3366,8 @@ protected:
 	std::unordered_map<uint32_t, std::string> sampler_record_var_overrides;
 	std::unordered_map<uint32_t, std::string> sampler_const_array_record_names;
 	std::unordered_map<uint32_t, uint32_t> active_sampler_record_var_usage_flags;
+	std::vector<MSLSamplerRecordFunctionConstant> sampler_record_function_constants;
+	std::unordered_map<uint32_t, size_t> var_id_to_sampler_record_fc_index;
 	std::unordered_set<uint32_t> swizzle_pointer_temporaries;
 	std::unordered_set<std::string> swizzle_pointer_names;
 	bool uses_sampler_records() const
@@ -3353,6 +3381,7 @@ protected:
 		kSamplerRecordUsageQueryLod  = 1u << 2,
 	};
 	void analyze_sampler_record_usage();
+	void allocate_sampler_record_function_constants();
 	void finalize_sampler_record_alias_params();
 	uint32_t instruction_sampler_record_usage_flags(const Instruction &i, const SPIRType &imgtype) const;
 	bool instruction_uses_sampler_record(const Instruction &i, const SPIRType &imgtype) const;

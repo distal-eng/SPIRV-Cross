@@ -2809,9 +2809,15 @@ string CompilerMSL::compile()
 	if (msl_options.force_active_argument_buffer_resources)
 		activate_argument_buffer_resources();
 
+	// Descriptor sets which do not use argument buffers (or all sets when sampler_records_per_stage_buffer is enabled)
+	// read their sampler records from an implicit buffer.
+	// Whether one is needed depends on which samplers reach an operation lowered through spvSamplerRecords.
+	sampler_record_function_constants.clear();
+	var_id_to_sampler_record_fc_index.clear();
 	if (uses_sampler_records())
 	{
 		analyze_sampler_record_usage();
+		allocate_sampler_record_function_constants();
 		bool needs_sampler_records_buffer_def = false;
 		ir.for_each_typed_id<SPIRVariable>(
 		    [&](uint32_t self, SPIRVariable &var)
@@ -18245,6 +18251,21 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			emitted = true;
 		}
 	}
+
+	if (!sampler_record_function_constants.empty())
+	{
+		for (size_t k = 0; k < sampler_record_function_constants.size(); k++)
+		{
+			const auto &fc = sampler_record_function_constants[k];
+			statement("constant uint spvSmpRecX_", k, " [[function_constant(", fc.constant_id_x, ")]];");
+			statement("constant uint spvSmpRecY_", k, " [[function_constant(", fc.constant_id_y, ")]];");
+			statement("constant bool spvSmpRecHasConst_", k,
+			          " = is_function_constant_defined(spvSmpRecX_", k,
+			          ") && is_function_constant_defined(spvSmpRecY_", k, ");");
+		}
+		emitted = true;
+	}
+
 	if (emitted)
 		statement("");
 }
@@ -33796,6 +33817,103 @@ void CompilerMSL::analyze_sampler_record_usage()
 						fg_changed = true;
 			}
 		}
+	}
+}
+
+void CompilerMSL::allocate_sampler_record_function_constants()
+{
+	sampler_record_function_constants.clear();
+	var_id_to_sampler_record_fc_index.clear();
+
+	if (!msl_options.sampler_record_function_constants || !uses_sampler_records() ||
+	    is_ray_tracing_stage() || is_intersection_function_stage())
+		return;
+
+	static constexpr size_t kMaxSamplerRecordFCsPerStage = 8;
+
+	struct Candidate
+	{
+		uint32_t desc_set = 0;
+		uint32_t binding = 0;
+		uint32_t usage_flags = 0;
+		SmallVector<uint32_t> var_ids;
+	};
+	SmallVector<Candidate> candidates;
+
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t self, SPIRVariable &var) {
+		if (!is_dynamic_sampler_record_variable(var))
+			return;
+		if (find_constexpr_sampler(self) != nullptr)
+			return;
+		if (!get_variable_data_type(var).array.empty())
+			return;
+		auto u_itr = active_sampler_record_var_usage_flags.find(self);
+		if (u_itr == end(active_sampler_record_var_usage_flags) || u_itr->second == 0u)
+			return;
+
+		uint32_t desc_set = get_decoration(self, DecorationDescriptorSet);
+		uint32_t binding = get_decoration(self, DecorationBinding);
+		for (auto &c : candidates)
+		{
+			if (c.desc_set == desc_set && c.binding == binding)
+			{
+				c.usage_flags |= u_itr->second;
+				c.var_ids.push_back(self);
+				return;
+			}
+		}
+		Candidate c;
+		c.desc_set = desc_set;
+		c.binding = binding;
+		c.usage_flags = u_itr->second;
+		c.var_ids.push_back(self);
+		candidates.push_back(std::move(c));
+	});
+
+	if (candidates.empty())
+		return;
+
+	sort(begin(candidates), end(candidates), [](const Candidate &a, const Candidate &b) {
+		if (a.desc_set != b.desc_set)
+			return a.desc_set < b.desc_set;
+		return a.binding < b.binding;
+	});
+
+	auto occupied = collect_occupied_function_constant_ids(nullptr, /*reserve_mesh_slab_default=*/true);
+	int64_t next_cand = 65534;
+	auto alloc_id = [&](uint32_t &out_id) -> bool {
+		while (next_cand >= 0)
+		{
+			uint32_t cand = static_cast<uint32_t>(next_cand--);
+			if (occupied.insert(cand).second)
+			{
+				out_id = cand;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	for (const auto &c : candidates)
+	{
+		if (sampler_record_function_constants.size() >= kMaxSamplerRecordFCsPerStage)
+			break;
+		uint32_t id_x = 0, id_y = 0;
+		if (!alloc_id(id_x) || !alloc_id(id_y))
+			break;
+
+		size_t slot_idx = sampler_record_function_constants.size();
+		MSLSamplerRecordFunctionConstant fc;
+		fc.desc_set = c.desc_set;
+		fc.binding = c.binding;
+		fc.constant_id_x = id_x;
+		fc.constant_id_y = id_y;
+		fc.used_for_reduction = (c.usage_flags & kSamplerRecordUsageReduction) != 0u;
+		fc.used_for_lod_bias = (c.usage_flags & kSamplerRecordUsageLodBias) != 0u;
+		fc.used_for_query_lod = (c.usage_flags & kSamplerRecordUsageQueryLod) != 0u;
+		sampler_record_function_constants.push_back(fc);
+		for (uint32_t vid : c.var_ids)
+			var_id_to_sampler_record_fc_index[vid] = slot_idx;
 	}
 }
 
@@ -53756,11 +53874,41 @@ bool CompilerMSL::needs_mesh_slab_spec_constant() const
 	        active_input_builtins.get(BuiltInGlobalInvocationId));
 }
 
+std::unordered_set<uint32_t> CompilerMSL::collect_occupied_function_constant_ids(
+    const std::unordered_map<uint32_t, ConstantID> *emitted_spec_ids,
+    bool reserve_mesh_slab_default) const
+{
+	std::unordered_set<uint32_t> used;
+	if (emitted_spec_ids)
+		for (const auto &kv : *emitted_spec_ids)
+			used.insert(kv.first);
+	used.insert(msl_options.r32ui_alignment_constant_id);
+	if (reserve_mesh_slab_default &&
+	    (get_execution_model() == ExecutionModelMeshEXT || uses_mesh_slab_dispatch()))
+		used.insert(kMeshSlabFunctionConstantID);
+	if (mesh_slab_spec_id != 0)
+		used.insert(mesh_slab_spec_id);
+	for (const auto &fc : sampler_record_function_constants)
+	{
+		used.insert(fc.constant_id_x);
+		used.insert(fc.constant_id_y);
+	}
+	ir.for_each_typed_id<SPIRConstant>([&](uint32_t id, const SPIRConstant &c) {
+		if (c.specialization && has_decoration(id, DecorationSpecId))
+			used.insert(get_decoration(id, DecorationSpecId));
+	});
+	for (const auto &meta_kv : ir.meta)
+	{
+		if (meta_kv.second.decoration.decoration_flags.get(DecorationSpecId))
+			used.insert(meta_kv.second.decoration.spec_id);
+	}
+	return used;
+}
+
 uint32_t CompilerMSL::choose_mesh_slab_function_constant_id(
     const std::unordered_map<uint32_t, ConstantID> &emitted_spec_ids) const
 {
-	std::unordered_set<uint32_t> used;
-	for (const auto &kv : emitted_spec_ids) used.insert(kv.second);
+	auto used = collect_occupied_function_constant_ids(&emitted_spec_ids, /*reserve_mesh_slab_default=*/false);
 	for (uint32_t cand = kMeshSlabFunctionConstantID;; --cand)
 	{
 		if (!used.count(cand))
@@ -56521,15 +56669,19 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 					    else
 						    SPIRV_CROSS_THROW("The sampler records buffer was not declared.");
 
-					    if (is_array_type)
+					    // If we have an array of samplers, we need to be able to index into it, so take a pointer instead.
+					    auto fc_itr = var_id_to_sampler_record_fc_index.find(var_id);
+					    if (!is_array_type && fc_itr != end(var_id_to_sampler_record_fc_index))
 					    {
-						    statement("constant uint2* ", to_sampler_record_expression(var_id),
-						              " = &", records, "[", convert_to_string(record_index), "];");
+						    size_t k = fc_itr->second;
+						    statement("const uint2 ", to_sampler_record_expression(var_id),
+						              " = spvSmpRecHasConst_", k, " ? uint2(spvSmpRecX_", k, ", spvSmpRecY_", k, ") : ",
+						              records, "[", convert_to_string(record_index), "];");
 					    }
 					    else
 					    {
-						    statement("constant uint2& ", to_sampler_record_expression(var_id),
-						              " = ", records, "[", convert_to_string(record_index), "];");
+						    statement("constant uint2", is_array_type ? "* " : "& ", to_sampler_record_expression(var_id),
+						              is_array_type ? " = &" : " = ", records, "[", convert_to_string(record_index), "];");
 					    }
 				    });
 			}
