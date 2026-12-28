@@ -275,6 +275,11 @@ void CompilerMSL::build_implicit_builtins()
 	bool need_multiview = get_execution_model() == ExecutionModelVertex && !msl_options.view_index_from_device_index &&
 	                      msl_options.multiview_layered_rendering &&
 	                      (msl_options.multiview || active_input_builtins.get(BuiltInViewIndex));
+	if (has_active_builtin(BuiltInPrimitiveShadingRateKHR, StorageClassOutput))
+		SPIRV_CROSS_THROW("MSL: BuiltInPrimitiveShadingRateKHR is not supported in MSL (Metal has no per-primitive shading rate output attribute).");
+	if ((is_mesh_shader() || get_execution_model() == ExecutionModelTaskEXT) &&
+	    has_active_builtin(BuiltInViewIndex, StorageClassInput))
+		SPIRV_CROSS_THROW("MSL: BuiltInViewIndex is not supported in TaskEXT or MeshEXT stages (multiviewMeshShader is not supported).");
 	bool need_dispatch_base =
 	    msl_options.dispatch_base && get_execution_model() == ExecutionModelGLCompute &&
 	    (active_input_builtins.get(BuiltInWorkgroupId) || active_input_builtins.get(BuiltInGlobalInvocationId));
@@ -287,7 +292,8 @@ void CompilerMSL::build_implicit_builtins()
 	bool need_local_invocation_index =
 		(msl_options.emulate_subgroups && active_input_builtins.get(BuiltInSubgroupId)) || is_mesh_shader() ||
 		needs_workgroup_zero_init || needs_local_invocation_index;
-	bool need_workgroup_size = msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups);
+	bool need_workgroup_size = (msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups)) ||
+	                           (needs_workgroup_zero_init && !is_mesh_shader());
 	bool force_frag_depth_passthrough =
 	    get_execution_model() == ExecutionModelFragment && !uses_explicit_early_fragment_test() && need_subpass_input &&
 	    msl_options.enable_frag_depth_builtin && msl_options.input_attachment_is_ds_attachment;
@@ -966,6 +972,22 @@ void CompilerMSL::build_implicit_builtins()
 						bool specialized = init[0]->specialization || init[1]->specialization || init[2]->specialization;
 						set<SPIRConstant>(var_id, type_id, init, 3, specialized);
 						execution.workgroup_size.constant = var_id;
+					}
+					else if (has_constop_local_size_id())
+					{
+						// At least one LocalSizeId operand is a SPIRConstantOp (e.g. SpecId1 * 2).
+						// Do NOT fold to its unspecialized default literal; allocate the placeholder
+						// BuiltInWorkgroupSize constant and defer emission until after spec constants
+						// and TypeConstantOps are declared in emit_specialization_constants_and_structs().
+						uint32_t offset = ir.increase_bound_by(3);
+						const SPIRConstant *init[] = {
+							&set<SPIRConstant>(offset, get_uint_type_id(), 1u, false),
+							&set<SPIRConstant>(offset + 1, get_uint_type_id(), 1u, false),
+							&set<SPIRConstant>(offset + 2, get_uint_type_id(), 1u, false)
+						};
+						set<SPIRConstant>(var_id, type_id, init, 3, true);
+						execution.workgroup_size.constant = var_id;
+						deferred_wg_size_const_id = var_id;
 					}
 					else
 					{
@@ -1832,6 +1854,7 @@ string CompilerMSL::compile()
 
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
+	deferred_wg_size_const_id = 0;
 
 	if (is_mesh_shader() && !get_entry_point().flags.get(ExecutionModeOutputPoints))
 		msl_options.enable_point_size_builtin = false;
@@ -10173,6 +10196,7 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 {
 	SpecializationConstant wg_x, wg_y, wg_z;
 	ID workgroup_size_id = get_work_group_size_specialization_constants(wg_x, wg_y, wg_z);
+	bool wg_size_deferred = (deferred_wg_size_const_id != 0);
 	if (workgroup_size_id == 0 && is_mesh_shader())
 	{
 		auto &execution = get_entry_point();
@@ -10879,6 +10903,10 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			}
 		}
 	}
+
+	const char *sc_maybe_unused =
+	    (is_mesh_shader() || get_execution_model() == ExecutionModelTaskEXT) ? "[[maybe_unused]] " : "";
+
 	for (auto &id_ : ir.ids_for_constant_undef_or_type)
 	{
 		auto &id = ir.ids[id_];
@@ -10889,12 +10917,15 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 
 			if (c.self == workgroup_size_id)
 			{
-				// TODO: This can be expressed as a [[threads_per_threadgroup]] input semantic, but we need to know
-				// the work group size at compile time in SPIR-V, and [[threads_per_threadgroup]] would need to be passed around as a global.
-				// The work group size may be a specialization constant.
-				statement("constant uint3 ", builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup),
-				          " [[maybe_unused]] = ", constant_expression(get<SPIRConstant>(workgroup_size_id)), ";");
-				emitted = true;
+				if (!wg_size_deferred)
+				{
+					// TODO: This can be expressed as a [[threads_per_threadgroup]] input semantic, but we need to know
+					// the work group size at compile time in SPIR-V, and [[threads_per_threadgroup]] would need to be passed around as a global.
+					// The work group size may be a specialization constant.
+					statement("constant uint3 ", builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup),
+					          " [[maybe_unused]] = ", constant_expression(get<SPIRConstant>(workgroup_size_id)), ";");
+					emitted = true;
+				}
 			}
 			else if (c.specialization)
 			{
@@ -10933,8 +10964,9 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 							sc_true_expr = join(sc_type_name, "(", sc_tmp_name, ")");
 						else
 							sc_true_expr = bitcast_expression(type, sc_tmp_type, sc_tmp_name);
-						statement("constant ", sc_type_name, " ", sc_name, " = is_function_constant_defined(", sc_tmp_name,
-						          ") ? ", sc_true_expr, " : ", constant_expression(c), ";");
+						statement(sc_maybe_unused, "constant ", sc_type_name, " ", sc_name,
+						          " = is_function_constant_defined(", sc_tmp_name, ") ? ", sc_true_expr, " : ",
+						          constant_expression(c), ";");
 					}
 					emitted = true;
 				}
@@ -10948,8 +10980,8 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 					statement("#ifndef ", c.specialization_constant_macro_name);
 					statement("#define ", c.specialization_constant_macro_name, " ", constant_expression(c));
 					statement("#endif");
-					statement("constant ", sc_type_name, " ", sc_name, " = ", c.specialization_constant_macro_name,
-					          ";");
+					statement(sc_maybe_unused, "constant ", sc_type_name, " ", sc_name, " = ",
+					          c.specialization_constant_macro_name, ";");
 
 					// Record the usage of macro
 					constant_macro_ids.insert(constant_id);
@@ -10961,7 +10993,8 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 					if (inlined_into_outer_spec_const.count(c.self) == 0 ||
 					    directly_used_spec_consts.count(c.self) != 0)
 					{
-						statement(inject_top_level_storage_qualifier(variable_decl(type, sc_name, c.self), "constant"),
+						statement(sc_maybe_unused,
+						          inject_top_level_storage_qualifier(variable_decl(type, sc_name, c.self), "constant"),
 						          " = ", constant_expression(c), ";");
 						emitted = true;
 					}
@@ -10983,8 +11016,9 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			        inlined_into_outer_spec_const.count(cop_self) != 0)) &&
 			      directly_used_spec_consts.count(cop_self) == 0))
 			{
-				statement(inject_top_level_storage_qualifier(variable_decl(type, name, cop_self), "constant"),
-				          " = ", expr, ";");
+				statement(sc_maybe_unused,
+				          inject_top_level_storage_qualifier(variable_decl(type, name, cop_self), "constant"), " = ",
+				          expr, ";");
 				emitted = true;
 			}
 		}
@@ -11072,6 +11106,27 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 		}
 	}
 
+
+	// Deferred gl_WorkGroupSize for spec-constant / OpSpecConstantOp LocalSizeId across
+	// MeshEXT, TaskEXT, and GLCompute: the spec constants and TypeConstantOps it references
+	// are declared just above. A non-spec dimension in a mixed module falls back to its literal.
+	if (wg_size_deferred)
+	{
+		auto &execution = get_entry_point();
+		auto dim_expr = [&](uint32_t id) -> string {
+			if (id == 0)
+				return "1";
+			if (const auto *c = maybe_get<SPIRConstant>(id))
+				return c->specialization ? to_expression(id) : convert_to_string(c->scalar());
+			if (maybe_get<SPIRConstantOp>(id))
+				return to_expression(id);
+			return "1";
+		};
+		statement("constant uint3 ", builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup),
+		          " [[maybe_unused]] = uint3(", dim_expr(execution.workgroup_size.id_x), ", ",
+		          dim_expr(execution.workgroup_size.id_y), ", ", dim_expr(execution.workgroup_size.id_z), ");");
+		emitted = true;
+	}
 	if (emitted)
 		statement("");
 }
@@ -31724,7 +31779,7 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 		// Shouldn't be reached.
 		SPIRV_CROSS_THROW("Sample position is retrieved by a function in MSL.");
 	case BuiltInViewIndex:
-		if (execution.model != ExecutionModelFragment && execution.model != ExecutionModelMeshEXT)
+		if (execution.model != ExecutionModelFragment)
 			SPIRV_CROSS_THROW("ViewIndex is handled specially outside fragment shaders.");
 		// The ViewIndex was implicitly used in the prior stages to set the render_target_array_index,
 		// so we can get it from there.
@@ -36001,24 +36056,83 @@ void CompilerMSL::emit_mesh_outputs()
 	}
 }
 
+bool CompilerMSL::has_constop_local_size_id() const
+{
+	const auto &execution = get_entry_point();
+	if (!execution.flags.get(ExecutionModeLocalSizeId))
+		return false;
+	auto is_const_op = [&](uint32_t id) -> bool {
+		return id != 0 && maybe_get<SPIRConstantOp>(id) != nullptr;
+	};
+	return is_const_op(execution.workgroup_size.id_x) ||
+	       is_const_op(execution.workgroup_size.id_y) ||
+	       is_const_op(execution.workgroup_size.id_z);
+}
+
+bool CompilerMSL::is_task_emit_helper_tail_only(uint32_t func_id)
+{
+	if (func_id == ir.default_entry_point)
+		return true;
+	const auto reachable = collect_reachable_functions();
+	bool found_call = false;
+	for (uint32_t caller_id : reachable)
+	{
+		const auto *caller = maybe_get<SPIRFunction>(caller_id);
+		if (!caller)
+			continue;
+		for (uint32_t blk_id : caller->blocks)
+		{
+			const auto &blk = get<SPIRBlock>(blk_id);
+			for (size_t i = 0; i < blk.ops.size(); i++)
+			{
+				const auto &op = blk.ops[i];
+				if (op.op != OpFunctionCall)
+					continue;
+				const uint32_t *args = stream(op);
+				if (op.length < 3 || args[2] != func_id)
+					continue;
+				found_call = true;
+				if (caller_id != ir.default_entry_point || i + 1 != blk.ops.size() ||
+				    blk.terminator != SPIRBlock::Return)
+					return false;
+			}
+		}
+	}
+	return found_call;
+}
+
 void CompilerMSL::emit_mesh_tasks(SPIRBlock &block)
 {
 	// GLSL: Once this instruction is called, the workgroup must be terminated immediately, and the mesh shaders are launched.
-	// TODO: find relieble and clean of terminating shader.
 	flush_variable_declaration(builtin_task_grid_id);
 	// Vulkan takes the FIRST invocation's arguments (the args may be divergent per
 	// invocation; GLSL requires the call itself to sit in uniform control flow, so
 	// invocation 0 always reaches it). An unguarded per-invocation store is
 	// last-writer-wins — dEQP-VK.mesh_shader.ext.misc.first_invocation_task.
-	statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
-	begin_scope();
-	statement("spvMgp.set_threadgroups_per_grid(uint3(", to_unpacked_expression(block.mesh.groups[0]), ", ",
-	          to_unpacked_expression(block.mesh.groups[1]), ", ", to_unpacked_expression(block.mesh.groups[2]), "));");
-	end_scope();
-	// This is correct if EmitMeshTasks is called in the entry function for shader.
-	// Only viable solutions would be:
-	// - Caller ensures the SPIR-V is inlined, then this always holds true.
-	// - Pass down a "should terminate" bool to leaf functions and chain return (horrible and disgusting, let's not).
+	// Materialize non-constant group count expressions uniformly BEFORE entering the
+	// lane-0 branch so subgroup operations or threadgroup reads stay in uniform flow.
+	bool all_const_groups = maybe_get<SPIRConstant>(block.mesh.groups[0]) != nullptr &&
+	                        maybe_get<SPIRConstant>(block.mesh.groups[1]) != nullptr &&
+	                        maybe_get<SPIRConstant>(block.mesh.groups[2]) != nullptr;
+	if (all_const_groups)
+	{
+		statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+		begin_scope();
+		statement("spvMgp.set_threadgroups_per_grid(uint3(", to_unpacked_expression(block.mesh.groups[0]), ", ",
+		          to_unpacked_expression(block.mesh.groups[1]), ", ", to_unpacked_expression(block.mesh.groups[2]), "));");
+		end_scope();
+	}
+	else
+	{
+		begin_scope();
+		statement("const uint3 spvTaskGroups = uint3(", to_unpacked_expression(block.mesh.groups[0]), ", ",
+		          to_unpacked_expression(block.mesh.groups[1]), ", ", to_unpacked_expression(block.mesh.groups[2]), ");");
+		statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+		begin_scope();
+		statement("spvMgp.set_threadgroups_per_grid(spvTaskGroups);");
+		end_scope();
+		end_scope();
+	}
 	statement("return;");
 }
 

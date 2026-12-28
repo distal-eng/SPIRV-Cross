@@ -1305,6 +1305,7 @@ protected:
 	uint32_t builtin_stage_input_size_id = 0;
 	uint32_t builtin_local_invocation_index_id = 0;
 	uint32_t builtin_workgroup_size_id = 0;
+	uint32_t deferred_wg_size_const_id = 0;
 	uint32_t builtin_mesh_primitive_indices_id = 0;
 	uint32_t builtin_mesh_sizes_id = 0;
 	uint32_t builtin_task_grid_id = 0;
@@ -1330,6 +1331,8 @@ protected:
 
 	void analyze_sampled_image_usage();
 	void analyze_workgroup_variables();
+	bool has_constop_local_size_id() const;
+	bool is_task_emit_helper_tail_only(uint32_t func_id);
 	enum class DevicePointerQualifier : uint8_t
 	{
 		Volatile,
