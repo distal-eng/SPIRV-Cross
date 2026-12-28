@@ -574,6 +574,7 @@ public:
 
 	const ParsedIR &get_ir() const { return ir; }
 	uint32_t evaluate_constant_u32(uint32_t id) const;
+	bool try_evaluate_constant_u32(uint32_t id, uint32_t &out) const;
 
 protected:
 	const uint32_t *stream(const Instruction &instr) const
@@ -609,6 +610,64 @@ protected:
 	SmallVector<uint32_t> global_variables;
 	SmallVector<uint32_t> aliased_variables;
 	SmallVector<uint32_t> buffer_pointer_variables;
+
+	// Forwarded loads through PhysicalStorageBuffer pointers. Such a pointer does not name a memory object
+	// declaration, so a write through a potentially aliasing PhysicalStorageBuffer pointer invalidates them.
+	struct PhysicalStorageBufferDependee
+	{
+		uint32_t expr_id;
+		uint32_t ptr_id;
+		PhysicalStorageBufferDependee() : expr_id(0), ptr_id(0) {}
+		PhysicalStorageBufferDependee(uint32_t e, uint32_t p) : expr_id(e), ptr_id(p) {}
+	};
+	SmallVector<PhysicalStorageBufferDependee> physical_storage_buffer_dependees;
+	SmallVector<uint32_t> variable_pointer_dependees;
+
+	struct PSBProvenance
+	{
+		enum class Kind
+		{
+			Unknown,
+			Parameter,
+			LocalVar,
+			PushConstantMember,
+			UniformMember,
+			DescriptorMember
+		};
+		Kind kind;
+		uint32_t root_id;
+		uint32_t root_struct_type_id;
+		uint32_t member_index;
+		uint32_t source_root_id;
+		uint32_t source_root_struct_type_id;
+		uint32_t source_member_index;
+		bool is_restrict;
+		bool may_alias;
+		PSBProvenance()
+		    : kind(Kind::Unknown)
+		    , root_id(0)
+		    , root_struct_type_id(0)
+		    , member_index(UINT32_MAX)
+		    , source_root_id(0)
+		    , source_root_struct_type_id(0)
+		    , source_member_index(UINT32_MAX)
+		    , is_restrict(false)
+		    , may_alias(true)
+		{
+		}
+	};
+
+	mutable bool psb_provenance_built = false;
+	mutable bool psb_has_convert_u_to_ptr = false;
+	mutable std::unordered_map<uint32_t, const Instruction *> psb_def_inst;
+	mutable std::unordered_map<uint32_t, uint32_t> psb_ssa_type_id;
+	mutable std::unordered_set<uint32_t> psb_param_ids;
+	mutable std::unordered_set<uint32_t> psb_opaque_or_phi_ids;
+	mutable std::unordered_set<uint32_t> psb_escaped_ptr_roots;
+	mutable std::unordered_set<uint32_t> psb_multi_write_vars;
+	mutable std::unordered_map<uint32_t, uint32_t> psb_local_var_single_rhs;
+	mutable std::unordered_set<uint32_t> psb_fn_writes_non_param_psb;
+	mutable std::unordered_set<uint32_t> psb_fn_flushes_all_psb;
 
 	SPIRFunction *current_function = nullptr;
 	SPIRBlock *current_block = nullptr;
@@ -733,6 +792,22 @@ protected:
 
 	void register_read(uint32_t expr, uint32_t chain, bool forwarded);
 	void register_write(uint32_t chain);
+	void reset_psb_provenance_cache();
+	void ensure_psb_provenance_cache() const;
+	const SPIRType *psb_resolve_id_type(uint32_t id) const;
+	uint32_t extract_psb_write_pointer(const Instruction &instruction) const;
+	PSBProvenance resolve_psb_provenance(uint32_t ptr_id, uint32_t depth = 0) const;
+	bool psb_members_overlap(uint32_t struct_type_id, uint32_t idx_a, uint32_t idx_b) const;
+	bool psb_function_flushes_all_psb(uint32_t func_id) const;
+	bool psb_dependee_disjoint_from_write(const PhysicalStorageBufferDependee &dep,
+	                                      const Instruction &write_op) const;
+	virtual void flush_physical_storage_buffer_dependees();
+	virtual void flush_variable_pointer_dependees();
+	const SPIRVariable *psb_resolve_backing_var(uint32_t ptr_id) const;
+	bool psb_aliased_ssbo_write(uint32_t ptr_id) const;
+	bool instruction_aliased_ssbo_or_device_atomic_flushes_psb(const Instruction &instruction) const;
+	bool instruction_writes_physical_storage_buffer(const Instruction &instruction) const;
+	void register_physical_storage_buffer_write(const Instruction &instruction);
 
 	inline bool is_continue(uint32_t next) const
 	{

@@ -819,6 +819,7 @@ protected:
 		SPVFuncImplQuantizeToF16,
 		SPVFuncImplCubemapTo2DArrayFace,
 		SPVFuncImplUnsafeArray, // Allow Metal to use the array<T> template to make arrays a value type
+		SPVFuncImplUnsafeArrayPtr, // Convert array-of-T* decay pointer (&arr) to spvUnsafeArray<T, N>* without losing pointee extent
 		SPVFuncImplStorageMatrix, // Allow threadgroup construction of matrices
 		SPVFuncImplInverse4x4,
 		SPVFuncImplInverse3x3,
@@ -935,7 +936,7 @@ protected:
 	                             const std::string &qualifier = "");
 	void emit_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
 	                        const std::string &qualifier = "", uint32_t base_offset = 0) override;
-	std::string type_to_glsl(const SPIRType &type, uint32_t id, bool member);
+	std::string type_to_glsl(const SPIRType &type, uint32_t id, bool member, bool allow_restrict = true);
 	std::string type_to_glsl(const SPIRType &type, uint32_t id = 0) override;
 	void emit_block_hints(const SPIRBlock &block) override;
 	void emit_mesh_entry_point();
@@ -945,6 +946,9 @@ protected:
 
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id) override;
+	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true) override;
+	std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true) override;
+	std::string to_pointer_expression_impl(uint32_t id, bool enclosed, bool register_expression_read);
 	std::string constant_op_expression(const SPIRConstantOp &cop) override;
 
 	bool variable_decl_is_remapped_storage(const SPIRVariable &variable, StorageClass storage) const override;
@@ -1213,8 +1217,11 @@ protected:
 
 	void analyze_sampled_image_usage();
 	void analyze_workgroup_variables();
+	bool has_propagated_device_pointer_qualifiers(uint32_t id) const;
 
 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
+	bool access_chain_target_is_native_c_array(uint32_t base, const SPIRType *type,
+	                                           bool offset_member, bool deref_base) const override;
 	bool prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type, StorageClass storage,
 	                                            bool &is_packed) override;
 	void fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t length);
@@ -1284,6 +1291,7 @@ protected:
 	bool builtin_declaration = false; // Handle HLSL-style 0-based vertex/instance index.
 
 	bool is_using_builtin_array = false; // Force the use of C style array declaration.
+	bool force_spv_unsafe_array = false; // Override force_native_arrays for PSB array pointees.
 	bool using_builtin_array() const;
 
 	bool is_rasterization_disabled = false;
@@ -1330,8 +1338,30 @@ protected:
 	bool function_returns_sampled_image_sampler(const SPIRFunction &func) const;
 	bool function_returns_sampled_image_swizzle(const SPIRFunction &func) const;
 	bool type_can_return_array(const SPIRType &type) const override;
+	bool is_pointer_to_native_array(const SPIRType &type, uint32_t depth = 0) const;
+	std::string post_pointer_var_qualifiers(uint32_t id) const;
+	std::string format_pointer_to_native_array_decl(const SPIRType &type, const std::string &declarator_inner,
+	                                                uint32_t id, bool emit_post_var_quals = true);
+	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
+	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
+	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
+	std::unordered_set<uint32_t> used_buffer_size_var_ids;
+	std::unordered_set<uint32_t> suppressed_buffer_size_var_ids;
+	bool in_buffer_size_fixup_hook = false;
+	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
+	                                 const char *addr_qual, bool is_volatile_load);
+	std::string volatile_mat_col_lval_expr(const std::string &mat_lval, const SPIRType &bmat_t,
+	                                       uint32_t phys_col_vecsize, uint32_t col,
+	                                       const char *addr_qual, bool is_volatile_load,
+	                                       bool is_packed_mat);
+	uint32_t padded_struct_array_stride(const SPIRType &logical_t, uint32_t array_type_id,
+	                                    const SPIRType *phys_t) const;
+	bool workgroup_pointer_targets_explicit_layout_block(uint32_t id, uint32_t arr_type_id) const;
+	const SPIRType *peel_phys_array_type(const SPIRType *phys_t, const SPIRType &elem_t,
+	                                     SPIRType &out_storage) const;
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
 	std::unordered_set<uint32_t> pull_model_inputs;

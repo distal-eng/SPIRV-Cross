@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -798,6 +799,9 @@ struct SPIRExpression : IVariant
 	// allow us to reference the original variable.
 	ID loaded_from = 0;
 
+	// Source pointer ID passed to OpLoad (preserved across OpCopyObject).
+	ID loaded_from_ptr = 0;
+
 	// If this expression will never change, we can avoid lots of temporaries
 	// in high level source.
 	// An expression being immutable can be speculative,
@@ -807,6 +811,22 @@ struct SPIRExpression : IVariant
 	// Before use, this expression must be transposed.
 	// This is needed for targets which don't support row_major layouts.
 	bool need_transpose = false;
+
+	// Whether this expression represents an unpacked Function-local array temporary
+	// (never wrapped in spvPaddedArrayElement).
+	bool unpacked_array_temporary = false;
+
+	// Whether the most recent struct-member step in an access chain carried DecorationOffset.
+	bool access_chain_offset_member = false;
+
+	// Whether this expression has already traversed a SPIR-V struct member.
+	bool access_chain_traversed_struct_member = false;
+
+	// Whether this forwarded expression denotes an addressable C/MSL lvalue subobject.
+	bool access_chain_lvalue = false;
+
+	// Upstream expression ID from which an access-chain/extract/copy expression was derived.
+	ID access_chain_source_expr = 0;
 
 	// Whether or not this is an access chain expression.
 	bool access_chain = false;
@@ -1105,6 +1125,10 @@ struct SPIRFunction : IVariant
 
 	// Does this function (or any function called by it), emit geometry?
 	bool emits_geometry = false;
+
+	// Does this function (or any function called by it), write through a PhysicalStorageBuffer pointer?
+	// Set while the function is emitted. Functions are emitted before their callers.
+	bool writes_physical_storage_buffer = false;
 
 	bool active = false;
 	bool flush_undeclared = true;

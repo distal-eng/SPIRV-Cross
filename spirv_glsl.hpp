@@ -795,7 +795,10 @@ protected:
 	void emit_transposed_op(uint32_t result_type, uint32_t result_id, const std::string &rhs, bool forward_rhs);
 
 	void access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
-	                                        AccessChainFlags flags, bool &access_chain_is_arrayed, uint32_t index);
+	                                        AccessChainFlags flags, bool &access_chain_is_arrayed, uint32_t index,
+	                                        bool offset_member = false, bool deref_base = false);
+	virtual bool access_chain_target_is_native_c_array(uint32_t base, const SPIRType *type,
+	                                                   bool offset_member, bool deref_base) const;
 
 	std::string access_chain_internal(uint32_t base, const uint32_t *indices, uint32_t count, AccessChainFlags flags,
 	                                  AccessChainMeta *meta, const SPIRType *untyped_data_type);
@@ -854,8 +857,8 @@ protected:
 	std::string to_unpacked_row_major_matrix_expression(uint32_t id);
 	std::string to_enclosed_unpacked_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true);
-	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true);
-	std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true);
+	virtual std::string to_pointer_expression(uint32_t id, bool register_expression_read = true);
+	virtual std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_extract_component_expression(uint32_t id, uint32_t index);
 	std::string to_extract_constant_composite_expression(uint32_t result_type, const SPIRConstant &c,
 	                                                     const uint32_t *chain, uint32_t length);
