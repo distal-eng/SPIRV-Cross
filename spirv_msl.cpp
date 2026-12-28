@@ -2201,6 +2201,19 @@ string CompilerMSL::compile()
 void CompilerMSL::demote_fp64_to_fp32_pass()
 {
 	// --- phase 1: audit ---
+	// Allow non-XFB scalar double stage-interface (Input/Output) pointers so
+	// Feeder VS and Fragment FS emit 4 B float matching GS->Mesh OpFConvert boundary demotion;
+	// XFB-decorated double outputs remain layout-bearing and refuse with the same message.
+	bool has_xfb_double_output = false;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+		if (var.storage != StorageClassOutput)
+			return;
+		if (!has_decoration(vid, DecorationXfbBuffer))
+			return;
+		const auto &vt = get_variable_data_type(var);
+		if (vt.basetype == SPIRType::Double)
+			has_xfb_double_output = true;
+	});
 	ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &type) {
 		if (type.basetype == SPIRType::Struct)
 		{
@@ -2215,7 +2228,10 @@ void CompilerMSL::demote_fp64_to_fp32_pass()
 		if (type.vecsize > 1 || type.columns > 1 || !type.array.empty())
 			SPIRV_CROSS_THROW("fp64->fp32 demotion: only scalar doubles are demotable; "
 			                  "vector/matrix/array shapes are rejected.");
-		if (type.pointer && type.storage != StorageClassFunction && type.storage != StorageClassPrivate)
+		bool is_stage_io_double = (type.storage == StorageClassInput) ||
+		                          (type.storage == StorageClassOutput && !has_xfb_double_output);
+		if (type.pointer && type.storage != StorageClassFunction && type.storage != StorageClassPrivate &&
+		    !is_stage_io_double)
 			SPIRV_CROSS_THROW("fp64->fp32 demotion: a double behind a non-local pointer is "
 			                  "layout-bearing (externally visible memory). Refusing.");
 	});
@@ -4097,23 +4113,37 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 		}
 		else
 		{
-			entry_func.fixup_hooks_out.push_back([=, &type, &var]() {
-				if (!type.array.empty())
-				{
-					uint32_t array_size = to_array_size_literal(type);
-					for (uint32_t loc_off = 0; loc_off < array_size; loc_off++)
+			uint32_t kept_components = (num_components > start_component)
+			                               ? min<uint32_t>(type_components, num_components - start_component)
+			                               : 0u;
+			if (kept_components > 0u)
+			{
+				entry_func.fixup_hooks_out.push_back([=, &type, &var]() {
+					string lhs_swiz = (num_components > 1u) ? vector_swizzle(kept_components, start_component) : "";
+					string rhs_swiz = (kept_components < type_components && type_components > 1u)
+					                      ? vector_swizzle(kept_components, 0)
+					                      : "";
+					if (!type.array.empty())
 					{
-						statement(ib_var_ref, ".m_location_", location + loc_off,
-						          vector_swizzle(type_components, start_component), " = ",
-						          to_name(var.self), "[", loc_off, "];");
+						uint32_t array_size = to_array_size_literal(type);
+						for (uint32_t loc_off = 0; loc_off < array_size; loc_off++)
+						{
+							if (get_entry_point().model == ExecutionModelFragment &&
+							    is_frag_output_location_disabled(location + loc_off))
+								continue;
+							statement(ib_var_ref, ".m_location_", location + loc_off, lhs_swiz, " = ",
+							          to_name(var.self), "[", loc_off, "]", rhs_swiz, ";");
+						}
 					}
-				}
-				else
-				{
-					statement(ib_var_ref, ".m_location_", location,
-					          vector_swizzle(type_components, start_component), " = ", to_name(var.self), ";");
-				}
-			});
+					else
+					{
+						if (!(get_entry_point().model == ExecutionModelFragment &&
+						      is_frag_output_location_disabled(location)))
+							statement(ib_var_ref, ".m_location_", location, lhs_swiz, " = ", to_name(var.self),
+							          rhs_swiz, ";");
+					}
+				});
+			}
 		}
 		return true;
 	}
@@ -6095,6 +6125,28 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelFragment) ||
 	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelVertex && capture_output_to_buffer);
 
+	// For capture_output_to_buffer (Feeder VS), pre-index declared next-stage
+	// outputs per location so partial-location Component merges inherit the VS's scalar base type
+	// and wider-VS-vector trailing-component truncation (Vulkan §15.1.3) clamps m_location_L cleanly.
+	std::unordered_map<uint32_t, uint32_t> out_loc_max_end;
+	std::unordered_map<uint32_t, uint32_t> out_loc_count;
+	std::unordered_set<uint32_t> out_loc_has_nonzero_comp;
+	if (pack_components && storage == StorageClassOutput && capture_output_to_buffer)
+	{
+		for (const auto &output : outputs_by_location)
+		{
+			if (output.second.composite_byte_size > 0)
+				continue;
+			uint32_t loc = output.first.location;
+			uint32_t comp = output.first.component;
+			uint32_t vw = output.second.vecsize ? output.second.vecsize : 1u;
+			out_loc_count[loc]++;
+			if (comp > 0)
+				out_loc_has_nonzero_comp.insert(loc);
+			out_loc_max_end[loc] = max<uint32_t>(out_loc_max_end[loc], comp + vw);
+		}
+	}
+
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if (var.storage != storage)
 			return;
@@ -6217,7 +6269,16 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 				// This is only relevant for vertex inputs and fragment outputs.
 				// Technically tessellation as well, but it is too complicated to support.
 				uint32_t component = get_decoration(var_id, DecorationComponent);
-				if (component != 0)
+				bool force_capture_component_pack = false;
+				if (component == 0 && pack_components && storage == StorageClassOutput && capture_output_to_buffer &&
+				    type.basetype != SPIRType::Struct && type.columns == 1 && type.array.empty())
+				{
+					auto end_it = out_loc_max_end.find(location);
+					if (out_loc_has_nonzero_comp.count(location) || out_loc_count[location] > 1u ||
+					    (end_it != out_loc_max_end.end() && end_it->second < type.vecsize))
+						force_capture_component_pack = true;
+				}
+				if (component != 0 || force_capture_component_pack)
 				{
 					if (is_tessellation_shader())
 						SPIRV_CROSS_THROW("Component decoration is not supported in tessellation shaders.");
@@ -6229,8 +6290,14 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 
 						for (uint32_t location_offset = 0; location_offset < array_size; location_offset++)
 						{
-							auto &location_meta = meta.location_meta[location + location_offset];
-							location_meta.num_components = max<uint32_t>(location_meta.num_components, component + type.vecsize);
+							uint32_t loc_slot = location + location_offset;
+							auto &location_meta = meta.location_meta[loc_slot];
+							auto end_it = out_loc_max_end.find(loc_slot);
+							if (capture_output_to_buffer && storage == StorageClassOutput &&
+							    end_it != out_loc_max_end.end())
+								location_meta.num_components = end_it->second;
+							else
+								location_meta.num_components = max<uint32_t>(location_meta.num_components, component + type.vecsize);
 
 							// For variables sharing location, decorations and base type must match.
 							location_meta.base_type_id = type.self;
@@ -6485,6 +6552,14 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 			used.insert(b);
 		for (const auto &loc : meta.location_meta)
 			used.insert(join("m_location_", loc.first));
+		if (capture_output_to_buffer && storage == StorageClassOutput && pack_components)
+		{
+			for (uint32_t loc : out_loc_has_nonzero_comp)
+				used.insert(join("m_location_", loc));
+			for (const auto &kv : out_loc_count)
+				if (kv.second > 1u)
+					used.insert(join("m_location_", kv.first));
+		}
 		if (is_tese_shader() && !msl_options.raw_buffer_tese_input && storage == StorageClassInput && patch &&
 		    stage_in_var_id)
 			used.insert("gl_in");
@@ -6584,24 +6659,115 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		// even when they aren't written.
 		for (auto &output : outputs_by_location)
 		{
-			if (location_outputs_in_use.count(output.first.location) != 0)
+			uint32_t out_loc = output.first.location;
+			uint32_t out_comp = output.first.component;
+			const auto &out_sv = output.second;
+
+			// If the VS wrote at least one component at out_loc, inherit
+			// meta.location_meta[out_loc].base_type_id and widen num_components rather than
+			// synthesizing a conflicting UInt variable.
+			auto lm_it = meta.location_meta.find(out_loc);
+			if (lm_it != meta.location_meta.end())
+			{
+				if (out_sv.composite_byte_size == 0 && out_sv.vecsize > 0)
+					lm_it->second.num_components = max<uint32_t>(lm_it->second.num_components, out_comp + out_sv.vecsize);
+				continue;
+			}
+
+			if (location_outputs_in_use.count(out_loc) != 0)
 				continue;
 
-			// Create a fake variable to put at the location.
-			uint32_t offset = ir.increase_bound_by(5);
-			uint32_t type_id = offset;
-			uint32_t vec_type_id = offset + 1;
-			uint32_t array_type_id = offset + 2;
-			uint32_t ptr_type_id = offset + 3;
-			uint32_t var_id = offset + 4;
-
-			SPIRType type { OpTypeInt };
-			switch (output.second.format)
+			// Wholly-unwritten composite (Struct / Array / Matrix / EmptyStruct1B)
+			// padding identity `spvUnsafeArray<T_Al, Sz / Al>` (`T_1=uchar .. T_32=ulong4`).
+			if (out_sv.composite_byte_size > 0 && out_sv.composite_byte_align > 0)
 			{
+				uint32_t al = out_sv.composite_byte_align;
+				uint32_t sz = out_sv.composite_byte_size;
+				SPIRType elem_t { OpTypeInt };
+				uint32_t elem_vec = 1;
+				switch (al)
+				{
+				case 1:  elem_t.basetype = SPIRType::UByte;  elem_t.width = 8;  break;
+				case 2:  elem_t.basetype = SPIRType::UShort; elem_t.width = 16; break;
+				case 4:  elem_t.basetype = SPIRType::UInt;   elem_t.width = 32; break;
+				case 8:  elem_t.basetype = SPIRType::UInt64; elem_t.width = 64; break;
+				case 16: elem_t.basetype = SPIRType::UInt;   elem_t.width = 32; elem_vec = 4; break;
+				case 32: elem_t.basetype = SPIRType::UInt64; elem_t.width = 64; elem_vec = 4; break;
+				default: al = 4; elem_t.basetype = SPIRType::UInt; elem_t.width = 32; break;
+				}
+				uint32_t elem_cnt = max<uint32_t>(1u, uint32_t((uint64_t(sz) + al - 1u) / al));
+				uint32_t offset = ir.increase_bound_by(6);
+				uint32_t scalar_tid = offset;
+				uint32_t vec_tid = offset + 1;
+				uint32_t arr_tid = offset + 2;
+				uint32_t tesc_arr_tid = offset + 3;
+				uint32_t ptr_tid = offset + 4;
+				uint32_t var_id = offset + 5;
+
+				set<SPIRType>(scalar_tid, elem_t);
+				uint32_t leaf_tid = scalar_tid;
+				if (elem_vec > 1)
+				{
+					elem_t.op = OpTypeVector;
+					elem_t.vecsize = elem_vec;
+					set<SPIRType>(vec_tid, elem_t);
+					leaf_tid = vec_tid;
+				}
+				uint32_t val_tid = leaf_tid;
+				if (elem_cnt > 1)
+				{
+					SPIRType arr_t = get<SPIRType>(val_tid);
+					arr_t.op = OpTypeArray;
+					arr_t.array.push_back(elem_cnt);
+					arr_t.array_size_literal.push_back(true);
+					arr_t.parent_type = val_tid;
+					set<SPIRType>(arr_tid, arr_t);
+					val_tid = arr_tid;
+				}
+				if (is_tesc_shader())
+				{
+					SPIRType tesc_arr_t = get<SPIRType>(val_tid);
+					tesc_arr_t.op = OpTypeArray;
+					tesc_arr_t.array.push_back(0u);
+					tesc_arr_t.array_size_literal.push_back(true);
+					tesc_arr_t.parent_type = val_tid;
+					set<SPIRType>(tesc_arr_tid, tesc_arr_t);
+					val_tid = tesc_arr_tid;
+				}
+				SPIRType ptr_t = get<SPIRType>(val_tid);
+				ptr_t.op = OpTypePointer;
+				ptr_t.pointer = true;
+				ptr_t.pointer_depth++;
+				ptr_t.parent_type = val_tid;
+				ptr_t.storage = storage;
+				auto &ptr_type = set<SPIRType>(ptr_tid, ptr_t);
+				ptr_type.self = val_tid;
+
+				auto &fake_var = set<SPIRVariable>(var_id, ptr_tid, storage);
+				set_decoration(var_id, DecorationLocation, out_loc);
+				meta.strip_array = is_tesc_shader();
+				meta.allow_local_declaration = false;
+				add_variable_to_interface_block(storage, ib_var_ref, ib_type, fake_var, meta);
+				location_outputs_in_use.insert(out_loc);
+				continue;
+			}
+
+			// Create a fake variable (or merged Component meta) to put at the location.
+			SPIRType type { OpTypeInt };
+			switch (out_sv.format)
+			{
+			case MSL_SHADER_VARIABLE_FORMAT_UINT8:
+				type.basetype = SPIRType::UByte;
+				type.width = 8;
+				break;
 			case MSL_SHADER_VARIABLE_FORMAT_UINT16:
 			case MSL_SHADER_VARIABLE_FORMAT_ANY16:
 				type.basetype = SPIRType::UShort;
 				type.width = 16;
+				break;
+			case MSL_SHADER_VARIABLE_FORMAT_ANY64:
+				type.basetype = SPIRType::UInt64;
+				type.width = 64;
 				break;
 			case MSL_SHADER_VARIABLE_FORMAT_ANY32:
 			default:
@@ -6609,11 +6775,30 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 				type.width = 32;
 				break;
 			}
+
+			if (pack_components && (out_comp > 0 || out_loc_count[out_loc] > 1u))
+			{
+				uint32_t scalar_tid = ir.increase_bound_by(1);
+				set<SPIRType>(scalar_tid, type);
+				auto &lmeta = meta.location_meta[out_loc];
+				lmeta.base_type_id = scalar_tid;
+				uint32_t vw = out_sv.vecsize ? out_sv.vecsize : 1u;
+				lmeta.num_components = max<uint32_t>(lmeta.num_components, out_comp + vw);
+				continue;
+			}
+
+			uint32_t offset = ir.increase_bound_by(5);
+			uint32_t type_id = offset;
+			uint32_t vec_type_id = offset + 1;
+			uint32_t array_type_id = offset + 2;
+			uint32_t ptr_type_id = offset + 3;
+			uint32_t var_id = offset + 4;
+
 			set<SPIRType>(type_id, type);
-			if (output.second.vecsize > 1)
+			if (out_sv.vecsize > 1)
 			{
 				type.op = OpTypeVector;
-				type.vecsize = output.second.vecsize;
+				type.vecsize = out_sv.vecsize;
 				set<SPIRType>(vec_type_id, type);
 				type_id = vec_type_id;
 			}
@@ -6636,9 +6821,9 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 			ptr_type.self = type.parent_type;
 
 			auto &fake_var = set<SPIRVariable>(var_id, ptr_type_id, storage);
-			set_decoration(var_id, DecorationLocation, output.first.location);
-			if (output.first.component)
-				set_decoration(var_id, DecorationComponent, output.first.component);
+			set_decoration(var_id, DecorationLocation, out_loc);
+			if (out_comp)
+				set_decoration(var_id, DecorationComponent, out_comp);
 
 			meta.strip_array = true;
 			meta.allow_local_declaration = false;

@@ -43,9 +43,11 @@ enum MSLShaderVariableFormat
 {
 	MSL_SHADER_VARIABLE_FORMAT_OTHER = 0,
 	MSL_SHADER_VARIABLE_FORMAT_UINT8 = 1,
+	MSL_SHADER_VARIABLE_FORMAT_ANY8 = MSL_SHADER_VARIABLE_FORMAT_UINT8,
 	MSL_SHADER_VARIABLE_FORMAT_UINT16 = 2,
 	MSL_SHADER_VARIABLE_FORMAT_ANY16 = 3,
 	MSL_SHADER_VARIABLE_FORMAT_ANY32 = 4,
+	MSL_SHADER_VARIABLE_FORMAT_ANY64 = 5,
 
 	// Deprecated aliases.
 	MSL_VERTEX_FORMAT_OTHER = MSL_SHADER_VARIABLE_FORMAT_OTHER,
@@ -83,6 +85,11 @@ struct MSLShaderInterfaceVariable
 	BuiltIn builtin = BuiltInMax;
 	uint32_t vecsize = 0;
 	MSLShaderVariableRate rate = MSL_SHADER_VARIABLE_RATE_PER_VERTEX;
+	// Exact Metal C++ byte footprint/alignment for wholly-unwritten composite
+	// (Struct / Array / Matrix / EmptyStruct1B) Feeder VS outputs synthesized at :7585 (`Al` in
+	// {1, 2, 4, 8, 16, 32}, `Sz % Al == 0` -> `spvUnsafeArray<T_Al, Sz / Al>`). 0 = non-composite.
+	uint32_t composite_byte_size = 0;
+	uint32_t composite_byte_align = 0;
 };
 
 // Matches the binding index of a MSL resource for a binding within a descriptor set.
