@@ -9002,7 +9002,46 @@ bool CompilerGLSL::expression_is_non_value_type_array(uint32_t value_type_id, ui
 		}
 	}
 
-	auto *var = maybe_get_backing_variable(ptr);
+	uint32_t eff_ptr = ptr;
+	for (uint32_t hop = 0; hop < 16 && eff_ptr && !is_pointer(expression_type(eff_ptr)); hop++)
+	{
+		const auto *ce = maybe_get<SPIRExpression>(eff_ptr);
+		if (!ce || ce->unpacked_array_temporary)
+			break;
+		if (ce->loaded_from_ptr && ce->loaded_from_ptr != eff_ptr)
+		{
+			eff_ptr = ce->loaded_from_ptr;
+			break;
+		}
+		if (ce->access_chain_source_expr && ce->access_chain_source_expr != eff_ptr)
+		{
+			eff_ptr = ce->access_chain_source_expr;
+			continue;
+		}
+		break;
+	}
+
+	if (!backend.array_is_value_type_in_buffer_blocks)
+	{
+		if (maybe_get_backing_buffer_pointer(eff_ptr))
+			return true;
+
+		const auto &ptr_t = expression_type(eff_ptr);
+		const bool wg_native_ptr_array =
+		    backend.native_pointers && ptr_t.storage == StorageClassWorkgroup &&
+		    ((maybe_get<SPIRExpression>(eff_ptr) && get<SPIRExpression>(eff_ptr).access_chain_offset_member) ||
+		     (has_decoration(ptr_t.parent_type, DecorationArrayStride) &&
+		      (should_dereference(eff_ptr) ||
+		       maybe_get_backing_variable(eff_ptr) == nullptr ||
+		       maybe_get_backing_variable(eff_ptr)->storage != StorageClassWorkgroup)));
+		if (is_pointer(ptr_t) &&
+		    (ptr_t.storage == StorageClassStorageBuffer || ptr_t.storage == StorageClassUniform ||
+		     ptr_t.storage == StorageClassPushConstant || ptr_t.storage == StorageClassPhysicalStorageBuffer ||
+		     ptr_t.storage == StorageClassShaderRecordBufferKHR || wg_native_ptr_array))
+			return true;
+	}
+
+	auto *var = maybe_get_backing_variable(eff_ptr);
 	if (!var)
 		return false;
 
