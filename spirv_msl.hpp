@@ -635,6 +635,9 @@ public:
 		bool use_fast_math_pragmas = false;
 
 
+		// Enables fragment shader PerVertexKHR stage inputs lowered via Metal 4 vertex_value<T> (requires MSL 4.0+).
+		bool enable_per_vertex_inputs = false;
+
 		// Narrows SubgroupBallot masks/locals to 32-bit uint when max subgroup width <= 32.
 		bool subgroup_ballot_32bit = false;
 
@@ -2167,6 +2170,7 @@ protected:
 	std::unordered_set<uint32_t> psb_not_addr_only;
 	bool is_psb_address_only_value(uint32_t id);
 	std::unordered_set<uint32_t> pull_model_inputs;
+	std::unordered_set<uint32_t> per_vertex_inputs;
 	std::unordered_set<uint32_t> lazy_per_vertex_inputs;
 	struct PerVertexLeafInfo
 	{
@@ -2197,6 +2201,10 @@ protected:
 	std::vector<uint32_t> active_pv_path;
 	std::unordered_map<uint32_t, PerVertexChainInfo> lazy_per_vertex_chains;
 	std::unordered_set<uint32_t> recursive_inputs;
+	uint32_t build_msl_vertex_value_type(uint32_t type_id);
+	void emit_per_vertex_unflatten(const std::string &lhs_prefix, const std::string &lhs_suffix,
+	                               const std::string &ib_member_expr, const SPIRType &leaf_type,
+	                               uint32_t orig_vecsize = UINT32_MAX);
 	bool step_per_vertex_chain_type(uint32_t &cur_type_id, const uint32_t *indices, uint32_t count,
 	                                PerVertexChainInfo &info, bool stepping_from_root) const;
 	bool analyze_per_vertex_input_lazy_eligibility(const SPIRVariable &var) const;

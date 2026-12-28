@@ -784,6 +784,10 @@ spvc_result spvc_compiler_options_set_uint(spvc_compiler_options options, spvc_c
 	case SPVC_COMPILER_OPTION_MSL_FORCE_FRAGMENT_WITH_SIDE_EFFECTS_EXECUTION:
 		options->msl.force_fragment_with_side_effects_execution = value != 0;
 		break;
+	case SPVC_COMPILER_OPTION_MSL_ENABLE_PER_VERTEX_INPUTS:
+		options->msl.enable_per_vertex_inputs = value != 0;
+		break;
+
 	case SPVC_COMPILER_OPTION_MSL_AGX_SANITIZE_INFINITE_POSITION_W:
 		options->msl.agx_sanitize_infinite_position_w = value != 0;
 		break;

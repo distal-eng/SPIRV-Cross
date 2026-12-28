@@ -2036,6 +2036,7 @@ string CompilerMSL::compile()
 	// Create structs to hold input, output and uniform variables.
 	// Do output first to ensure out. is declared at top of entry function.
 	qual_pos_var_name = "";
+	per_vertex_inputs.clear();
 	lazy_per_vertex_inputs.clear();
 	per_vertex_leaf_members.clear();
 	qual_viewport_idx_var_name = "";
@@ -3211,6 +3212,54 @@ uint32_t CompilerMSL::build_msl_interpolant_type(uint32_t type_id, bool is_noper
 	return new_type_id;
 }
 
+uint32_t CompilerMSL::build_msl_vertex_value_type(uint32_t type_id)
+{
+	const auto &src_type = get<SPIRType>(type_id);
+	bool supported_base = false;
+	switch (src_type.basetype)
+	{
+	case SPIRType::Boolean:
+	case SPIRType::SByte:
+	case SPIRType::UByte:
+	case SPIRType::Char:
+	case SPIRType::Short:
+	case SPIRType::UShort:
+	case SPIRType::Int:
+	case SPIRType::UInt:
+	case SPIRType::Half:
+	case SPIRType::Float:
+		supported_base = true;
+		break;
+	default:
+		break;
+	}
+	if (!supported_base || !src_type.array.empty() || src_type.columns != 1 || src_type.vecsize < 1 || src_type.vecsize > 4)
+		SPIRV_CROSS_THROW("Unsupported PerVertexKHR underlying type in MSL.");
+
+	uint32_t new_type_id = ir.increase_bound_by(1);
+	SPIRType &type = set<SPIRType>(new_type_id, src_type);
+	type.basetype = SPIRType::VertexValue;
+	type.parent_type = type_id;
+	return new_type_id;
+}
+
+void CompilerMSL::emit_per_vertex_unflatten(const string &lhs_prefix, const string &lhs_suffix,
+                                            const string &ib_member_expr, const SPIRType &leaf_type,
+                                            uint32_t orig_vecsize)
+{
+	static const char *const kVertexIndexNames[3] = { "first", "second", "third" };
+	string swizzle;
+	if (orig_vecsize != UINT32_MAX)
+		swizzle = vector_swizzle(orig_vecsize, 0);
+
+	for (uint32_t v = 0; v < 3; v++)
+	{
+		string rhs = join(ib_member_expr, ".get(vertex_index::", kVertexIndexNames[v], ")", swizzle);
+		if (leaf_type.basetype == SPIRType::Boolean)
+			rhs = join(type_to_glsl(leaf_type), "(", rhs, ")");
+		statement(lhs_prefix, "[", v, "]", lhs_suffix, " = ", rhs, ";");
+	}
+}
 
 void CompilerMSL::analyze_address_escaped_input_vars()
 {
@@ -4037,6 +4086,142 @@ string CompilerMSL::format_i64_unpack_expr(const SPIRType &orig_t, const string 
 	return join(type_to_glsl(orig_t), "(as_type<", v2_name, ">(", to_u4(lo_expr, lo_vecsize), "), as_type<",
 	            v2_name, ">(", to_u4(hi_expr, hi_vecsize), "))");
 }
+
+void CompilerMSL::add_i64_split_leaf_to_interface_block(StorageClass storage, const string &ib_var_ref,
+                                                        SPIRType &ib_type, SPIRVariable &var,
+                                                        uint32_t orig_leaf_type_id, const string &base_mbr_name,
+                                                        const string &local_var_suffix, bool use_var_name_prefix,
+                                                        uint32_t locn, uint32_t comp, bool has_locn,
+                                                        bool is_per_vertex, bool emit_local_fixups,
+                                                        uint32_t var_mbr_idx, bool has_var_mbr_idx)
+{
+	const auto &orig_t = get<SPIRType>(orig_leaf_type_id);
+	bool two_slots = orig_t.vecsize >= 3;
+	uint32_t lo_need_vs = (orig_t.vecsize == 1) ? 2u : 4u;
+	uint32_t hi_need_vs = (orig_t.vecsize == 3) ? 2u : 4u;
+
+	auto resolve_slot_type = [&](uint32_t need_vs, uint32_t slot_locn, uint32_t slot_comp) -> uint32_t {
+		uint32_t slot_tid = get_or_create_uint_vec_type_id(need_vs);
+		if (storage == StorageClassInput && has_locn)
+		{
+			auto p_va = inputs_by_location.find({ slot_locn, slot_comp });
+			if (p_va != end(inputs_by_location) && p_va->second.vecsize >= 1 && p_va->second.vecsize <= 4)
+			{
+				if (p_va->second.vecsize != need_vs)
+					slot_tid = get_or_create_uint_vec_type_id(p_va->second.vecsize);
+			}
+		}
+		return slot_tid;
+	};
+
+	uint32_t lo_tid = resolve_slot_type(lo_need_vs, locn, comp);
+	uint32_t hi_tid = two_slots ? resolve_slot_type(hi_need_vs, locn + 1, 0u) : 0u;
+
+	auto emit_one_slot = [&](uint32_t half_idx, uint32_t slot_tid, uint32_t slot_locn, uint32_t slot_comp,
+	                         const string &raw_name) -> string {
+		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+		if (is_per_vertex)
+			ib_type.member_types.push_back(build_msl_vertex_value_type(slot_tid));
+		else
+			ib_type.member_types.push_back(slot_tid);
+
+		string mbr_name = allocate_synthesized_struct_member_name(ib_type.self, ib_mbr_idx, raw_name, false, true);
+		if (has_locn)
+		{
+			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, slot_locn);
+			if (slot_comp != 0)
+				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationComponent, slot_comp);
+			mark_location_as_used_by_shader(slot_locn, get<SPIRType>(slot_tid), storage);
+		}
+		if (storage != StorageClassInput || !is_per_vertex)
+			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
+
+		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
+		if (has_var_mbr_idx)
+			set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex,
+			                               var_mbr_idx);
+
+		active_stage_io_leaf_steps.push_back(StageIOLeafStep{ StageIOLeafStep::Split64Half, half_idx, orig_leaf_type_id });
+		record_stage_io_leaf_path(ib_type, ib_mbr_idx, active_stage_io_leaf_steps);
+		active_stage_io_leaf_steps.pop_back();
+		return mbr_name;
+	};
+
+	string lo_mbr_name = emit_one_slot(0u, lo_tid, locn, comp, two_slots ? join(base_mbr_name, "_lo") : base_mbr_name);
+	string hi_mbr_name;
+	if (two_slots)
+		hi_mbr_name = emit_one_slot(1u, hi_tid, locn + 1, 0u, join(base_mbr_name, "_hi"));
+
+	if (is_per_vertex)
+	{
+		PerVertexLeafInfo pv_info(join(ib_var_ref, ".", lo_mbr_name), lo_tid, orig_leaf_type_id, UINT32_MAX);
+		if (two_slots)
+		{
+			pv_info.hi_ib_member_expr = join(ib_var_ref, ".", hi_mbr_name);
+			pv_info.hi_ib_leaf_type_id = hi_tid;
+		}
+		record_per_vertex_leaf_member(var.self, active_pv_path, pv_info);
+	}
+
+	if (!emit_local_fixups)
+		return;
+
+	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+	uint32_t lo_vs = get<SPIRType>(lo_tid).vecsize;
+	uint32_t hi_vs = two_slots ? get<SPIRType>(hi_tid).vecsize : 0u;
+	uint32_t var_id = var.self;
+
+	if (storage == StorageClassInput)
+	{
+		if (is_per_vertex)
+		{
+			if (!lazy_per_vertex_inputs.count(var.self))
+			{
+				entry_func.fixup_hooks_in.push_back(
+				    [this, var_id, ib_var_ref, lo_mbr_name, hi_mbr_name, local_var_suffix, orig_leaf_type_id, lo_vs,
+				     hi_vs, two_slots]() {
+					    static const char *const kVertexIndexNames[3] = { "first", "second", "third" };
+					    const auto &ot = get<SPIRType>(orig_leaf_type_id);
+					    for (uint32_t v = 0; v < 3; v++)
+					    {
+						    string lo_e = join(ib_var_ref, ".", lo_mbr_name, ".get(vertex_index::", kVertexIndexNames[v], ")");
+						    string hi_e = two_slots ?
+						                      join(ib_var_ref, ".", hi_mbr_name, ".get(vertex_index::",
+						                           kVertexIndexNames[v], ")") :
+						                      string();
+						    statement(to_name(var_id), "[", v, "]", local_var_suffix, " = ",
+						              format_i64_unpack_expr(ot, lo_e, lo_vs, hi_e, hi_vs), ";");
+					    }
+				    });
+			}
+		}
+		else
+		{
+			entry_func.fixup_hooks_in.push_back(
+			    [this, var_id, ib_var_ref, lo_mbr_name, hi_mbr_name, local_var_suffix, use_var_name_prefix,
+			     orig_leaf_type_id, lo_vs, hi_vs, two_slots]() {
+				    const auto &ot = get<SPIRType>(orig_leaf_type_id);
+				    string lhs = use_var_name_prefix ? (to_name(var_id) + local_var_suffix) : local_var_suffix;
+				    string lo_e = join(ib_var_ref, ".", lo_mbr_name);
+				    string hi_e = two_slots ? join(ib_var_ref, ".", hi_mbr_name) : string();
+				    statement(lhs, " = ", format_i64_unpack_expr(ot, lo_e, lo_vs, hi_e, hi_vs), ";");
+			    });
+		}
+	}
+	else if (storage == StorageClassOutput)
+	{
+		entry_func.fixup_hooks_out.push_back(
+		    [this, var_id, ib_var_ref, lo_mbr_name, hi_mbr_name, local_var_suffix, use_var_name_prefix,
+		     orig_leaf_type_id, two_slots]() {
+			    const auto &ot = get<SPIRType>(orig_leaf_type_id);
+			    string rhs = use_var_name_prefix ? (to_name(var_id) + local_var_suffix) : local_var_suffix;
+			    statement(ib_var_ref, ".", lo_mbr_name, " = ", format_i64_pack_slot(ot, rhs, 0u), ";");
+			    if (two_slots)
+				    statement(ib_var_ref, ".", hi_mbr_name, " = ", format_i64_pack_slot(ot, rhs, 1u), ";");
+		    });
+	}
+}
+
 void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, const string &ib_var_ref,
                                                         SPIRType &ib_type, SPIRVariable &var, InterfaceBlockMeta &meta)
 {
@@ -4048,6 +4233,7 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	bool is_noperspective = has_decoration(var.self, DecorationNoPerspective);
 	bool is_centroid = has_decoration(var.self, DecorationCentroid);
 	bool is_sample = has_decoration(var.self, DecorationSample);
+	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
 
 	// Add a reference to the variable type to the interface struct.
 	uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
@@ -4055,7 +4241,7 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	var.basetype = type_id;
 
 	type_id = get_pointee_type_id(var.basetype);
-	if (meta.strip_array && is_array(get<SPIRType>(type_id)))
+	if ((meta.strip_array || is_per_vertex) && is_array(get<SPIRType>(type_id)))
 		type_id = get<SPIRType>(type_id).parent_type;
 	auto &type = get<SPIRType>(type_id);
 	uint32_t target_components = 0;
@@ -4069,6 +4255,41 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 
 	if (add_component_variable_to_interface_block(storage, ib_var_ref, var, type, meta))
 		return;
+
+	if (!is_builtin && is_i64_stage_io_leaf(type, storage))
+	{
+		if (!meta.strip_array)
+		{
+			if (is_per_vertex)
+			{
+				if (!lazy_per_vertex_inputs.count(var.self))
+				{
+					entry_func.add_local_variable(var.self);
+					entry_func.fixup_hooks_in.push_back([this, &var]() {
+						add_local_variable_name(var.self);
+						statement(variable_decl_function_local(var), ";");
+						var.deferred_declaration = false;
+					});
+				}
+			}
+			else
+			{
+				entry_func.add_local_variable(var.self);
+				vars_needing_early_declaration.push_back(var.self);
+			}
+			if (var.storage == StorageClassOutput && var.initializer != ID(0))
+			{
+				entry_func.fixup_hooks_in.push_back(
+				    [=, &var]() { statement(to_name(var.self), " = ", to_expression(var.initializer), ";"); });
+			}
+		}
+		bool has_locn = get_decoration_bitset(var.self).get(DecorationLocation);
+		uint32_t locn = has_locn ? get_decoration(var.self, DecorationLocation) : UINT32_MAX;
+		uint32_t comp = get_decoration(var.self, DecorationComponent);
+		add_i64_split_leaf_to_interface_block(storage, ib_var_ref, ib_type, var, type_id, to_expression(var.self), "",
+		                                      true, locn, comp, has_locn, is_per_vertex, !meta.strip_array, 0u, false);
+		return;
+	}
 
 	bool pad_fragment_output = has_decoration(var.self, DecorationLocation) &&
 	                           msl_options.pad_fragment_output_components &&
@@ -4088,6 +4309,8 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 
 	if (storage == StorageClassInput && pull_model_inputs.count(var.self))
 		ib_type.member_types.push_back(build_msl_interpolant_type(type_id, is_noperspective));
+	else if (is_per_vertex)
+		ib_type.member_types.push_back(build_msl_vertex_value_type(type_id));
 	else
 		ib_type.member_types.push_back(type_id);
 
@@ -4108,7 +4331,19 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 			qual_var_name += ".interpolate_at_center()";
 	}
 
-	if (padded_output || padded_input)
+	if (is_per_vertex)
+	{
+		if (!lazy_per_vertex_inputs.count(var.self))
+		{
+			entry_func.add_local_variable(var.self);
+			entry_func.fixup_hooks_in.push_back([this, &var]() {
+				add_local_variable_name(var.self);
+				statement(variable_decl_function_local(var), ";");
+				var.deferred_declaration = false;
+			});
+		}
+	}
+	else if (padded_output || padded_input)
 	{
 		entry_func.add_local_variable(var.self);
 		vars_needing_early_declaration.push_back(var.self);
@@ -4161,22 +4396,36 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	}
 
 	// Copy the variable location from the original variable to the member
+	uint32_t pv_orig_vecsize = UINT32_MAX;
+	uint32_t pv_leaf_type_id = type_id;
 	if (get_decoration_bitset(var.self).get(DecorationLocation))
 	{
 		uint32_t locn = get_decoration(var.self, DecorationLocation);
 		uint32_t comp = get_decoration(var.self, DecorationComponent);
 		if (storage == StorageClassInput)
 		{
-			type_id = ensure_correct_input_type(var.basetype, locn, comp, 0, meta.strip_array);
-			var.basetype = type_id;
-
-			type_id = get_pointee_type_id(type_id);
-			if (meta.strip_array && is_array(get<SPIRType>(type_id)))
-				type_id = get<SPIRType>(type_id).parent_type;
-			if (pull_model_inputs.count(var.self))
-				ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(type_id, is_noperspective);
+			if (is_per_vertex)
+			{
+				uint32_t orig_type_id = type_id;
+				uint32_t orig_vecsize = get<SPIRType>(orig_type_id).vecsize;
+				type_id = ensure_correct_input_type(type_id, locn, comp, 0, false);
+				if (type_id != orig_type_id)
+					pv_orig_vecsize = orig_vecsize;
+				ib_type.member_types[ib_mbr_idx] = build_msl_vertex_value_type(type_id);
+			}
 			else
-				ib_type.member_types[ib_mbr_idx] = type_id;
+			{
+				type_id = ensure_correct_input_type(var.basetype, locn, comp, 0, meta.strip_array);
+				var.basetype = type_id;
+
+				type_id = get_pointee_type_id(type_id);
+				if (meta.strip_array && is_array(get<SPIRType>(type_id)))
+					type_id = get<SPIRType>(type_id).parent_type;
+				if (pull_model_inputs.count(var.self))
+					ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(type_id, is_noperspective);
+				else
+					ib_type.member_types[ib_mbr_idx] = type_id;
+			}
 		}
 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
 		if (comp)
@@ -4194,6 +4443,17 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 		uint32_t locn = outputs_by_builtin[builtin].location;
 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
 		mark_location_as_used_by_shader(locn, type, storage);
+	}
+
+	if (is_per_vertex)
+	{
+		record_per_vertex_leaf_member(var.self, {}, { qual_var_name, type_id, pv_leaf_type_id, pv_orig_vecsize });
+		if (!lazy_per_vertex_inputs.count(var.self))
+		{
+			entry_func.fixup_hooks_in.push_back([=, &var]() {
+				emit_per_vertex_unflatten(to_name(var.self), "", qual_var_name, get<SPIRType>(pv_leaf_type_id), pv_orig_vecsize);
+			});
+		}
 	}
 
 	if (get_decoration_bitset(var.self).get(DecorationComponent))
@@ -4219,7 +4479,7 @@ void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, co
 	}
 
 	// Copy interpolation decorations if needed
-	if (storage != StorageClassInput || !pull_model_inputs.count(var.self))
+	if (storage != StorageClassInput || (!pull_model_inputs.count(var.self) && !is_per_vertex))
 	{
 		if (is_flat)
 			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
@@ -4239,39 +4499,43 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
                                                             InterfaceBlockMeta &meta)
 {
 	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
-	auto &var_type = meta.strip_array ? get_variable_element_type(var) : get_variable_data_type(var);
+	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
+	auto &var_type = (meta.strip_array || is_per_vertex) ? get_variable_element_type(var) : get_variable_data_type(var);
 	uint32_t elem_cnt = 0;
 
 	if (add_component_variable_to_interface_block(storage, ib_var_ref, var, var_type, meta))
 		return;
 
-	if (is_matrix(var_type))
+	struct CompositeDimSpec
 	{
-		if (is_array(var_type))
-			SPIRV_CROSS_THROW("MSL cannot emit arrays-of-matrices in input and output variables.");
-
-		elem_cnt = var_type.columns;
+		StageIOLeafStep::Kind kind;
+		uint32_t count;
+		uint32_t next_type_id;
+	};
+	SmallVector<CompositeDimSpec> dims;
+	const SPIRType *usable_type = &var_type;
+	if (usable_type->pointer)
+		usable_type = &get<SPIRType>(usable_type->parent_type);
+	while (is_array(*usable_type))
+	{
+		uint32_t dim_len = to_array_size_literal(*usable_type, uint32_t(usable_type->array.size()) - 1);
+		dims.push_back(CompositeDimSpec{ StageIOLeafStep::ArrayElem, dim_len, usable_type->parent_type });
+		usable_type = &get<SPIRType>(usable_type->parent_type);
 	}
-	else if (is_array(var_type))
+	if (is_matrix(*usable_type))
 	{
-		if (var_type.array.size() != 1)
-			SPIRV_CROSS_THROW("MSL cannot emit arrays-of-arrays in input and output variables.");
-
-		elem_cnt = to_array_size_literal(var_type);
+		dims.push_back(CompositeDimSpec{ StageIOLeafStep::MatrixCol, usable_type->columns, usable_type->parent_type });
+		usable_type = &get<SPIRType>(usable_type->parent_type);
 	}
 
 	bool is_builtin = is_builtin_variable(var);
 	BuiltIn builtin = BuiltIn(get_decoration(var.self, DecorationBuiltIn));
-	bool is_flat = has_decoration(var.self, DecorationFlat);
+	bool is_per_prim_in = storage == StorageClassInput && get_execution_model() == ExecutionModelFragment &&
+	                      has_decoration(var.self, DecorationPerPrimitiveEXT);
+	bool is_flat = has_decoration(var.self, DecorationFlat) || is_per_prim_in;
 	bool is_noperspective = has_decoration(var.self, DecorationNoPerspective);
 	bool is_centroid = has_decoration(var.self, DecorationCentroid);
 	bool is_sample = has_decoration(var.self, DecorationSample);
-
-	auto *usable_type = &var_type;
-	if (usable_type->pointer)
-		usable_type = &get<SPIRType>(usable_type->parent_type);
-	while (is_array(*usable_type) || is_matrix(*usable_type))
-		usable_type = &get<SPIRType>(usable_type->parent_type);
 
 	// If a builtin, force it to have the proper name.
 	if (is_builtin)
@@ -4299,151 +4563,30 @@ void CompilerMSL::add_composite_variable_to_interface_block(StorageClass storage
 	}
 	else if (!meta.strip_array)
 	{
-		// Only flatten/unflatten IO composites for non-tessellation cases where arrays are not stripped.
-		entry_func.add_local_variable(var.self);
-		// We need to declare the variable early and at entry-point scope.
-		vars_needing_early_declaration.push_back(var.self);
-	}
-
-	for (uint32_t i = 0; i < elem_cnt; i++)
-	{
-		// Add a reference to the variable type to the interface struct.
-		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
-
-		uint32_t target_components = 0;
-		bool padded_output = false;
-		uint32_t type_id = usable_type->self;
-
-		// Check if we need to pad fragment output to match a certain number of components.
-		if (get_decoration_bitset(var.self).get(DecorationLocation) && msl_options.pad_fragment_output_components &&
-		    get_entry_point().model == ExecutionModelFragment && storage == StorageClassOutput)
+		if (is_per_vertex)
 		{
-			uint32_t locn = get_decoration(var.self, DecorationLocation) + i;
-			target_components = get_target_components_for_fragment_location(locn);
-			if (usable_type->vecsize < target_components)
+			if (!lazy_per_vertex_inputs.count(var.self))
 			{
-				// Make a new type here.
-				type_id = build_extended_vector_type(usable_type->self, target_components);
-				padded_output = true;
+				entry_func.add_local_variable(var.self);
+				entry_func.fixup_hooks_in.push_back([this, &var]() {
+					add_local_variable_name(var.self);
+					statement(variable_decl_function_local(var), ";");
+					var.deferred_declaration = false;
+				});
 			}
 		}
-
-		if (storage == StorageClassInput && pull_model_inputs.count(var.self))
-			ib_type.member_types.push_back(build_msl_interpolant_type(get_pointee_type_id(type_id), is_noperspective));
 		else
-			ib_type.member_types.push_back(get_pointee_type_id(type_id));
-
-		// Give the member a name
-		string mbr_name = ensure_valid_name(join(to_expression(var.self), "_", i), "m");
-		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
-
-		// There is no qualified alias since we need to flatten the internal array on return.
-		if (get_decoration_bitset(var.self).get(DecorationLocation))
 		{
-			uint32_t locn = get_decoration(var.self, DecorationLocation) + i;
-			uint32_t comp = get_decoration(var.self, DecorationComponent);
-			if (storage == StorageClassInput)
-			{
-				var.basetype = ensure_correct_input_type(var.basetype, locn, comp, 0, meta.strip_array);
-				uint32_t mbr_type_id = ensure_correct_input_type(usable_type->self, locn, comp, 0, meta.strip_array);
-				if (storage == StorageClassInput && pull_model_inputs.count(var.self))
-					ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(mbr_type_id, is_noperspective);
-				else
-					ib_type.member_types[ib_mbr_idx] = mbr_type_id;
-			}
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
-			if (comp)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationComponent, comp);
-			mark_location_as_used_by_shader(locn, *usable_type, storage);
-		}
-		else if (is_builtin && is_tessellation_shader() && storage == StorageClassInput && inputs_by_builtin.count(builtin))
-		{
-			uint32_t locn = inputs_by_builtin[builtin].location + i;
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
-			mark_location_as_used_by_shader(locn, *usable_type, storage);
-		}
-		else if (is_builtin && capture_output_to_buffer && storage == StorageClassOutput && outputs_by_builtin.count(builtin))
-		{
-			uint32_t locn = outputs_by_builtin[builtin].location + i;
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, locn);
-			mark_location_as_used_by_shader(locn, *usable_type, storage);
-		}
-		else if (is_builtin && (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance))
-		{
-			// Declare the Clip/CullDistance as [[user(clip/cullN)]].
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationBuiltIn, builtin);
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, i);
-		}
-
-		if (get_decoration_bitset(var.self).get(DecorationIndex))
-		{
-			uint32_t index = get_decoration(var.self, DecorationIndex);
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, index);
-		}
-
-		if (storage != StorageClassInput || !pull_model_inputs.count(var.self))
-		{
-			// Copy interpolation decorations if needed
-			if (is_flat)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
-			if (is_noperspective)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationNoPerspective);
-			if (is_centroid)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationCentroid);
-			if (is_sample)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
-		}
-
-		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
-
-		// Only flatten/unflatten IO composites for non-tessellation cases where arrays are not stripped.
-		if (!meta.strip_array)
-		{
-			switch (storage)
-			{
-			case StorageClassInput:
-				entry_func.fixup_hooks_in.push_back([=, &var]() {
-					if (pull_model_inputs.count(var.self))
-					{
-						string lerp_call;
-						if (is_centroid)
-							lerp_call = ".interpolate_at_centroid()";
-						else if (is_sample)
-							lerp_call = join(".interpolate_at_sample(", to_expression(builtin_sample_id_id), ")");
-						else
-							lerp_call = ".interpolate_at_center()";
-						statement(to_name(var.self), "[", i, "] = ", ib_var_ref, ".", mbr_name, lerp_call, ";");
-					}
-					else
-					{
-						statement(to_name(var.self), "[", i, "] = ", ib_var_ref, ".", mbr_name, ";");
-					}
-				});
-				break;
-
-			case StorageClassOutput:
-				entry_func.fixup_hooks_out.push_back([=, &var]() {
-					if (padded_output)
-					{
-						auto &padded_type = this->get<SPIRType>(type_id);
-						statement(
-						    ib_var_ref, ".", mbr_name, " = ",
-						    remap_swizzle(padded_type, usable_type->vecsize, join(to_name(var.self), "[", i, "]")),
-						    ";");
-					}
-					else if (flatten_from_ib_var)
-						statement(ib_var_ref, ".", mbr_name, " = ", ib_var_ref, ".", flatten_from_ib_mbr_name, "[", i,
-						          "];");
-					else
-						statement(ib_var_ref, ".", mbr_name, " = ", to_name(var.self), "[", i, "];");
-				});
-				break;
-
-			default:
-				break;
-			}
+			// Only flatten/unflatten IO composites for non-tessellation cases where arrays are not stripped.
+			entry_func.add_local_variable(var.self);
+			// We need to declare the variable early and at entry-point scope.
+			vars_needing_early_declaration.push_back(var.self);
 		}
 	}
+
+	uint32_t flat_idx = 0;
+	uint32_t loc_offset = 0;
+	(void)elem_cnt;
 }
 
 void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass storage,
@@ -4464,7 +4607,7 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 	                       has_member_decoration(var_type.self, mbr_idx, DecorationPerPrimitiveEXT));
 	bool is_flat = interpolation_qual.get(DecorationFlat) ||
 	               has_member_decoration(var_type.self, mbr_idx, DecorationFlat) ||
-	               has_decoration(var.self, DecorationFlat);
+	               has_decoration(var.self, DecorationFlat) || is_per_prim_in;
 	bool is_noperspective = interpolation_qual.get(DecorationNoPerspective) ||
 	                        has_member_decoration(var_type.self, mbr_idx, DecorationNoPerspective) ||
 	                        has_decoration(var.self, DecorationNoPerspective);
@@ -4488,30 +4631,30 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 	uint32_t mbr_type_id = var_type.member_types[mbr_idx];
 	auto &mbr_type = get<SPIRType>(mbr_type_id);
 
-	bool mbr_is_indexable = false;
-	uint32_t elem_cnt = 1;
-	if (is_matrix(mbr_type))
+	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
+	bool has_member_loc_decor = has_member_decoration(var_type.self, mbr_idx, DecorationLocation);
+	bool has_var_loc_decor = has_decoration(var.self, DecorationLocation);
+	if (has_member_loc_decor)
+		location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
+	else if (location == UINT32_MAX && has_var_loc_decor)
+		location = get_accumulated_member_location(var, mbr_idx, meta.strip_array || is_per_vertex);
+
+	struct CompositeDimSpec
 	{
-		if (is_array(mbr_type))
-			SPIRV_CROSS_THROW("MSL cannot emit arrays-of-matrices in input and output variables.");
-
-		mbr_is_indexable = true;
-		elem_cnt = mbr_type.columns;
-	}
-	else if (is_array(mbr_type))
+		StageIOLeafStep::Kind kind;
+		uint32_t count;
+		uint32_t next_type_id;
+	};
+	SmallVector<CompositeDimSpec> arr_dims;
+	const SPIRType *cur_type = &mbr_type;
+	if (cur_type->pointer)
+		cur_type = &get<SPIRType>(cur_type->parent_type);
+	while (is_array(*cur_type))
 	{
-		if (mbr_type.array.size() != 1)
-			SPIRV_CROSS_THROW("MSL cannot emit arrays-of-arrays in input and output variables.");
-
-		mbr_is_indexable = true;
-		elem_cnt = to_array_size_literal(mbr_type);
+		uint32_t dim_len = to_array_size_literal(*cur_type, uint32_t(cur_type->array.size()) - 1);
+		arr_dims.push_back(CompositeDimSpec{ StageIOLeafStep::ArrayElem, dim_len, cur_type->parent_type });
+		cur_type = &get<SPIRType>(cur_type->parent_type);
 	}
-
-	auto *usable_type = &mbr_type;
-	if (usable_type->pointer)
-		usable_type = &get<SPIRType>(usable_type->parent_type);
-	while (is_array(*usable_type) || is_matrix(*usable_type))
-		usable_type = &get<SPIRType>(usable_type->parent_type);
 
 	bool flatten_from_ib_var = false;
 	string flatten_from_ib_mbr_name;
@@ -4534,165 +4677,244 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 			return;
 	}
 
-	// Recursively handle nested structures.
-	if (mbr_type.basetype == SPIRType::Struct)
+	// Recursively handle nested structures (including N-D arrays of nested structs).
+	if (cur_type->basetype == SPIRType::Struct)
 	{
-		for (uint32_t i = 0; i < elem_cnt; i++)
-		{
-			string mbr_name = append_member_name(mbr_name_qual, var_type, mbr_idx) + (mbr_is_indexable ? join("_", i) : "");
-			string var_chain = join(var_chain_qual, ".", to_member_name(var_type, mbr_idx), (mbr_is_indexable ? join("[", i, "]") : ""));
-			uint32_t sub_mbr_cnt = uint32_t(mbr_type.member_types.size());
-			for (uint32_t sub_mbr_idx = 0; sub_mbr_idx < sub_mbr_cnt; sub_mbr_idx++)
-			{
-				add_composite_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
-																 var, mbr_type, sub_mbr_idx,
-																 meta, mbr_name, var_chain,
-																 location, var_mbr_idx, inherited_qual);
-				// FIXME: Recursive structs and tessellation breaks here.
-				var_mbr_idx++;
-			}
-		}
+		SPIRType &nested_struct = get<SPIRType>(cur_type->self);
+		string base_mbr_name = append_member_name(mbr_name_qual, var_type, mbr_idx);
+		string base_var_chain = join(var_chain_qual, ".", to_member_name(var_type, mbr_idx));
+		std::function<void(size_t, const string &, const string &)> emit_nested_struct =
+		    [&](size_t depth, const string &cur_name, const string &cur_chain) {
+			    if (depth < arr_dims.size())
+			    {
+				    const auto &d = arr_dims[depth];
+				    for (uint32_t i = 0; i < d.count; i++)
+				    {
+					    active_stage_io_leaf_steps.push_back(StageIOLeafStep{ d.kind, i, d.next_type_id });
+					    active_pv_path.push_back(i);
+					    emit_nested_struct(depth + 1, join(cur_name, "_", i), join(cur_chain, "[", i, "]"));
+					    active_pv_path.pop_back();
+					    active_stage_io_leaf_steps.pop_back();
+				    }
+				    return;
+			    }
+			    uint32_t sub_mbr_cnt = uint32_t(nested_struct.member_types.size());
+			    for (uint32_t sub_mbr_idx = 0; sub_mbr_idx < sub_mbr_cnt; sub_mbr_idx++)
+			    {
+				    active_stage_io_leaf_steps.push_back(
+				        StageIOLeafStep{ StageIOLeafStep::Member, sub_mbr_idx, nested_struct.member_types[sub_mbr_idx] });
+				    active_pv_path.push_back(sub_mbr_idx);
+				    add_composite_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
+				                                                     var, nested_struct, sub_mbr_idx,
+				                                                     meta, cur_name, cur_chain,
+				                                                     location, var_mbr_idx, inherited_qual);
+				    active_pv_path.pop_back();
+				    active_stage_io_leaf_steps.pop_back();
+				    // FIXME: Recursive structs and tessellation breaks here.
+				    var_mbr_idx++;
+			    }
+		    };
+		emit_nested_struct(0, base_mbr_name, base_var_chain);
 		return;
 	}
 
-	for (uint32_t i = 0; i < elem_cnt; i++)
+	if (is_matrix(*cur_type))
 	{
-		// Add a reference to the variable type to the interface struct.
-		uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
-		if (storage == StorageClassInput && pull_model_inputs.count(var.self))
-			ib_type.member_types.push_back(build_msl_interpolant_type(usable_type->self, is_noperspective));
-		else
-			ib_type.member_types.push_back(usable_type->self);
-
-		// Give the member a name
-		string mbr_name = ensure_valid_name(append_member_name(mbr_name_qual, var_type, mbr_idx) + (mbr_is_indexable ? join("_", i) : ""), "m");
-		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
-
-		// The SPIRV location of interface variable, used to obtain the initial
-		// MSL location (the location variable) and interface matching
-		uint32_t ir_location = UINT32_MAX;
-		bool has_member_loc_decor = has_member_decoration(var_type.self, mbr_idx, DecorationLocation);
-		bool has_var_loc_decor = has_decoration(var.self, DecorationLocation);
-		uint32_t orig_vecsize = UINT32_MAX;
-
-		// If we haven't established a location base yet, do so here.
-		if (location == UINT32_MAX)
-		{
-			if (has_member_loc_decor)
-				ir_location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
-			else if (has_var_loc_decor)
-				ir_location = get_accumulated_member_location(var, mbr_idx, meta.strip_array);
-			else if (is_builtin)
-			{
-				if (is_tessellation_shader() && storage == StorageClassInput && inputs_by_builtin.count(builtin))
-					ir_location = inputs_by_builtin[builtin].location;
-				else if (capture_output_to_buffer && storage == StorageClassOutput && outputs_by_builtin.count(builtin))
-					ir_location = outputs_by_builtin[builtin].location;
-			}
-		}
-
-		// Once we determine the location of the first member within nested structures,
-		// from a var of the topmost structure, the remaining flattened members of
-		// the nested structures will have consecutive location values. At this point,
-		// we've recursively tunnelled into structs, arrays, and matrices, and are
-		// down to a single location for each member now.
-		if (location == UINT32_MAX && ir_location != UINT32_MAX)
-			location = ir_location + i;
-
-		if (storage == StorageClassInput && (has_member_loc_decor || has_var_loc_decor))
-		{
-			uint32_t component = 0;
-			uint32_t orig_mbr_type_id = usable_type->self;
-
-			if (has_member_loc_decor)
-				component = get_member_decoration(var_type.self, mbr_idx, DecorationComponent);
-
-			var.basetype = ensure_correct_input_type(var.basetype, location, component, 0, meta.strip_array);
-			mbr_type_id = ensure_correct_input_type(usable_type->self, location, component, 0, meta.strip_array);
-
-			// For members of the composite interface block, we only change the interface block type
-			// when interface matching happens. In the meantime, we store the original vector size
-			// and insert a swizzle when loading from metal interface block (see fixup below)
-			if (mbr_type_id != orig_mbr_type_id)
-				orig_vecsize = get<SPIRType>(orig_mbr_type_id).vecsize;
-
-			if (storage == StorageClassInput && pull_model_inputs.count(var.self))
-				ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(mbr_type_id, is_noperspective);
-			else
-				ib_type.member_types[ib_mbr_idx] = mbr_type_id;
-		}
-
-		if ((!is_builtin && location != UINT32_MAX) || (is_builtin && ir_location != UINT32_MAX))
-		{
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, location);
-			mark_location_as_used_by_shader(location, *usable_type, storage);
-			location++;
-		}
-		else if (is_builtin && (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance))
-		{
-			// Declare the Clip/CullDistance as [[user(clip/cullN)]].
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationBuiltIn, builtin);
-			set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, i);
-		}
-
-		if (has_member_decoration(var_type.self, mbr_idx, DecorationComponent))
-			SPIRV_CROSS_THROW("DecorationComponent on matrices and arrays is not supported.");
-
-		if (storage != StorageClassInput || !pull_model_inputs.count(var.self))
-		{
-			// Copy interpolation decorations if needed
-			if (is_flat)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
-			if (is_noperspective)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationNoPerspective);
-			if (is_centroid)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationCentroid);
-			if (is_sample)
-				set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
-		}
-
-		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
-		set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, var_mbr_idx);
-
-		// Unflatten or flatten from [[stage_in]] or [[stage_out]] as appropriate.
-		if (!meta.strip_array && meta.allow_local_declaration)
-		{
-			string var_chain = join(var_chain_qual, ".", to_member_name(var_type, mbr_idx), (mbr_is_indexable ? join("[", i, "]") : ""));
-			switch (storage)
-			{
-			case StorageClassInput:
-				entry_func.fixup_hooks_in.push_back([=, &var]() {
-					string lerp_call;
-					string swizzle;
-					if (pull_model_inputs.count(var.self))
-					{
-						if (is_centroid)
-							lerp_call = ".interpolate_at_centroid()";
-						else if (is_sample)
-							lerp_call = join(".interpolate_at_sample(", to_expression(builtin_sample_id_id), ")");
-						else
-							lerp_call = ".interpolate_at_center()";
-					}
-					if (orig_vecsize != UINT32_MAX)
-						swizzle = vector_swizzle(orig_vecsize, 0);
-					statement(var_chain, " = ", ib_var_ref, ".", mbr_name, lerp_call, swizzle, ";");
-				});
-				break;
-
-			case StorageClassOutput:
-				entry_func.fixup_hooks_out.push_back([=]() {
-					if (flatten_from_ib_var)
-						statement(ib_var_ref, ".", mbr_name, " = ", ib_var_ref, ".", flatten_from_ib_mbr_name, "[", i, "];");
-					else
-						statement(ib_var_ref, ".", mbr_name, " = ", var_chain, ";");
-				});
-				break;
-
-			default:
-				break;
-			}
-		}
+		arr_dims.push_back(CompositeDimSpec{ StageIOLeafStep::MatrixCol, cur_type->columns, cur_type->parent_type });
+		cur_type = &get<SPIRType>(cur_type->parent_type);
 	}
+	const SPIRType *usable_type = cur_type;
+
+	string base_mbr_name = append_member_name(mbr_name_qual, var_type, mbr_idx);
+	string base_var_chain = join(var_chain_qual, ".", to_member_name(var_type, mbr_idx));
+	uint32_t flat_idx = 0;
+	std::function<void(size_t, const string &, const string &)> emit_member_leaves =
+	    [&](size_t depth, const string &name_suffix, const string &index_chain) {
+		    if (depth < arr_dims.size())
+		    {
+			    const auto &d = arr_dims[depth];
+			    for (uint32_t i = 0; i < d.count; i++)
+			    {
+				    active_stage_io_leaf_steps.push_back(StageIOLeafStep{ d.kind, i, d.next_type_id });
+				    active_pv_path.push_back(i);
+				    emit_member_leaves(depth + 1, join(name_suffix, "_", i), join(index_chain, "[", i, "]"));
+				    active_pv_path.pop_back();
+				    active_stage_io_leaf_steps.pop_back();
+			    }
+			    return;
+		    }
+
+		    uint32_t i = flat_idx++;
+		    if (!is_builtin && is_i64_stage_io_leaf(*usable_type, storage))
+		    {
+			    bool has_locn = (location != UINT32_MAX);
+			    uint32_t comp = has_member_decoration(var_type.self, mbr_idx, DecorationComponent) ?
+			                        get_member_decoration(var_type.self, mbr_idx, DecorationComponent) :
+			                        0u;
+			    add_i64_split_leaf_to_interface_block(storage, ib_var_ref, ib_type, var, usable_type->self,
+			                                          base_mbr_name + name_suffix, base_var_chain + index_chain, false,
+			                                          location, comp, has_locn, is_per_vertex,
+			                                          !meta.strip_array && meta.allow_local_declaration, var_mbr_idx,
+			                                          true);
+			    if (has_locn)
+				    location += type_to_location_count(*usable_type);
+			    return;
+		    }
+
+		    // Add a reference to the variable type to the interface struct.
+		    uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+		    uint32_t leaf_type_id = usable_type->self;
+		    if (storage == StorageClassInput && pull_model_inputs.count(var.self))
+			    ib_type.member_types.push_back(build_msl_interpolant_type(leaf_type_id, is_noperspective));
+		    else if (is_per_vertex)
+			    ib_type.member_types.push_back(build_msl_vertex_value_type(leaf_type_id));
+		    else
+			    ib_type.member_types.push_back(leaf_type_id);
+
+		    // Give the member a name
+		    string mbr_name = allocate_synthesized_struct_member_name(
+		        ib_type.self, ib_mbr_idx, base_mbr_name + name_suffix, is_builtin, true);
+
+		    // The SPIRV location of interface variable, used to obtain the initial
+		    // MSL location (the location variable) and interface matching
+		    uint32_t ir_location = UINT32_MAX;
+		    uint32_t orig_vecsize = UINT32_MAX;
+		    uint32_t pv_orig_leaf_type_id = leaf_type_id;
+		    uint32_t pv_ib_leaf_type_id = leaf_type_id;
+
+		    if (location == UINT32_MAX && is_builtin)
+		    {
+			    if (is_tessellation_shader() && storage == StorageClassInput && inputs_by_builtin.count(builtin))
+				    ir_location = inputs_by_builtin[builtin].location;
+			    else if (capture_output_to_buffer && storage == StorageClassOutput && outputs_by_builtin.count(builtin))
+				    ir_location = outputs_by_builtin[builtin].location;
+			    if (ir_location != UINT32_MAX)
+				    location = ir_location + i;
+		    }
+
+		    if (storage == StorageClassInput && (has_member_loc_decor || has_var_loc_decor || location != UINT32_MAX))
+		    {
+			    uint32_t component = 0;
+			    uint32_t orig_mbr_type_id = leaf_type_id;
+
+			    if (has_member_decoration(var_type.self, mbr_idx, DecorationComponent))
+				    component = get_member_decoration(var_type.self, mbr_idx, DecorationComponent);
+
+			    if (!is_per_vertex)
+				    var.basetype = ensure_correct_input_type(var.basetype, location, component, 0, meta.strip_array);
+			    uint32_t adj_type_id = ensure_correct_input_type(leaf_type_id, location, component, 0,
+			                                                     meta.strip_array && !is_per_vertex);
+
+			    if (adj_type_id != orig_mbr_type_id)
+				    orig_vecsize = get<SPIRType>(orig_mbr_type_id).vecsize;
+
+			    if (storage == StorageClassInput && pull_model_inputs.count(var.self))
+				    ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(adj_type_id, is_noperspective);
+			    else if (is_per_vertex)
+			    {
+				    pv_ib_leaf_type_id = adj_type_id;
+				    ib_type.member_types[ib_mbr_idx] = build_msl_vertex_value_type(adj_type_id);
+			    }
+			    else
+				    ib_type.member_types[ib_mbr_idx] = adj_type_id;
+		    }
+
+		    if ((!is_builtin && location != UINT32_MAX) || (is_builtin && ir_location != UINT32_MAX))
+		    {
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationLocation, location);
+			    mark_location_as_used_by_shader(location, get<SPIRType>(leaf_type_id), storage);
+			    location++;
+		    }
+		    else if (is_builtin && (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance))
+		    {
+			    // Declare the Clip/CullDistance as [[user(clip/cullN)]].
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationBuiltIn, builtin);
+			    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationIndex, i);
+		    }
+
+		    if (has_member_decoration(var_type.self, mbr_idx, DecorationComponent))
+		    {
+			    if (is_matrix(mbr_type))
+				    SPIRV_CROSS_THROW("DecorationComponent on matrices and arrays is not supported.");
+			    uint32_t comp = get_member_decoration(var_type.self, mbr_idx, DecorationComponent);
+			    if (comp)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationComponent, comp);
+		    }
+
+		    if (storage != StorageClassInput || (!pull_model_inputs.count(var.self) && !is_per_vertex))
+		    {
+			    // Copy interpolation decorations if needed
+			    if (is_flat)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationFlat);
+			    if (is_noperspective)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationNoPerspective);
+			    if (is_centroid)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationCentroid);
+			    if (is_sample)
+				    set_member_decoration(ib_type.self, ib_mbr_idx, DecorationSample);
+		    }
+
+		    set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
+		    set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, var_mbr_idx);
+		    if (!active_stage_io_leaf_steps.empty())
+			    record_stage_io_leaf_path(ib_type, ib_mbr_idx, active_stage_io_leaf_steps);
+
+		    if (is_per_vertex)
+		    {
+			    record_per_vertex_leaf_member(var.self, active_pv_path,
+			                                  { join(ib_var_ref, ".", mbr_name), pv_ib_leaf_type_id, pv_orig_leaf_type_id,
+			                                    orig_vecsize });
+		    }
+
+		    // Unflatten or flatten from [[stage_in]] or [[stage_out]] as appropriate.
+		    if (!meta.strip_array && meta.allow_local_declaration)
+		    {
+			    string var_chain = base_var_chain + index_chain;
+			    switch (storage)
+			    {
+			    case StorageClassInput:
+				    if (is_per_vertex && lazy_per_vertex_inputs.count(var.self))
+					    break;
+				    entry_func.fixup_hooks_in.push_back([=, &var]() {
+					    if (is_per_vertex)
+					    {
+						    emit_per_vertex_unflatten(to_name(var.self), var_chain, join(ib_var_ref, ".", mbr_name),
+						                              get<SPIRType>(leaf_type_id), orig_vecsize);
+						    return;
+					    }
+					    string lerp_call;
+					    string swizzle;
+					    if (pull_model_inputs.count(var.self))
+					    {
+						    if (is_centroid)
+							    lerp_call = ".interpolate_at_centroid()";
+						    else if (is_sample)
+							    lerp_call = join(".interpolate_at_sample(", to_expression(builtin_sample_id_id), ")");
+						    else
+							    lerp_call = ".interpolate_at_center()";
+					    }
+					    if (orig_vecsize != UINT32_MAX)
+						    swizzle = vector_swizzle(orig_vecsize, 0);
+					    statement(var_chain, " = ", ib_var_ref, ".", mbr_name, lerp_call, swizzle, ";");
+				    });
+				    break;
+
+			    case StorageClassOutput:
+				    entry_func.fixup_hooks_out.push_back([=]() {
+					    if (flatten_from_ib_var)
+						    statement(ib_var_ref, ".", mbr_name, " = ", ib_var_ref, ".", flatten_from_ib_mbr_name,
+						              index_chain, ";");
+					    else
+						    statement(ib_var_ref, ".", mbr_name, " = ", var_chain, ";");
+				    });
+				    break;
+
+			    default:
+				    break;
+			    }
+		    }
+	    };
+	emit_member_leaves(0, "", "");
 }
 
 void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass storage,
@@ -4707,8 +4929,11 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 
 	BuiltIn builtin = BuiltInMax;
 	bool is_builtin = is_member_builtin(var_type, mbr_idx, &builtin);
-	bool is_flat =
-	    has_member_decoration(var_type.self, mbr_idx, DecorationFlat) || has_decoration(var.self, DecorationFlat);
+	bool is_per_prim_in = storage == StorageClassInput && get_execution_model() == ExecutionModelFragment &&
+	                      (has_decoration(var.self, DecorationPerPrimitiveEXT) ||
+	                       has_member_decoration(var_type.self, mbr_idx, DecorationPerPrimitiveEXT));
+	bool is_flat = has_member_decoration(var_type.self, mbr_idx, DecorationFlat) ||
+	               has_decoration(var.self, DecorationFlat) || is_per_prim_in;
 	bool is_noperspective = has_member_decoration(var_type.self, mbr_idx, DecorationNoPerspective) ||
 	                        has_decoration(var.self, DecorationNoPerspective);
 	bool is_centroid = has_member_decoration(var_type.self, mbr_idx, DecorationCentroid) ||
@@ -4717,18 +4942,46 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 	    has_member_decoration(var_type.self, mbr_idx, DecorationSample) || has_decoration(var.self, DecorationSample);
 
 	// Add a reference to the member to the interface struct.
+	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
 	uint32_t mbr_type_id = var_type.member_types[mbr_idx];
-	uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
 	mbr_type_id = ensure_correct_builtin_type(mbr_type_id, builtin);
 	var_type.member_types[mbr_idx] = mbr_type_id;
+
+	if (!is_builtin && is_i64_stage_io_leaf(get<SPIRType>(mbr_type_id), storage))
+	{
+		bool has_member_loc_decor = has_member_decoration(var_type.self, mbr_idx, DecorationLocation);
+		bool has_var_loc_decor = has_decoration(var.self, DecorationLocation);
+		if (has_member_loc_decor)
+			location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
+		else if (location == UINT32_MAX && has_var_loc_decor)
+			location = get_accumulated_member_location(var, mbr_idx, meta.strip_array || is_per_vertex);
+
+		bool has_locn = (location != UINT32_MAX);
+		uint32_t comp = has_member_decoration(var_type.self, mbr_idx, DecorationComponent) ?
+		                    get_member_decoration(var_type.self, mbr_idx, DecorationComponent) :
+		                    0u;
+		add_i64_split_leaf_to_interface_block(storage, ib_var_ref, ib_type, var, mbr_type_id,
+		                                      append_member_name(mbr_name_qual, var_type, mbr_idx),
+		                                      var_chain_qual + "." + to_member_name(var_type, mbr_idx), false, location,
+		                                      comp, has_locn, is_per_vertex,
+		                                      !meta.strip_array && meta.allow_local_declaration, var_mbr_idx, true);
+		if (has_locn)
+			location += type_to_location_count(get<SPIRType>(mbr_type_id));
+		return;
+	}
+
+	uint32_t ib_mbr_idx = uint32_t(ib_type.member_types.size());
+	uint32_t leaf_type_id = mbr_type_id;
 	if (storage == StorageClassInput && pull_model_inputs.count(var.self))
 		ib_type.member_types.push_back(build_msl_interpolant_type(mbr_type_id, is_noperspective));
+	else if (is_per_vertex)
+		ib_type.member_types.push_back(build_msl_vertex_value_type(mbr_type_id));
 	else
 		ib_type.member_types.push_back(mbr_type_id);
 
 	// Give the member a name
-	string mbr_name = ensure_valid_name(append_member_name(mbr_name_qual, var_type, mbr_idx), "m");
-	set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+	string mbr_name = allocate_synthesized_struct_member_name(
+	    ib_type.self, ib_mbr_idx, append_member_name(mbr_name_qual, var_type, mbr_idx), is_builtin, true);
 
 	// Update the original variable reference to include the structure reference
 	string qual_var_name = ib_var_ref + "." + mbr_name;
@@ -4749,11 +5002,12 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 	bool has_member_loc_decor = has_member_decoration(var_type.self, mbr_idx, DecorationLocation);
 	bool has_var_loc_decor = has_decoration(var.self, DecorationLocation);
 	uint32_t orig_vecsize = UINT32_MAX;
+	uint32_t pv_ib_leaf_type_id = leaf_type_id;
 
 	if (has_member_loc_decor)
 		ir_location = get_member_decoration(var_type.self, mbr_idx, DecorationLocation);
 	else if (has_var_loc_decor)
-		ir_location = get_accumulated_member_location(var, mbr_idx, meta.strip_array);
+		ir_location = get_accumulated_member_location(var, mbr_idx, meta.strip_array || is_per_vertex);
 	else if (is_builtin)
 	{
 		if (is_tessellation_shader() && storage == StorageClassInput && inputs_by_builtin.count(builtin))
@@ -4767,7 +5021,9 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 	// the nested structures will have consecutive location values. At this point,
 	// we've recursively tunnelled into structs, arrays, and matrices, and are
 	// down to a single location for each member now.
-	if (location == UINT32_MAX && ir_location != UINT32_MAX)
+	if (has_member_loc_decor)
+		location = ir_location;
+	else if (location == UINT32_MAX && ir_location != UINT32_MAX)
 		location = ir_location;
 
 	if (storage == StorageClassInput && (has_member_loc_decor || has_var_loc_decor))
@@ -4778,7 +5034,7 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 		if (has_member_loc_decor)
 			component = get_member_decoration(var_type.self, mbr_idx, DecorationComponent);
 
-		mbr_type_id = ensure_correct_input_type(mbr_type_id, location, component, 0, meta.strip_array);
+		mbr_type_id = ensure_correct_input_type(mbr_type_id, location, component, 0, meta.strip_array && !is_per_vertex);
 
 		// For members of the composite interface block, we only change the interface block type
 		// when interface matching happens. In the meantime, we store the original vector size
@@ -4788,9 +5044,18 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 
 		if (storage == StorageClassInput && pull_model_inputs.count(var.self))
 			ib_type.member_types[ib_mbr_idx] = build_msl_interpolant_type(mbr_type_id, is_noperspective);
+		else if (is_per_vertex)
+		{
+			pv_ib_leaf_type_id = mbr_type_id;
+			ib_type.member_types[ib_mbr_idx] = build_msl_vertex_value_type(mbr_type_id);
+		}
 		else
 			ib_type.member_types[ib_mbr_idx] = mbr_type_id;
 	}
+
+	if (is_per_vertex)
+		record_per_vertex_leaf_member(var.self, active_pv_path,
+		                              { qual_var_name, pv_ib_leaf_type_id, leaf_type_id, orig_vecsize });
 
 	bool flatten_stage_out = false;
 	string var_chain = var_chain_qual + "." + to_member_name(var_type, mbr_idx);
@@ -4806,7 +5071,15 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 		switch (storage)
 		{
 		case StorageClassInput:
-			entry_func.fixup_hooks_in.push_back([=]() {
+			if (is_per_vertex && lazy_per_vertex_inputs.count(var.self))
+				break;
+			entry_func.fixup_hooks_in.push_back([=, &var]() {
+				if (is_per_vertex)
+				{
+					emit_per_vertex_unflatten(to_name(var.self), var_chain, qual_var_name,
+					                          get<SPIRType>(leaf_type_id), orig_vecsize);
+					return;
+				}
 				string swizzle;
 				// Insert swizzle for widened interface block vector from interface matching
 				if (orig_vecsize != UINT32_MAX)
@@ -4878,7 +5151,7 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 		}
 	}
 
-	if (storage != StorageClassInput || !pull_model_inputs.count(var.self))
+	if (storage != StorageClassInput || (!pull_model_inputs.count(var.self) && !is_per_vertex))
 	{
 		// Copy interpolation decorations if needed
 		if (is_flat)
@@ -4942,7 +5215,7 @@ void CompilerMSL::add_tess_level_input_to_interface_block(const std::string &ib_
 			ib_type.member_types.push_back(type_id);
 
 			// Give the member a name
-			set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+			mbr_name = allocate_synthesized_struct_member_name(ib_type.self, ib_mbr_idx, mbr_name, true, true);
 
 			// We cannot decorate both, but the important part is that
 			// it's marked as builtin so we can get automatic attribute assignment if needed.
@@ -4968,7 +5241,7 @@ void CompilerMSL::add_tess_level_input_to_interface_block(const std::string &ib_
 		ib_type.member_types.push_back(type_id);
 
 		// Give the member a name
-		set_member_name(ib_type.self, ib_mbr_idx, mbr_name);
+		mbr_name = allocate_synthesized_struct_member_name(ib_type.self, ib_mbr_idx, mbr_name, true, true);
 		set_member_decoration(ib_type.self, ib_mbr_idx, DecorationBuiltIn, builtin);
 
 		mark_locations(new_var_type);
@@ -5085,9 +5358,23 @@ void CompilerMSL::emit_local_masked_variable(const SPIRVariable &masked_var, boo
 		entry_func.add_local_variable(masked_var.self);
 	}
 
+	bool is_per_vertex = masked_var.storage == StorageClassInput && per_vertex_inputs.count(masked_var.self) != 0;
 	if (!threadgroup_storage)
 	{
-		vars_needing_early_declaration.push_back(masked_var.self);
+		if (is_per_vertex)
+		{
+			uint32_t masked_var_id = masked_var.self;
+			entry_func.fixup_hooks_in.push_back([this, masked_var_id]() {
+				auto &mv = get<SPIRVariable>(masked_var_id);
+				add_local_variable_name(masked_var_id);
+				statement(variable_decl_function_local(mv), ";");
+				mv.deferred_declaration = false;
+			});
+		}
+		else
+		{
+			vars_needing_early_declaration.push_back(masked_var.self);
+		}
 	}
 	else if (masked_var.initializer)
 	{
@@ -5116,10 +5403,25 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
                                                   SPIRVariable &var, InterfaceBlockMeta &meta)
 {
 	auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+	if (storage == StorageClassInput && has_decoration(var.self, DecorationPerVertexKHR))
+	{
+		if (get_execution_model() != ExecutionModelFragment || !msl_options.enable_per_vertex_inputs)
+			SPIRV_CROSS_THROW("PerVertexKHR decoration is not supported in MSL.");
+		if (!msl_options.supports_msl_version(4, 0))
+			SPIRV_CROSS_THROW("PerVertexKHR decoration requires MSL 4.0.");
+		auto &full_type = get_variable_data_type(var);
+		if (full_type.array.empty() ||
+		    to_array_size_literal(full_type, uint32_t(full_type.array.size()) - 1) != 3)
+			SPIRV_CROSS_THROW("PerVertexKHR input must be an outer array of 3 elements.");
+		per_vertex_inputs.insert(var.self);
+		if (analyze_per_vertex_input_lazy_eligibility(var))
+			lazy_per_vertex_inputs.insert(var.self);
+	}
+	bool is_per_vertex = storage == StorageClassInput && per_vertex_inputs.count(var.self) != 0;
 	// Tessellation control I/O variables and tessellation evaluation per-point inputs are
 	// usually declared as arrays. In these cases, we want to add the element type to the
 	// interface block, since in Metal it's the interface block itself which is arrayed.
-	auto &var_type = meta.strip_array ? get_variable_element_type(var) : get_variable_data_type(var);
+	auto &var_type = (meta.strip_array || is_per_vertex) ? get_variable_element_type(var) : get_variable_data_type(var);
 	bool is_builtin = is_builtin_variable(var);
 	auto builtin = BuiltIn(get_decoration(var.self, DecorationBuiltIn));
 	bool is_block = has_decoration(var_type.self, DecorationBlock);
@@ -5149,9 +5451,6 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 		ensure_struct_members_valid_vecsizes(get_variable_data_type(var), locn);
 	}
 
-	if (storage == StorageClassInput && has_decoration(var.self, DecorationPerVertexKHR))
-		SPIRV_CROSS_THROW("PerVertexKHR decoration is not supported in MSL.");
-
 	// If variable names alias, they will end up with wrong names in the interface struct, because
 	// there might be aliases in the member name cache and there would be a mismatch in fixup_in code.
 	// Make sure to register the variables as unique resource names ahead of time.
@@ -5166,7 +5465,8 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 		active_pv_path.clear();
 		bool block_requires_flattening =
 		    variable_storage_requires_stage_io(storage) || (is_block && var_type.array.empty());
-		bool needs_local_declaration = !is_builtin && block_requires_flattening && meta.allow_local_declaration;
+		bool needs_local_declaration = !is_builtin && block_requires_flattening && meta.allow_local_declaration &&
+		                               !(is_per_vertex && lazy_per_vertex_inputs.count(var.self));
 
 		if (needs_local_declaration)
 		{
@@ -5193,104 +5493,120 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 			bool masked_block = false;
 			uint32_t location = UINT32_MAX;
 			uint32_t var_mbr_idx = 0;
-			uint32_t elem_cnt = 1;
-			if (is_matrix(var_type))
-			{
-				if (is_array(var_type))
-					SPIRV_CROSS_THROW("MSL cannot emit arrays-of-matrices in input and output variables.");
 
-				elem_cnt = var_type.columns;
+			struct StructArrDim
+			{
+				uint32_t count;
+				uint32_t next_type_id;
+			};
+			SmallVector<StructArrDim> struct_dims;
+			const SPIRType *leaf_struct_ptr = &var_type;
+			while (is_array(*leaf_struct_ptr))
+			{
+				uint32_t dim_len = to_array_size_literal(*leaf_struct_ptr, uint32_t(leaf_struct_ptr->array.size()) - 1);
+				struct_dims.push_back(StructArrDim{ dim_len, leaf_struct_ptr->parent_type });
+				leaf_struct_ptr = &get<SPIRType>(leaf_struct_ptr->parent_type);
 			}
-			else if (is_array(var_type))
-			{
-				if (var_type.array.size() != 1)
-					SPIRV_CROSS_THROW("MSL cannot emit arrays-of-arrays in input and output variables.");
+			SPIRType &leaf_struct_type = get<SPIRType>(leaf_struct_ptr->self);
 
-				elem_cnt = to_array_size_literal(var_type);
-			}
+			const string var_name = to_name(var.self);
+			std::function<void(size_t, const string &, const string &)> emit_struct_elems =
+			    [&](size_t depth, const string &mbr_name_qual, const string &var_chain_qual) {
+				    if (depth < struct_dims.size())
+				    {
+					    const auto &d = struct_dims[depth];
+					    for (uint32_t elem_idx = 0; elem_idx < d.count; elem_idx++)
+					    {
+						    active_stage_io_leaf_steps.push_back(
+						        StageIOLeafStep{ StageIOLeafStep::ArrayElem, elem_idx, d.next_type_id });
+						    active_pv_path.push_back(elem_idx);
+						    emit_struct_elems(depth + 1, join(mbr_name_qual, "_", elem_idx),
+						                      join(var_chain_qual, "[", elem_idx, "]"));
+						    active_pv_path.pop_back();
+						    active_stage_io_leaf_steps.pop_back();
+					    }
+					    return;
+				    }
 
-			for (uint32_t elem_idx = 0; elem_idx < elem_cnt; elem_idx++)
-			{
-				// Flatten the struct members into the interface struct
-				for (uint32_t mbr_idx = 0; mbr_idx < uint32_t(var_type.member_types.size()); mbr_idx++)
-				{
-					builtin = BuiltInMax;
-					is_builtin = is_member_builtin(var_type, mbr_idx, &builtin);
-					auto &mbr_type = get<SPIRType>(var_type.member_types[mbr_idx]);
+				    // Flatten the struct members into the interface struct
+				    for (uint32_t mbr_idx = 0; mbr_idx < uint32_t(leaf_struct_type.member_types.size()); mbr_idx++)
+				    {
+					    BuiltIn mbr_bi = BuiltInMax;
+					    bool mbr_is_builtin = is_member_builtin(leaf_struct_type, mbr_idx, &mbr_bi);
+					    auto &mbr_type = get<SPIRType>(leaf_struct_type.member_types[mbr_idx]);
 
 					if (storage == StorageClassOutput && is_stage_output_block_member_masked(var, mbr_idx, meta.strip_array))
 					{
 						location = UINT32_MAX; // Skip this member and resolve location again on next var member
 
-						if (is_block)
-							masked_block = true;
+						    location = UINT32_MAX; // Skip this member and resolve location again on next var member
 
-						// Non-builtin block output variables are just ignored, since they will still access
-						// the block variable as-is. They're just not flattened.
-						if (is_builtin && !meta.strip_array)
-						{
-							// Emit a fake variable instead.
-							uint32_t ids = ir.increase_bound_by(2);
-							uint32_t ptr_type_id = ids + 0;
-							uint32_t var_id = ids + 1;
+						    if (is_block)
+							    masked_block = true;
 
-							auto ptr_type = mbr_type;
-							ptr_type.pointer = true;
-							ptr_type.pointer_depth++;
-							ptr_type.parent_type = var_type.member_types[mbr_idx];
-							ptr_type.storage = StorageClassOutput;
+						    // Non-builtin block output variables are just ignored, since they will still access
+						    // the block variable as-is. They're just not flattened.
+						    if (mbr_is_builtin && !meta.strip_array)
+						    {
+							    // Emit a fake variable instead.
+							    uint32_t ids = ir.increase_bound_by(2);
+							    uint32_t ptr_type_id = ids + 0;
+							    uint32_t var_id = ids + 1;
 
-							uint32_t initializer = 0;
-							if (var.initializer)
-								if (auto *c = maybe_get<SPIRConstant>(var.initializer))
-									initializer = c->subconstants[mbr_idx];
+							    auto ptr_type = mbr_type;
+							    ptr_type.pointer = true;
+							    ptr_type.pointer_depth++;
+							    ptr_type.parent_type = leaf_struct_type.member_types[mbr_idx];
+							    ptr_type.storage = StorageClassOutput;
 
-							set<SPIRType>(ptr_type_id, ptr_type);
-							set<SPIRVariable>(var_id, ptr_type_id, StorageClassOutput, initializer);
-							entry_func.add_local_variable(var_id);
-							vars_needing_early_declaration.push_back(var_id);
-							set_name(var_id, builtin_to_glsl(builtin, StorageClassOutput));
-							set_decoration(var_id, DecorationBuiltIn, builtin);
-						}
-					}
-					else if (!is_builtin || has_active_builtin(builtin, storage))
-					{
-						bool is_composite_type = is_matrix(mbr_type) || is_array(mbr_type) || mbr_type.basetype == SPIRType::Struct;
-						bool attribute_load_store =
-								storage == StorageClassInput && get_execution_model() != ExecutionModelFragment;
-						bool storage_is_stage_io = variable_storage_requires_stage_io(storage);
+							    uint32_t initializer = 0;
+							    if (var.initializer)
+								    if (auto *c = maybe_get<SPIRConstant>(var.initializer))
+									    initializer = c->subconstants[mbr_idx];
 
-						// Clip/CullDistance always need to be declared as user attributes.
-						if (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance)
-							is_builtin = false;
+							    set<SPIRType>(ptr_type_id, ptr_type);
+							    set<SPIRVariable>(var_id, ptr_type_id, StorageClassOutput, initializer);
+							    entry_func.add_local_variable(var_id);
+							    vars_needing_early_declaration.push_back(var_id);
+							    set_name(var_id, builtin_to_glsl(mbr_bi, StorageClassOutput));
+							    set_decoration(var_id, DecorationBuiltIn, mbr_bi);
+						    }
+					    }
+					    else if (!mbr_is_builtin || has_active_builtin(mbr_bi, storage))
+					    {
+						    bool is_composite_type = is_matrix(mbr_type) || is_array(mbr_type) || mbr_type.basetype == SPIRType::Struct;
+						    bool attribute_load_store =
+						        storage == StorageClassInput && get_execution_model() != ExecutionModelFragment;
+						    bool storage_is_stage_io = variable_storage_requires_stage_io(storage);
 
-						const string var_name = to_name(var.self);
-						string mbr_name_qual = var_name;
-						string var_chain_qual = var_name;
-						if (elem_cnt > 1)
-						{
-							mbr_name_qual += join("_", elem_idx);
-							var_chain_qual += join("[", elem_idx, "]");
-						}
+						    // Clip/CullDistance always need to be declared as user attributes.
+						    if (mbr_bi == BuiltInClipDistance || mbr_bi == BuiltInCullDistance)
+							    mbr_is_builtin = false;
 
-						if ((!is_builtin || attribute_load_store) && storage_is_stage_io && is_composite_type)
-						{
-							add_composite_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
-							                                                 var, var_type, mbr_idx, meta,
+						    active_stage_io_leaf_steps.push_back(
+						        StageIOLeafStep{ StageIOLeafStep::Member, mbr_idx, leaf_struct_type.member_types[mbr_idx] });
+						    active_pv_path.push_back(mbr_idx);
+						    if ((!mbr_is_builtin || attribute_load_store) && storage_is_stage_io && is_composite_type)
+						    {
+							    add_composite_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
+							                                                     var, leaf_struct_type, mbr_idx, meta,
+							                                                     mbr_name_qual, var_chain_qual,
+							                                                     location, var_mbr_idx, {});
+						    }
+						    else
+						    {
+							    add_plain_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
+							                                                 var, leaf_struct_type, mbr_idx, meta,
 							                                                 mbr_name_qual, var_chain_qual,
-							                                                 location, var_mbr_idx, {});
-						}
-						else
-						{
-							add_plain_member_variable_to_interface_block(storage, ib_var_ref, ib_type,
-							                                             var, var_type, mbr_idx, meta,
-							                                             mbr_name_qual, var_chain_qual,
-							                                             location, var_mbr_idx);
-						}
-					}
-					var_mbr_idx++;
-				}
-			}
+							                                                 location, var_mbr_idx);
+						    }
+						    active_pv_path.pop_back();
+						    active_stage_io_leaf_steps.pop_back();
+					    }
+					    var_mbr_idx++;
+				    }
+			    };
+			emit_struct_elems(0, var_name, is_per_vertex ? string("") : var_name);
 
 			// If we're redirecting a block, we might still need to access the original block
 			// variable if we're masking some members.
@@ -5531,7 +5847,7 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 		// Barycentric inputs must be emitted in stage-in, because they can have interpolation arguments.
 		if (is_active && (bi_type == BuiltInBaryCoordKHR || bi_type == BuiltInBaryCoordNoPerspKHR))
 		{
-			if (has_seen_barycentric)
+			if (has_seen_barycentric && !msl_options.supports_msl_version(4, 0))
 				SPIRV_CROSS_THROW("Cannot declare both BaryCoordNV and BaryCoordNoPerspNV in same shader in MSL.");
 			has_seen_barycentric = true;
 			hidden = false;
@@ -35454,10 +35770,11 @@ string CompilerMSL::member_attribute_qualifier(const SPIRType &type, uint32_t in
 				if (!quals.empty())
 					quals += ", ";
 
-				if (builtin == BuiltInBaryCoordNoPerspKHR || builtin == BuiltInBaryCoordKHR)
+				if ((builtin == BuiltInBaryCoordNoPerspKHR || builtin == BuiltInBaryCoordKHR) &&
+				    !msl_options.supports_msl_version(4, 0))
 					SPIRV_CROSS_THROW("Centroid interpolation not supported for barycentrics in MSL.");
 
-				if (has_member_decoration(type.self, index, DecorationNoPerspective))
+				if (has_member_decoration(type.self, index, DecorationNoPerspective) || builtin == BuiltInBaryCoordNoPerspKHR)
 					quals += "centroid_no_perspective";
 				else
 					quals += "centroid_perspective";
@@ -35467,10 +35784,11 @@ string CompilerMSL::member_attribute_qualifier(const SPIRType &type, uint32_t in
 				if (!quals.empty())
 					quals += ", ";
 
-				if (builtin == BuiltInBaryCoordNoPerspKHR || builtin == BuiltInBaryCoordKHR)
+				if ((builtin == BuiltInBaryCoordNoPerspKHR || builtin == BuiltInBaryCoordKHR) &&
+				    !msl_options.supports_msl_version(4, 0))
 					SPIRV_CROSS_THROW("Sample interpolation not supported for barycentrics in MSL.");
 
-				if (has_member_decoration(type.self, index, DecorationNoPerspective))
+				if (has_member_decoration(type.self, index, DecorationNoPerspective) || builtin == BuiltInBaryCoordNoPerspKHR)
 					quals += "sample_no_perspective";
 				else
 					quals += "sample_perspective";
@@ -37177,6 +37495,7 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 {
 	// Builtin variables
 	SmallVector<pair<SPIRVariable *, BuiltIn>, 8> active_builtins;
+	bool emitted_frag_coord = false;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if (var.storage != StorageClassInput)
 			return;
@@ -37199,6 +37518,8 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 
 			if (is_direct_input_builtin(bi_type))
 			{
+				if (bi_type == BuiltInFragCoord)
+					emitted_frag_coord = true;
 				if (!ep_args.empty())
 					ep_args += ", ";
 
@@ -37262,6 +37583,14 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 
 	if (needs_base_instance_arg == TriState::Yes)
 		ep_args += built_in_func_arg(BuiltInBaseInstance, !ep_args.empty());
+
+	// Apple AGX omits 1/w perspective normalization on [[barycentric_coord]]
+	// (center_perspective / centroid_perspective / sample_perspective) unless
+	// [[position]] (or a live perspective user varying) is also in the fragment
+	// signature, returning (b_np.x / w0, b_np.y / w1, 1 - b_np.x / w0 - b_np.y / w1).
+	if (get_execution_model() == ExecutionModelFragment && !emitted_frag_coord &&
+	    active_input_builtins.get(BuiltInBaryCoordKHR))
+		ep_args += built_in_func_arg(BuiltInFragCoord, !ep_args.empty());
 
 	if (msl_options.emulate_reversed_depth_viewport && stage_out_var_id && !capture_output_to_buffer &&
 	    is_vertex_like_shader() && !qual_pos_var_name.empty())
@@ -39897,6 +40226,9 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 	case SPIRType::Interpolant:
 		return join("interpolant<", type_to_glsl(get<SPIRType>(type.parent_type), id), ", interpolation::",
 		            has_decoration(type.self, DecorationNoPerspective) ? "no_perspective" : "perspective", ">");
+
+	case SPIRType::VertexValue:
+		return join("vertex_value<", type_to_glsl(get<SPIRType>(type.parent_type), id, true), ">");
 
 	// Scalars
 	case SPIRType::Boolean:
@@ -45292,6 +45624,15 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 				auto *var = self.maybe_get_backing_variable(args[4]);
 				if (var)
 				{
+					if (self.is_builtin_variable(*var))
+					{
+						auto bi = BuiltIn(compiler.get_decoration(var->self, DecorationBuiltIn));
+						if (bi == BuiltInBaryCoordKHR || bi == BuiltInBaryCoordNoPerspKHR)
+							SPIRV_CROSS_THROW("Pull-model interpolation is not supported for barycentric builtins in MSL.");
+					}
+					if (compiler.has_decoration(var->self, DecorationPerVertexKHR))
+						SPIRV_CROSS_THROW("Pull-model interpolation is not supported for PerVertexKHR inputs in MSL.");
+
 					self.pull_model_inputs.insert(var->self);
 					auto &var_type = self.get_variable_element_type(*var);
 					// In addition, if this variable has a 'Sample' decoration, we need the sample ID
@@ -54729,7 +55070,58 @@ void CompilerMSL::emit_mesh_outputs()
 
 			BuiltIn builtin = BuiltInMax;
 			std::string access;
-			if (orig_type.basetype == SPIRType::Struct)
+			uint32_t i64_orig_tid = 0;
+			uint32_t i64_half_idx = 0;
+			if (has_extended_member_decoration(type_vert.self, index, SPIRVCrossDecorationInterfaceLeafUID))
+			{
+				uint32_t leaf_uid =
+				    get_extended_member_decoration(type_vert.self, index, SPIRVCrossDecorationInterfaceLeafUID);
+				const auto &steps = stage_io_leaf_paths.at(leaf_uid);
+				auto &orig_elem_t = get_variable_element_type(orig);
+				uint32_t cur_tid = orig_elem_t.self;
+				for (const auto &st : steps)
+				{
+					if (st.kind == StageIOLeafStep::Member)
+					{
+						auto &st_type = get<SPIRType>(cur_tid);
+						BuiltIn mbi = BuiltInMax;
+						if (has_member_decoration(st_type.self, st.index, DecorationBuiltIn))
+							mbi = BuiltIn(get_member_decoration(st_type.self, st.index, DecorationBuiltIn));
+						if (mbi != BuiltInMax)
+						{
+							builtin = mbi;
+							access += "." + builtin_to_glsl(mbi, StorageClassOutput);
+						}
+						else
+							access += "." + to_member_name(st_type, st.index);
+						cur_tid = st.type_id;
+					}
+					else if (st.kind == StageIOLeafStep::ArrayElem || st.kind == StageIOLeafStep::MatrixCol)
+					{
+						access += join("[", st.index, "]");
+						cur_tid = st.type_id;
+					}
+					else if (st.kind == StageIOLeafStep::Split64Half)
+					{
+						i64_orig_tid = st.type_id;
+						i64_half_idx = st.index;
+					}
+				}
+				if (builtin == BuiltInMax)
+				{
+					if (has_decoration(orig.self, DecorationBuiltIn))
+						builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
+					else if (has_member_decoration(type_vert.self, index, DecorationBuiltIn))
+						builtin = BuiltIn(get_member_decoration(type_vert.self, index, DecorationBuiltIn));
+				}
+				if (has_member_decoration(type_vert.self, index, DecorationIndex) && builtin == BuiltInClipDistance)
+				{
+					const uint32_t orig_index = get_member_decoration(type_vert.self, index, DecorationIndex);
+						statement("spvV.", builtin_to_glsl(builtin, StorageClassOutput), "[", orig_index, "] = ",
+						          to_name(orig_var), "[spvVI]", access, ";");
+				}
+			}
+			else if (orig_type.basetype == SPIRType::Struct)
 			{
 				if (has_member_decoration(orig_type.self, orig_id, DecorationBuiltIn))
 					builtin = BuiltIn(get_member_decoration(orig_type.self, orig_id, DecorationBuiltIn));
@@ -54756,12 +55148,12 @@ void CompilerMSL::emit_mesh_outputs()
 				}
 			}
 
-			statement("spvV.", to_member_name(type_vert, index), " = ", to_name(orig_var), "[spvVI]", access, ";");
-			if (options.vertex.flip_vert_y && builtin == BuiltInPosition)
-			{
-				statement("spvV.", to_member_name(type_vert, index), ".y = -(", "spvV.",
-				          to_member_name(type_vert, index), ".y);", "    // Invert Y-axis for Metal");
-			}
+			std::string vert_rhs = join(to_name(orig_var), "[spvVI]", access);
+			if (i64_orig_tid != 0)
+				vert_rhs = format_i64_pack_slot(get<SPIRType>(i64_orig_tid), vert_rhs, i64_half_idx);
+			statement("spvV.", to_member_name(type_vert, index), " = ", vert_rhs, ";");
+			if (builtin == BuiltInPosition)
+				emit_position_transform_statements(join("spvV.", to_member_name(type_vert, index)));
 		}
 		statement("spvMesh.set_vertex(spvVI, spvV);");
 		end_scope();
