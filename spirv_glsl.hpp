@@ -848,6 +848,7 @@ protected:
 
 	const char *index_to_swizzle(uint32_t index);
 	std::string remap_swizzle(const SPIRType &result_type, uint32_t input_components, const std::string &expr);
+	bool should_forward_decl_id_for_type(const SPIRType &type) const;
 	std::string declare_temporary(uint32_t type, uint32_t id);
 	bool can_declare_inline_temporary(uint32_t id) const;
 	void emit_uninitialized_temporary(uint32_t type, uint32_t id);
@@ -907,6 +908,7 @@ protected:
 	bool type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth = 0) const;
 	bool type_can_zero_initialize(const SPIRType &type) const;
 	virtual bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const;
+	virtual const char *temporary_declaration_prefix(uint32_t) const { return ""; }
 
 	bool buffer_is_packing_standard(const SPIRType &type, BufferPackingStandard packing,
 	                                uint32_t *failed_index = nullptr, uint32_t start_offset = 0,
@@ -1076,6 +1078,10 @@ protected:
 	void emit_while_loop_initializers(const SPIRBlock &block);
 	std::string undef_loop_variable_initializer_suffix(const SPIRVariable &var);
 	bool for_loop_initializers_are_same_type(const SPIRBlock &block);
+	virtual bool loop_initializer_requires_standalone_decl(const SPIRVariable &)
+	{
+		return false;
+	}
 	bool optimize_read_modify_write(const SPIRType &type, const std::string &lhs, const std::string &rhs);
 	void fixup_image_load_store_access();
 
@@ -1108,6 +1114,13 @@ protected:
 
 	bool expression_is_constant_null(uint32_t id) const;
 	bool expression_is_non_value_type_array(uint32_t value_type_id, uint32_t ptr);
+	bool type_is_non_assignable_array(const SPIRType &type) const;
+	void emit_non_assignable_array_expr_copy(const SPIRType &type, const std::string &lhs_expr,
+	                                         const std::string &rhs_expr, uint32_t depth = 0u);
+	void emit_non_assignable_array_phi_assign(const SPIRType &type, uint32_t lhs_id, const std::string &lhs_expr,
+	                                          uint32_t rhs_id, const std::string &rhs_expr,
+	                                          bool rhs_is_temp_copy);
+	bool allow_loop_variable_initializer(const SPIRVariable &var) const override;
 	virtual void emit_store_statement(uint32_t lhs_expression, uint32_t rhs_expression);
 
 	uint32_t get_integer_width_for_instruction(const Instruction &instr) const;

@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -1629,7 +1630,7 @@ bool Parser::variable_storage_is_aliased(const SPIRVariable &v) const
 	auto *type_meta = ir.find_meta(type.self);
 
 	bool ssbo = v.storage == StorageClassStorageBuffer ||
-	            (type_meta && type_meta->decoration.decoration_flags.get(DecorationBufferBlock));
+	            (type.pointer_depth <= 1 && type_meta && type_meta->decoration.decoration_flags.get(DecorationBufferBlock));
 	bool image = type.basetype == SPIRType::Image;
 	bool counter = type.basetype == SPIRType::AtomicCounter;
 

@@ -371,6 +371,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	suppressed_usage_tracking.clear();
 	buffer_pointer_variables.clear();
 	physical_storage_buffer_dependees.clear();
+	variable_pointer_dependees.clear();
 	reset_psb_provenance_cache();
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
@@ -5605,7 +5606,10 @@ string CompilerGLSL::to_pointer_expression(uint32_t id, bool register_expression
 {
 	auto &type = expression_type(id);
 	if (is_pointer(type) && expression_is_lvalue(id) && !should_dereference(id))
+	{
+		flush_variable_declaration(id);
 		return address_of_expression(to_enclosed_expression(id, register_expression_read));
+	}
 	else
 		return to_unpacked_expression(id, register_expression_read);
 }
@@ -5614,7 +5618,10 @@ string CompilerGLSL::to_enclosed_pointer_expression(uint32_t id, bool register_e
 {
 	auto &type = expression_type(id);
 	if (is_pointer(type) && expression_is_lvalue(id) && !should_dereference(id))
+	{
+		flush_variable_declaration(id);
 		return address_of_expression(to_enclosed_expression(id, register_expression_read));
+	}
 	else
 		return to_enclosed_unpacked_expression(id, register_expression_read);
 }
@@ -6350,9 +6357,10 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 		// Should look at ArrayStride here as well, but it's possible to declare a constant struct
 		// with Offset = 0, using no ArrayStride on the enclosed array type.
 		// A particular CTS test hits this scenario.
-		bool array_type_decays = inside_block_like_struct_scope &&
-		                         is_array(type) &&
-		                         !backend.array_is_value_type_in_buffer_blocks;
+		bool array_type_decays = (inside_block_like_struct_scope &&
+		                          is_array(type) &&
+		                          !backend.array_is_value_type_in_buffer_blocks) ||
+		                         (backend.native_pointers && type_is_array_of_pointers(type));
 
 		// Allow Metal to use the array<T> template to make arrays a value type
 		bool needs_trailing_tracket = false;
@@ -6401,7 +6409,10 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 			auto &elem = c.subconstants[c.replicated ? 0 : i];
 			if (auto *op = maybe_get<SPIRConstantOp>(elem))
 			{
-				res += constant_op_expression(*op);
+				const auto &op_type = get<SPIRType>(op->basetype);
+				bool inline_cop = backend.can_declare_arrays_inline || op->opcode == OpCompositeInsert ||
+				                  is_array(op_type) || op_type.basetype == SPIRType::Struct;
+				res += inline_cop ? constant_op_expression(*op) : to_name(elem);
 			}
 			else if (maybe_get<SPIRUndef>(elem) != nullptr)
 			{
@@ -6410,7 +6421,15 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 			else
 			{
 				auto &subc = get<SPIRConstant>(elem);
-				if (subc.specialization && !expression_is_forwarded(elem))
+				const auto &subc_type = get<SPIRType>(subc.constant_type);
+				bool elem_is_offset_struct_array =
+				    is_array(subc_type) && !backend.array_is_value_type_in_buffer_blocks &&
+				    (inside_block_like_struct_scope ||
+				     (!is_array(type) && type.basetype == SPIRType::Struct &&
+				      has_member_decoration(type.self, subconstant_index, DecorationOffset)));
+				bool subc_is_native_c_array =
+				    type_is_non_assignable_array(subc_type) || elem_is_offset_struct_array;
+				if (subc.specialization && !expression_is_forwarded(elem) && !subc_is_native_c_array)
 					res += to_name(elem);
 				else
 				{
@@ -6440,6 +6459,10 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 			res += ")";
 
 		return res;
+	}
+	else if (c.constant_is_null() && is_array(type) && backend.use_initializer_list)
+	{
+		return "{ }";
 	}
 	else if (type.basetype == SPIRType::Struct && type.member_types.size() == 0)
 	{
@@ -7148,7 +7171,10 @@ SPIRExpression &CompilerGLSL::emit_uninitialized_temporary_expression(uint32_t t
 {
 	forced_temporaries.insert(id);
 	emit_uninitialized_temporary(type, id);
-	return set<SPIRExpression>(id, to_name(id), type, true);
+	auto &e = set<SPIRExpression>(id, to_name(id), type, true);
+	const auto &t = get<SPIRType>(type);
+	e.unpacked_array_temporary = is_array(t) && !t.pointer;
+	return e;
 }
 
 void CompilerGLSL::emit_uninitialized_temporary(uint32_t result_type, uint32_t result_id)
@@ -7180,8 +7206,17 @@ void CompilerGLSL::emit_uninitialized_temporary(uint32_t result_type, uint32_t r
 		if (options.force_zero_initialized_variables && type_can_zero_initialize(type))
 			initializer = join(" = ", to_zero_initialized_expression(result_type));
 
-		statement(flags_to_qualifiers_glsl(type, result_id, flags), variable_decl(type, to_name(result_id)), initializer, ";");
+		// Buffer variable-pointer temporaries need their id so a backend can attach per-id address-space qualifiers.
+		uint32_t decl_id = should_forward_decl_id_for_type(type) ? result_id : 0u;
+		statement(temporary_declaration_prefix(result_id), flags_to_qualifiers_glsl(type, result_id, flags),
+		          variable_decl(type, to_name(result_id), decl_id), initializer, ";");
 	}
+}
+
+bool CompilerGLSL::should_forward_decl_id_for_type(const SPIRType &type) const
+{
+	return type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
+	       is_pointer(type) || type_is_array_of_pointers(type);
 }
 
 bool CompilerGLSL::can_declare_inline_temporary(uint32_t id) const
@@ -7225,7 +7260,10 @@ string CompilerGLSL::declare_temporary(uint32_t result_type, uint32_t result_id)
 		// The result_id has not been made into an expression yet, so use flags interface.
 		add_local_variable_name(result_id);
 		auto &flags = get_decoration_bitset(result_id);
-		return join(flags_to_qualifiers_glsl(type, result_id, flags), variable_decl(type, to_name(result_id)), " = ");
+		// Buffer variable-pointer temporaries need their id so a backend can attach per-id address-space qualifiers.
+		uint32_t decl_id = should_forward_decl_id_for_type(type) ? result_id : 0u;
+		return join(temporary_declaration_prefix(result_id), flags_to_qualifiers_glsl(type, result_id, flags),
+		            variable_decl(type, to_name(result_id), decl_id), " = ");
 	}
 }
 
@@ -7267,7 +7305,10 @@ SPIRExpression &CompilerGLSL::emit_op(uint32_t result_type, uint32_t result_id, 
 	{
 		// If expression isn't immutable, bind it to a temporary and make the new temporary immutable (they always are).
 		statement(declare_temporary(result_type, result_id), rhs, ";");
-		return set<SPIRExpression>(result_id, to_name(result_id), result_type, true);
+		auto &e = set<SPIRExpression>(result_id, to_name(result_id), result_type, true);
+		const auto &rt = get<SPIRType>(result_type);
+		e.unpacked_array_temporary = is_array(rt) && !rt.pointer;
+		return e;
 	}
 }
 
@@ -8070,8 +8111,22 @@ void CompilerGLSL::emit_mix_op(uint32_t result_type, uint32_t id, uint32_t left,
 		// Could use GL_EXT_shader_integer_mix on desktop at least,
 		// but Apple doesn't support it. :(
 		// Just implement it as ternary expressions.
+		auto is_unpacked_local_array_id = [&](uint32_t op_id) -> bool {
+			if (const auto *oe = maybe_get<SPIRExpression>(op_id))
+				if (oe->unpacked_array_temporary)
+					return true;
+			if (const auto *ov = maybe_get<SPIRVariable>(op_id))
+				return ov->storage == StorageClassFunction || ov->storage == StorageClassPrivate ||
+				       ov->storage == StorageClassWorkgroup;
+			return false;
+		};
 		auto expr = to_ternary_expression(get<SPIRType>(result_type), lerp, right, left);
-		emit_op(result_type, id, expr, should_forward(left) && should_forward(right) && should_forward(lerp));
+		auto &e = emit_op(result_type, id, expr, should_forward(left) && should_forward(right) && should_forward(lerp));
+		if (is_array(restype) && !restype.pointer && is_unpacked_local_array_id(left) &&
+		    is_unpacked_local_array_id(right))
+		{
+			e.unpacked_array_temporary = true;
+		}
 		inherit_expression_dependencies(id, left);
 		inherit_expression_dependencies(id, right);
 		inherit_expression_dependencies(id, lerp);
@@ -8591,6 +8646,101 @@ bool CompilerGLSL::expression_is_constant_null(uint32_t id) const
 	return c->constant_is_null();
 }
 
+bool CompilerGLSL::type_is_non_assignable_array(const SPIRType &type) const
+{
+	return is_array(type) &&
+	       (!backend.array_is_value_type || (backend.native_pointers && type_is_array_of_pointers(type)));
+}
+
+bool CompilerGLSL::allow_loop_variable_initializer(const SPIRVariable &var) const
+{
+	return !type_is_non_assignable_array(get_variable_data_type(var));
+}
+
+static std::string enclose_for_postfix_indexing(const std::string &expr)
+{
+	if (expr.empty() || expr.front() == '{')
+		return expr;
+	auto is_ident_char = [](char ch) -> bool {
+		return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		       (ch >= '0' && ch <= '9') || ch == '_';
+	};
+	if (expr.front() == '(')
+	{
+		uint32_t depth = 0;
+		size_t close_idx = std::string::npos;
+		for (size_t i = 0; i < expr.size(); i++)
+		{
+			if (expr[i] == '(' || expr[i] == '[')
+				depth++;
+			else if (expr[i] == ')' || expr[i] == ']')
+			{
+				if (depth == 0)
+					return join("(", expr, ")");
+				depth--;
+				if (depth == 0 && expr[i] == ')')
+				{
+					close_idx = i;
+					break;
+				}
+			}
+		}
+		if (close_idx == std::string::npos)
+			return join("(", expr, ")");
+		if (close_idx + 1 == expr.size())
+			return expr;
+		size_t next = close_idx + 1;
+		if (expr[next] != '.' && expr[next] != '[' &&
+		    !(expr[next] == '-' && next + 1 < expr.size() && expr[next + 1] == '>'))
+			return join("(", expr, ")");
+		depth = 0;
+		for (size_t i = next; i < expr.size(); i++)
+		{
+			char c = expr[i];
+			if (c == '(' || c == '[')
+				depth++;
+			else if (c == ')' || c == ']')
+			{
+				if (depth == 0)
+					return join("(", expr, ")");
+				depth--;
+			}
+			else if (depth == 0)
+			{
+				bool ok = is_ident_char(c) || c == '.' ||
+				          (c == '-' && i + 1 < expr.size() && expr[i + 1] == '>') ||
+				          (i > 0 && expr[i - 1] == '-' && c == '>');
+				if (!ok)
+					return join("(", expr, ")");
+			}
+		}
+		return depth == 0 ? expr : join("(", expr, ")");
+	}
+	if (!is_ident_char(expr.front()) && expr.front() != '.')
+		return join("(", expr, ")");
+	uint32_t depth = 0;
+	for (size_t i = 0; i < expr.size(); i++)
+	{
+		char c = expr[i];
+		if (c == '(' || c == '[')
+			depth++;
+		else if (c == ')' || c == ']')
+		{
+			if (depth == 0)
+				return join("(", expr, ")");
+			depth--;
+		}
+		else if (depth == 0)
+		{
+			bool ok = is_ident_char(c) || c == '.' ||
+			          (c == '-' && i + 1 < expr.size() && expr[i + 1] == '>') ||
+			          (i > 0 && expr[i - 1] == '-' && c == '>');
+			if (!ok)
+				return join("(", expr, ")");
+		}
+	}
+	return depth == 0 ? expr : join("(", expr, ")");
+}
 bool CompilerGLSL::expression_is_non_value_type_array(uint32_t value_type_id, uint32_t ptr)
 {
 	auto &type = get<SPIRType>(value_type_id);
@@ -12191,6 +12341,9 @@ bool CompilerGLSL::args_will_forward(uint32_t id, const uint32_t *args, uint32_t
 		for (auto global : global_variables)
 			if (!should_forward(global))
 				return false;
+		for (auto global : shared_mutable_variables)
+			if (!should_forward(global))
+				return false;
 		for (auto aliased : aliased_variables)
 			if (!should_forward(aliased))
 				return false;
@@ -12204,10 +12357,13 @@ void CompilerGLSL::register_impure_function_call()
 	// Impure functions can modify globals and aliased variables, so invalidate them as well.
 	for (auto global : global_variables)
 		flush_dependees(get<SPIRVariable>(global));
+	for (auto global : shared_mutable_variables)
+		flush_dependees(get<SPIRVariable>(global));
 	for (auto aliased : aliased_variables)
 		flush_dependees(get<SPIRVariable>(aliased));
 	for (auto ptr : buffer_pointer_variables)
 		flush_dependees(get<SPIRExpression>(ptr));
+	flush_variable_pointer_dependees();
 }
 
 void CompilerGLSL::register_call_out_argument(uint32_t id)
@@ -12239,7 +12395,7 @@ void CompilerGLSL::emit_variable_temporary_copies(const SPIRVariable &var)
 	{
 		auto &type = get<SPIRType>(var.basetype);
 		auto &flags = get_decoration_bitset(var.self);
-		uint32_t decl_id = (is_physical_pointer(type) || type_is_array_of_pointers(type)) ? uint32_t(var.self) : 0u;
+		uint32_t decl_id = should_forward_decl_id_for_type(type) ? uint32_t(var.self) : 0u;
 		statement(flags_to_qualifiers_glsl(type, var.self, flags),
 		          variable_decl(type, join("_", var.self, "_copy"), decl_id), ";");
 		flushed_phi_variables.insert(var.self);
@@ -13140,6 +13296,22 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		e->loaded_from_ptr = ptr;
 		register_read(id, ptr, forward);
 
+		// The pointer's backing variable does not own the memory behind a PhysicalStorageBuffer pointer
+		// or a variable pointer (OpPhi/OpSelect/Function holder/callee return) into StorageBuffer/Workgroup.
+		// A write through any aliasing pointer or buffer store may change what this load reads.
+		const auto &ptr_t = expression_type(ptr);
+		if (forward && ptr_t.storage == StorageClassPhysicalStorageBuffer)
+			physical_storage_buffer_dependees.push_back(PhysicalStorageBufferDependee(id, ptr));
+		else if (forward && (ptr_t.storage == StorageClassStorageBuffer || ptr_t.storage == StorageClassWorkgroup))
+		{
+			const auto *backing_var = maybe_get_backing_variable(ptr);
+			if (!backing_var || backing_var->storage != ptr_t.storage ||
+			    get_variable_data_type(*backing_var).pointer)
+			{
+				variable_pointer_dependees.push_back(id);
+			}
+		}
+
 		if (forward)
 		{
 			// Pass through whether the result is of a packed type and the physical type ID.
@@ -13439,7 +13611,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 		if (emit_return_value_as_argument)
 		{
-			statement(type_to_glsl(return_type), " ", to_name(id), type_to_array_glsl(return_type, 0), ";");
+			uint32_t ret_decl_id = should_forward_decl_id_for_type(return_type) ? id : 0u;
+			statement(temporary_declaration_prefix(id), variable_decl(return_type, to_name(id), ret_decl_id), ";");
 			arglist.push_back(to_name(id));
 		}
 
@@ -13483,7 +13656,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			if (emit_return_value_as_argument)
 			{
 				statement(funexpr, ";");
-				set<SPIRExpression>(id, to_name(id), result_type, true);
+				auto &e = set<SPIRExpression>(id, to_name(id), result_type, true);
+				e.unpacked_array_temporary = is_array(return_type) && !return_type.pointer;
 			}
 			else
 				emit_op(result_type, id, funexpr, forward);
@@ -13725,8 +13899,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		e->need_transpose = meta.need_transpose;
 		if (meta.storage_is_packed)
 			set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
+		else
+			unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
 		if (meta.storage_physical_type != 0)
 			set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID, meta.storage_physical_type);
+		else
+			unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
 		if (meta.storage_is_invariant)
 			set_decoration(id, DecorationInvariant);
 
@@ -13784,8 +13962,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 			auto chain = access_chain_internal(composite, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT,
 			                                   nullptr, nullptr);
-			statement(chain, " = ",
-			          (expression_type(obj).pointer ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
+			const auto &obj_type = expression_type(obj);
+			if (type_is_non_assignable_array(obj_type))
+				emit_non_assignable_array_phi_assign(obj_type, 0u, chain, obj, to_expression(obj), false);
+			else
+				statement(chain, " = ",
+				          (is_pointer(obj_type) ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
 			set<SPIRExpression>(id, to_expression(composite), result_type, true);
 			invalid_expressions.insert(composite);
 			composite_insert_overwritten.insert(composite);
@@ -13795,6 +13977,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			if (maybe_get<SPIRUndef>(composite) != nullptr)
 			{
 				emit_uninitialized_temporary_expression(result_type, id);
+			}
+			else if (type_is_non_assignable_array(get<SPIRType>(result_type)))
+			{
+				emit_uninitialized_temporary_expression(result_type, id);
+				emit_non_assignable_array_phi_assign(get<SPIRType>(result_type), id, to_name(id),
+				                                     composite, to_expression(composite), false);
 			}
 			else if (expression_is_non_value_type_array(result_type, composite))
 			{
@@ -13827,8 +14015,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			}
 
 			auto chain = access_chain_internal(id, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr, nullptr);
-			statement(chain, " = ",
-			          (expression_type(obj).pointer ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
+			const auto &obj_type = expression_type(obj);
+			if (type_is_non_assignable_array(obj_type))
+				emit_non_assignable_array_phi_assign(obj_type, 0u, chain, obj, to_expression(obj), false);
+			else
+				statement(chain, " = ",
+				          (is_pointer(obj_type) ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
 		}
 
 		break;
@@ -13923,7 +14115,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
 		uint32_t rhs = ops[2];
-		bool pointer = get<SPIRType>(result_type).pointer;
+		bool pointer = is_pointer(get<SPIRType>(result_type));
 
 		auto *chain = maybe_get<SPIRAccessChain>(rhs);
 		auto *imgsamp = maybe_get<SPIRCombinedImageSampler>(rhs);
@@ -13980,6 +14172,14 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			if (e.expression_dependencies.empty())
 				forwarded_temporaries.erase(id);
 		}
+		else if (!pointer && type_is_non_assignable_array(get<SPIRType>(result_type)) &&
+		         (expression_is_lvalue(rhs) || forced_temporaries.count(id) != 0 ||
+		          hoisted_temporaries.count(id) != 0 || !can_declare_inline_temporary(id)))
+		{
+			emit_uninitialized_temporary_expression(result_type, id);
+			emit_non_assignable_array_phi_assign(get<SPIRType>(result_type), id, to_name(id),
+			                                     rhs, to_expression(rhs), false);
+		}
 		else if (expression_is_lvalue(rhs) && !pointer)
 		{
 			// Need a copy.
@@ -14006,6 +14206,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 				e.loaded_from_ptr = rhs_expr->loaded_from_ptr;
 				e.implied_read_expressions = rhs_expr->implied_read_expressions;
 				e.expression_dependencies = rhs_expr->expression_dependencies;
+				e.unpacked_array_temporary = rhs_expr->unpacked_array_temporary;
 			}
 		}
 		break;
@@ -16993,7 +17194,7 @@ void CompilerGLSL::emit_struct_member(const SPIRType &type, uint32_t member_type
 string CompilerGLSL::flags_to_qualifiers_glsl(const SPIRType &type, uint32_t id, const Bitset &flags)
 {
 	// GL_EXT_buffer_reference variables can be marked as restrict.
-	if (flags.get(DecorationRestrictPointerEXT))
+	if (!backend.native_pointers && flags.get(DecorationRestrictPointerEXT))
 		return "restrict ";
 
 	string qual;
@@ -17987,7 +18188,7 @@ void CompilerGLSL::add_function_overload(const SPIRFunction &func)
 		// Parameters can vary with pointer type or not,
 		// but that will not change the signature in GLSL/HLSL,
 		// so strip the pointer type before hashing.
-		uint32_t type_id = get_pointee_type_id(arg.type);
+		uint32_t type_id = is_pointer(get<SPIRType>(arg.type)) ? get_pointee_type_id(arg.type) : uint32_t(arg.type);
 
 		// Workaround glslang bug. It seems to only consider the base type when resolving overloads.
 		if (get<SPIRType>(type_id).op == OpTypeCooperativeMatrixKHR)
@@ -18161,7 +18362,8 @@ void CompilerGLSL::emit_function(SPIRFunction &func, const Bitset &return_flags)
 	{
 		auto &c = get<SPIRConstant>(array);
 		auto &type = get<SPIRType>(c.constant_type);
-		statement(variable_decl(type, join("_", array, "_array_copy")), " = ", constant_expression(c), ";");
+		uint32_t decl_id = should_forward_decl_id_for_type(type) ? uint32_t(array) : 0u;
+		statement(variable_decl(type, join("_", array, "_array_copy"), decl_id), " = ", constant_expression(c), ";");
 	}
 
 	for (auto &v : func.local_variables)
@@ -18326,6 +18528,7 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 					    return future_phi.local_variable == ID(phi.function_variable) && future_phi.parent == from;
 				    }) != end(child.phi_variables);
 
+				const auto &phi_var_type = get<SPIRType>(var.basetype);
 				if (need_saved_temporary)
 				{
 					// Need to make sure we declare the phi variable with a copy at the right scope.
@@ -18335,7 +18538,16 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 						var.allocate_temporary_copy = true;
 						force_recompile();
 					}
-					statement("_", phi.function_variable, "_copy", " = ", to_name(phi.function_variable), ";");
+					if (type_is_non_assignable_array(phi_var_type))
+					{
+						emit_non_assignable_array_phi_assign(
+						    phi_var_type, phi.function_variable, join("_", phi.function_variable, "_copy"),
+						    phi.function_variable, to_name(phi.function_variable), true);
+					}
+					else
+					{
+						statement("_", phi.function_variable, "_copy", " = ", to_name(phi.function_variable), ";");
+					}
 					temporary_phi_variables.insert(phi.function_variable);
 				}
 
@@ -18344,12 +18556,18 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 				auto lhs = to_expression(phi.function_variable);
 
 				string rhs;
-				if (temporary_phi_variables.count(phi.local_variable))
+				bool rhs_is_temp_copy = temporary_phi_variables.count(phi.local_variable) != 0;
+				if (rhs_is_temp_copy)
 					rhs = join("_", phi.local_variable, "_copy");
 				else
 					rhs = to_pointer_expression(phi.local_variable);
 
-				if (!optimize_read_modify_write(get<SPIRType>(var.basetype), lhs, rhs))
+				if (type_is_non_assignable_array(phi_var_type))
+				{
+					emit_non_assignable_array_phi_assign(phi_var_type, phi.function_variable, lhs,
+					                                     phi.local_variable, rhs, rhs_is_temp_copy);
+				}
+				else if (!optimize_read_modify_write(phi_var_type, lhs, rhs))
 					statement(lhs, " = ", rhs, ";");
 			}
 
@@ -18679,7 +18897,7 @@ string CompilerGLSL::emit_for_loop_initializers(const SPIRBlock &block)
 				if (expr.empty())
 				{
 					// For loop initializers are of the form <type id = value, id = value, id = value, etc ...
-					expr = join(to_qualifiers_glsl(var.self), type_to_glsl(type), " ");
+					expr = join(to_qualifiers_glsl(var.self), type_to_glsl(type, var.self), " ");
 				}
 				else
 				{
@@ -18704,24 +18922,39 @@ bool CompilerGLSL::for_loop_initializers_are_same_type(const SPIRBlock &block)
 
 	uint32_t expected = 0;
 	Bitset expected_flags;
+	std::string expected_ptr_decl;
 	for (auto &var : block.loop_variables)
 	{
 		// Don't care about uninitialized variables as they will not be part of the initializers.
-		uint32_t expr = get<SPIRVariable>(var).static_expression;
+		const auto &v = get<SPIRVariable>(var);
+		uint32_t expr = v.static_expression;
 		if (expr == 0 || ir.ids[expr].get_type() == TypeUndef)
 			continue;
 
+		const auto &vt = get_variable_data_type(v);
+		if (loop_initializer_requires_standalone_decl(v))
+			return false;
+
 		if (expected == 0)
 		{
-			expected = get<SPIRVariable>(var).basetype;
+			expected = v.basetype;
 			expected_flags = get_decoration_bitset(var);
 		}
-		else if (expected != get<SPIRVariable>(var).basetype)
+		else if (expected != v.basetype)
 			return false;
 
 		// Precision flags and things like that must also match.
 		if (expected_flags != get_decoration_bitset(var))
 			return false;
+
+		if (vt.pointer || type_is_array_of_pointers(vt))
+		{
+			std::string ptr_decl = join(to_qualifiers_glsl(v.self), type_to_glsl(vt, v.self));
+			if (expected_ptr_decl.empty())
+				expected_ptr_decl = std::move(ptr_decl);
+			else if (expected_ptr_decl != ptr_decl)
+				return false;
+		}
 	}
 
 	return true;
@@ -18952,10 +19185,15 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		else if (options.force_zero_initialized_variables && temporary_can_zero_initialize(tmp.second, type))
 			initializer = join(" = ", to_zero_initialized_expression(tmp.first));
 
+		uint32_t decl_id = should_forward_decl_id_for_type(type) ? uint32_t(tmp.second) : 0u;
+		statement(temporary_declaration_prefix(tmp.second), flags_to_qualifiers_glsl(type, tmp.second, flags),
+		          variable_decl(type, to_name(tmp.second), decl_id), initializer, ";");
+
 		emit_hoisted_temporary_side_declarations(tmp.first, tmp.second);
 
 		// The temporary might be read from before it's assigned, set up the expression now.
-		set<SPIRExpression>(tmp.second, to_name(tmp.second), tmp.first, true);
+		auto &he = set<SPIRExpression>(tmp.second, to_name(tmp.second), tmp.first, true);
+		he.unpacked_array_temporary = is_array(type) && !type.pointer;
 
 		// If we have hoisted temporaries in multi-precision contexts, emit that here too ...
 		// We will not be able to analyze hoisted-ness for dependent temporaries that we hallucinate here.
@@ -18964,11 +19202,9 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		{
 			uint32_t mirror_id = mirrored_precision_itr->second;
 			auto &mirror_flags = get_decoration_bitset(mirror_id);
-			uint32_t mirror_decl_id = (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
-			                           is_physical_pointer(type) || type_is_array_of_pointers(type))
-			                              ? mirror_id
-			                              : 0u;
-			statement(flags_to_qualifiers_glsl(type, mirror_id, mirror_flags),
+			uint32_t mirror_decl_id = should_forward_decl_id_for_type(type) ? mirror_id : 0u;
+			statement(temporary_declaration_prefix(mirror_id),
+			          flags_to_qualifiers_glsl(type, mirror_id, mirror_flags),
 			          variable_decl(type, to_name(mirror_id), mirror_decl_id),
 			          initializer, ";");
 			// The temporary might be read from before it's assigned, set up the expression now.
@@ -19033,7 +19269,47 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 	SPIRBlock::ContinueBlockType continue_type = SPIRBlock::ContinueNone;
 	if (block.continue_block)
 	{
-		continue_type = continue_block_type(get<SPIRBlock>(block.continue_block));
+		auto &cblk = get<SPIRBlock>(block.continue_block);
+		if (!cblk.complex_continue)
+		{
+			bool force_complex = false;
+			for (const auto &phi : block.phi_variables)
+			{
+				const auto &pvar = get<SPIRVariable>(phi.function_variable);
+				if (type_is_non_assignable_array(get_variable_data_type(pvar)))
+				{
+					force_complex = true;
+					break;
+				}
+			}
+			std::unordered_set<uint32_t> visited;
+			uint32_t scan_id = cblk.self;
+			while (!force_complex && scan_id && scan_id != block.self && visited.insert(scan_id).second)
+			{
+				const auto &sblk = get<SPIRBlock>(scan_id);
+				for (const auto &inst : sblk.ops)
+				{
+					bool has_res = false, has_rt = false;
+					spv::HasResultAndType(static_cast<Op>(inst.op), &has_res, &has_rt);
+					if (has_rt && inst.op != OpVariable && inst.length >= 2)
+					{
+						const auto &res_t = get<SPIRType>(stream(inst)[0]);
+						if (type_is_non_assignable_array(res_t))
+						{
+							force_complex = true;
+							break;
+						}
+					}
+				}
+				if (sblk.next_block && sblk.next_block != scan_id)
+					scan_id = sblk.next_block;
+				else
+					break;
+			}
+			if (force_complex)
+				cblk.complex_continue = true;
+		}
+		continue_type = continue_block_type(cblk);
 		// If we know we cannot emit a loop, mark the block early as a complex loop so we don't force unnecessary recompiles.
 		if (continue_type == SPIRBlock::ComplexLoop)
 			block.complex_continue = true;
@@ -19549,8 +19825,18 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 				// The backend is responsible for setting this up, and redirection the return values as appropriate.
 				if (ir.ids[block.return_value].get_type() != TypeUndef)
 				{
-					emit_array_copy("spvReturnValue", 0, block.return_value, StorageClassFunction,
-					                get_expression_effective_storage_class(block.return_value));
+					bool is_const_rhs = ir.ids[block.return_value].get_type() == TypeConstant;
+					bool copied = !type_is_array_of_pointers(type) &&
+					              emit_array_copy("spvReturnValue", 0, block.return_value, StorageClassFunction,
+					                              is_const_rhs
+					                                  ? StorageClassUniformConstant
+					                                  : get_expression_effective_storage_class(block.return_value));
+					if (!copied)
+					{
+						emit_non_assignable_array_phi_assign(
+						    type, 0u, "spvReturnValue", block.return_value,
+						    is_const_rhs ? "" : to_expression(block.return_value), false);
+					}
 				}
 
 				if (!cfg.node_terminates_control_flow_in_sub_graph(current_function->entry_block, block.self) ||

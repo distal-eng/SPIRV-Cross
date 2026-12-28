@@ -933,6 +933,8 @@ protected:
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;
+	void emit_prologue_pointer_ref(const std::string &addr_space, const SPIRType &type, uint32_t var_id,
+	                               const std::string &ptr_expr);
 	std::string to_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
 	                             const std::string &qualifier = "");
 	void emit_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
@@ -999,6 +1001,9 @@ protected:
 	std::string to_initializer_expression(const SPIRVariable &var) override;
 	std::string to_zero_initialized_expression(uint32_t type_id) override;
 	bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const override;
+	const char *temporary_declaration_prefix(uint32_t result_id) const override;
+	std::unordered_set<uint32_t> dead_maybe_unused_tmp_ids;
+	std::unordered_set<uint32_t> collect_reachable_functions() const;
 
 	std::string unpack_expression_type(std::string expr_str, const SPIRType &type, uint32_t physical_type_id,
 	                                   bool is_packed, bool row_major) override;
@@ -1425,9 +1430,14 @@ protected:
 	bool function_returns_sampled_image_swizzle(const SPIRFunction &func) const;
 	bool type_can_return_array(const SPIRType &type) const override;
 	bool is_pointer_to_native_array(const SPIRType &type, uint32_t depth = 0) const;
+	bool array_lvalue_is_spv_unsafe_array(uint32_t id, const SPIRType &type) const;
+	bool type_is_pointer_holder_struct(const SPIRType &type) const;
 	std::string post_pointer_var_qualifiers(uint32_t id) const;
 	std::string format_pointer_to_native_array_decl(const SPIRType &type, const std::string &declarator_inner,
 	                                                uint32_t id, bool emit_post_var_quals = true);
+	void apply_struct_member_device_ptr_quals(uint32_t struct_type_id, uint32_t member_index,
+	                                          const SPIRType &declared_type, std::string &target_decl) const;
+	bool loop_initializer_requires_standalone_decl(const SPIRVariable &var) override;
 	bool ssbo_expr_decl_has_qual(uint32_t pid, const char *qual, uint32_t depth = 0);
 	bool ssbo_ptr_expr_has_msl_volatile_decl(uint32_t pid, const SPIRType &ptype);
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
@@ -1444,8 +1454,14 @@ protected:
 	mutable bool aliased_binding_buffers_computed = false;
 	mutable std::unordered_set<uint32_t> aliased_binding_buffer_vars;
 	bool is_aliased_binding_buffer_var(uint32_t var_id) const;
+	uint32_t resolve_pointer_type_id(uint32_t id) const;
 	bool try_emit_unaligned_raw_psb_load(const Instruction &instruction);
 	bool try_emit_unaligned_raw_psb_store(const Instruction &instruction);
+	uint32_t analyzed_fusion_func_id = 0;
+	std::unordered_set<uint32_t> func_sink_live_ids;
+	std::unordered_set<uint32_t> func_sink_read_var_ids;
+	std::unordered_map<uint32_t, const Instruction *> func_chain_defs;
+	std::unordered_map<uint32_t, const Instruction *> func_ssa_defs;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
 	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
@@ -1471,7 +1487,8 @@ protected:
 	                                            bool rhs_builtin_arr, bool lhs_builtin_arr,
 	                                            uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
 	                                            bool in_phys_struct, bool &vol_mat_ok,
-	                                            uint32_t depth = 0, bool rhs_bool_as_short = false);
+	                                            uint32_t depth = 0, bool rhs_bool_as_short = false,
+	                                            uint64_t parent_struct_mbr_key = ~uint64_t(0));
 	void emit_volatile_store_statements(const std::string &dst_lval, const std::string &src_rval,
 	                                    const SPIRType &t, const SPIRType *m_phys_t,
 	                                    bool m_packed, bool m_tr,

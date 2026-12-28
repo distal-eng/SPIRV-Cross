@@ -609,6 +609,7 @@ protected:
 	// (SSBO, image load store, etc)
 	SmallVector<uint32_t> global_variables;
 	SmallVector<uint32_t> aliased_variables;
+	SmallVector<uint32_t> shared_mutable_variables;
 	SmallVector<uint32_t> buffer_pointer_variables;
 
 	// Forwarded loads through PhysicalStorageBuffer pointers. Such a pointer does not name a memory object
@@ -803,6 +804,7 @@ protected:
 	                                      const Instruction &write_op) const;
 	virtual void flush_physical_storage_buffer_dependees();
 	virtual void flush_variable_pointer_dependees();
+	virtual bool allow_loop_variable_initializer(const SPIRVariable &) const { return true; }
 	const SPIRVariable *psb_resolve_backing_var(uint32_t ptr_id) const;
 	bool psb_aliased_ssbo_write(uint32_t ptr_id) const;
 	bool instruction_aliased_ssbo_or_device_atomic_flushes_psb(const Instruction &instruction) const;
@@ -846,6 +848,11 @@ protected:
 	void flush_all_aliased_variables();
 	void register_global_read_dependencies(const SPIRBlock &func, uint32_t id);
 	void register_global_read_dependencies(const SPIRFunction &func, uint32_t id);
+	void register_global_read_dependencies(const SPIRBlock &block, uint32_t id,
+	                                       const std::unordered_map<uint32_t, uint32_t> &ssa_types,
+	                                       std::unordered_set<uint32_t> &visited);
+	void register_global_read_dependencies(const SPIRFunction &func, uint32_t id,
+	                                       std::unordered_set<uint32_t> &visited);
 	std::unordered_set<uint32_t> invalid_expressions;
 
 	void update_name_cache(std::unordered_set<std::string> &cache, std::string &name);
@@ -986,6 +993,7 @@ protected:
 		}
 
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+		bool handle_terminator(const SPIRBlock &block) override;
 
 		std::unordered_set<VariableID> &variables;
 	};

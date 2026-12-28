@@ -85,7 +85,7 @@ bool Compiler::variable_storage_is_aliased(const SPIRVariable &v)
 		return true;
 
 	bool ssbo = v.storage == StorageClassStorageBuffer ||
-	            ir.meta[type.self].decoration.decoration_flags.get(DecorationBufferBlock);
+	            (type.pointer_depth <= 1 && ir.meta[type.self].decoration.decoration_flags.get(DecorationBufferBlock));
 	bool image = type.basetype == SPIRType::Image;
 	bool counter = type.basetype == SPIRType::AtomicCounter;
 	bool buffer_reference = type.storage == StorageClassPhysicalStorageBuffer;
@@ -382,6 +382,62 @@ bool Compiler::function_is_control_dependent(const SPIRFunction &func)
 
 void Compiler::register_global_read_dependencies(const SPIRBlock &block, uint32_t id)
 {
+	std::unordered_map<uint32_t, uint32_t> ssa_types;
+	std::unordered_set<uint32_t> visited;
+	for (auto &i : block.ops)
+	{
+		auto ops = stream(i);
+		bool has_res = false, has_rt = false;
+		spv::HasResultAndType(static_cast<Op>(i.op), &has_res, &has_rt);
+		if (has_res && has_rt && i.length >= 2)
+			ssa_types[ops[1]] = ops[0];
+	}
+	register_global_read_dependencies(block, id, ssa_types, visited);
+}
+
+void Compiler::register_global_read_dependencies(const SPIRBlock &block, uint32_t id,
+                                                 const std::unordered_map<uint32_t, uint32_t> &ssa_types,
+                                                 std::unordered_set<uint32_t> &visited)
+{
+	auto resolve_ptr_type = [&](uint32_t ptr_id) -> const SPIRType * {
+		if (!ptr_id || ptr_id >= ir.ids.size())
+			return nullptr;
+		auto kind = ir.ids[ptr_id].get_type();
+		if (kind == TypeVariable || kind == TypeExpression || kind == TypeConstant ||
+		    kind == TypeConstantOp || kind == TypeUndef || kind == TypeAccessChain ||
+		    kind == TypeCombinedImageSampler)
+			return &expression_type(ptr_id);
+		auto it = ssa_types.find(ptr_id);
+		if (it != ssa_types.end() && it->second && it->second < ir.ids.size() &&
+		    ir.ids[it->second].get_type() == TypeType)
+			return &get<SPIRType>(it->second);
+		return nullptr;
+	};
+
+	auto record_indirect_or_psb_dep = [&](uint32_t src_ptr, const SPIRVariable *backing_var) {
+		const SPIRType *src_ptr_t = resolve_ptr_type(src_ptr);
+		if (!src_ptr_t || !is_pointer(*src_ptr_t))
+			return;
+		StorageClass sc = src_ptr_t->storage;
+		if (sc == StorageClassUniform && src_ptr_t->parent_type &&
+		    has_decoration(src_ptr_t->parent_type, DecorationBufferBlock))
+			sc = StorageClassStorageBuffer;
+		if (sc == StorageClassPhysicalStorageBuffer)
+		{
+			physical_storage_buffer_dependees.push_back(PhysicalStorageBufferDependee(id, 0));
+		}
+		else if (sc == StorageClassStorageBuffer || sc == StorageClassWorkgroup)
+		{
+			if (!backing_var || backing_var->phi_variable || backing_var->storage != sc ||
+			    get_variable_data_type(*backing_var).pointer ||
+			    (backing_var->parameter && !backing_var->parameter->alias_global_variable &&
+			     is_pointer(get<SPIRType>(backing_var->basetype))))
+			{
+				variable_pointer_dependees.push_back(id);
+			}
+		}
+	};
+
 	for (auto &i : block.ops)
 	{
 		auto ops = stream(i);
@@ -392,7 +448,7 @@ void Compiler::register_global_read_dependencies(const SPIRBlock &block, uint32_
 		case OpFunctionCall:
 		{
 			uint32_t func = ops[2];
-			register_global_read_dependencies(get<SPIRFunction>(func), id);
+			register_global_read_dependencies(get<SPIRFunction>(func), id, visited);
 			break;
 		}
 
@@ -411,6 +467,18 @@ void Compiler::register_global_read_dependencies(const SPIRBlock &block, uint32_
 				if (type.basetype != SPIRType::Image && type.image.dim != DimSubpassData)
 					var->dependees.push_back(id);
 			}
+			if (op != OpImageRead)
+				record_indirect_or_psb_dep(ops[2], var);
+			break;
+		}
+
+		case OpCopyMemory:
+		case OpCopyMemorySized:
+		{
+			auto *var = maybe_get_backing_variable(ops[1]);
+			if (var && var->storage != StorageClassFunction)
+				var->dependees.push_back(id);
+			record_indirect_or_psb_dep(ops[1], var);
 			break;
 		}
 
@@ -422,8 +490,32 @@ void Compiler::register_global_read_dependencies(const SPIRBlock &block, uint32_
 
 void Compiler::register_global_read_dependencies(const SPIRFunction &func, uint32_t id)
 {
+	std::unordered_set<uint32_t> visited;
+	register_global_read_dependencies(func, id, visited);
+}
+
+void Compiler::register_global_read_dependencies(const SPIRFunction &func, uint32_t id,
+                                                 std::unordered_set<uint32_t> &visited)
+{
+	if (!visited.insert(func.self).second)
+		return;
+	std::unordered_map<uint32_t, uint32_t> ssa_types;
+	for (const auto &arg : func.arguments)
+		ssa_types[arg.id] = arg.type;
+	for (auto block_id : func.blocks)
+	{
+		const auto &blk = get<SPIRBlock>(block_id);
+		for (auto &i : blk.ops)
+		{
+			auto ops = stream(i);
+			bool has_res = false, has_rt = false;
+			spv::HasResultAndType(static_cast<Op>(i.op), &has_res, &has_rt);
+			if (has_res && has_rt && i.length >= 2)
+				ssa_types[ops[1]] = ops[0];
+		}
+	}
 	for (auto block : func.blocks)
-		register_global_read_dependencies(get<SPIRBlock>(block), id);
+		register_global_read_dependencies(get<SPIRBlock>(block), id, ssa_types, visited);
 }
 
 SPIRVariable *Compiler::maybe_get_backing_variable(uint32_t chain)
@@ -506,6 +598,13 @@ void Compiler::register_write(uint32_t chain)
 
 	auto &chain_type = expression_type(chain);
 
+	if (chain_type.storage == StorageClassStorageBuffer ||
+	    chain_type.storage == StorageClassWorkgroup ||
+	    chain_type.storage == StorageClassPhysicalStorageBuffer)
+	{
+		flush_variable_pointer_dependees();
+	}
+
 	if (var)
 	{
 		bool check_argument_storage_qualifier = true;
@@ -514,11 +613,22 @@ void Compiler::register_write(uint32_t chain)
 		// If our variable is in a storage class which can alias with other buffers,
 		// invalidate all variables which depend on aliased variables. And if this is a
 		// variable pointer, then invalidate all variables regardless.
-		if (get_variable_data_type(*var).pointer)
+		const auto &var_ptr_type = get<SPIRType>(var->basetype);
+		const bool is_real_ptr_param =
+		    var->parameter && !var->parameter->alias_global_variable &&
+		    is_pointer(var_ptr_type) &&
+		    (chain_type.storage == StorageClassStorageBuffer ||
+		     chain_type.storage == StorageClassWorkgroup);
+		const bool indirect_buf_ptr_write =
+		    chain_type.pointer &&
+		    (chain_type.storage == StorageClassStorageBuffer ||
+		     chain_type.storage == StorageClassWorkgroup) &&
+		    var_ptr_type.storage != chain_type.storage;
+		if (get_variable_data_type(*var).pointer || indirect_buf_ptr_write)
 		{
 			flush_all_active_variables();
 
-			if (type.pointer_depth == 1)
+			if (type.pointer_depth == 1 || indirect_buf_ptr_write)
 			{
 				// We have a backing variable which is a pointer-to-pointer type.
 				// We are storing some data through a pointer acquired through that variable,
@@ -534,6 +644,10 @@ void Compiler::register_write(uint32_t chain)
 				// arg, the argument is constant.
 				check_argument_storage_qualifier = false;
 			}
+		}
+		else if (is_real_ptr_param)
+		{
+			flush_all_active_variables();
 		}
 
 		if (type.storage == StorageClassPhysicalStorageBuffer || variable_storage_is_aliased(*var))
@@ -1676,6 +1790,7 @@ void Compiler::register_physical_storage_buffer_write(const Instruction &instruc
 			invalid_expressions.insert(dep.expr_id);
 	}
 	physical_storage_buffer_dependees = std::move(surviving);
+	flush_variable_pointer_dependees();
 
 	// A call to this function is a write as well.
 	current_function->writes_physical_storage_buffer = true;
@@ -1702,15 +1817,19 @@ void Compiler::flush_all_aliased_variables()
 {
 	for (auto aliased : aliased_variables)
 		flush_dependees(get<SPIRVariable>(aliased));
+	flush_variable_pointer_dependees();
 }
 
 void Compiler::flush_all_atomic_capable_variables()
 {
 	for (auto global : global_variables)
 		flush_dependees(get<SPIRVariable>(global));
+	for (auto global : shared_mutable_variables)
+		flush_dependees(get<SPIRVariable>(global));
 	for (auto global : buffer_pointer_variables)
 		flush_dependees(get<SPIRExpression>(global));
 	flush_all_aliased_variables();
+	flush_variable_pointer_dependees();
 }
 
 void Compiler::flush_control_dependent_expressions(uint32_t block_id)
@@ -1731,10 +1850,13 @@ void Compiler::flush_all_active_variables()
 		flush_dependees(get<SPIRVariable>(arg.id));
 	for (auto global : global_variables)
 		flush_dependees(get<SPIRVariable>(global));
+	for (auto global : shared_mutable_variables)
+		flush_dependees(get<SPIRVariable>(global));
 	for (auto global : buffer_pointer_variables)
 		flush_dependees(get<SPIRExpression>(global));
 
 	flush_all_aliased_variables();
+	flush_variable_pointer_dependees();
 }
 
 uint32_t Compiler::expression_type_id(uint32_t id) const
@@ -2024,6 +2146,7 @@ bool Compiler::InterfaceVariableAccessHandler::handle(Op opcode, const uint32_t 
 		break;
 
 	case OpCopyMemory:
+	case OpCopyMemorySized:
 	{
 		if (length < 2)
 			return false;
@@ -2105,9 +2228,35 @@ bool Compiler::InterfaceVariableAccessHandler::handle(Op opcode, const uint32_t 
 		break;
 	}
 
+	case OpCompositeConstruct:
+	{
+		for (uint32_t i = 2; i < length; i++)
+		{
+			auto *var = compiler.maybe_get<SPIRVariable>(args[i]);
+			if (var && storage_class_is_interface(var->storage))
+				variables.insert(args[i]);
+		}
+		break;
+	}
+
+	case OpCompositeInsert:
+	{
+		if (length < 4)
+			return false;
+		auto *var = compiler.maybe_get<SPIRVariable>(args[2]);
+		if (var && storage_class_is_interface(var->storage))
+			variables.insert(args[2]);
+		var = compiler.maybe_get<SPIRVariable>(args[3]);
+		if (var && storage_class_is_interface(var->storage))
+			variables.insert(args[3]);
+		break;
+	}
+
 	case OpAccessChain:
 	case OpInBoundsAccessChain:
 	case OpPtrAccessChain:
+	case OpInBoundsPtrAccessChain:
+	case OpBitcast:
 	case OpLoad:
 	case OpCooperativeMatrixLoadKHR:
 	case OpCopyObject:
@@ -2140,6 +2289,23 @@ bool Compiler::InterfaceVariableAccessHandler::handle(Op opcode, const uint32_t 
 		auto *var = compiler.maybe_get<SPIRVariable>(variable);
 		if (var && storage_class_is_interface(var->storage))
 			variables.insert(variable);
+	}
+	return true;
+}
+
+bool Compiler::InterfaceVariableAccessHandler::handle_terminator(const SPIRBlock &block)
+{
+	for (const auto &phi : block.phi_variables)
+	{
+		auto *var = compiler.maybe_get<SPIRVariable>(phi.local_variable);
+		if (var && storage_class_is_interface(var->storage))
+			variables.insert(phi.local_variable);
+	}
+	if (block.terminator == SPIRBlock::Return && block.return_value)
+	{
+		auto *var = compiler.maybe_get<SPIRVariable>(block.return_value);
+		if (var && storage_class_is_interface(var->storage))
+			variables.insert(block.return_value);
 	}
 	return true;
 }
@@ -2423,6 +2589,18 @@ void Compiler::parse_fixup()
 			{
 				global_variables.push_back(var.self);
 			}
+			const auto &var_type = get<SPIRType>(var.basetype);
+			bool writable_ssbo =
+			    (var.storage == StorageClassStorageBuffer ||
+			     (var.storage == StorageClassUniform && var_type.pointer_depth <= 1 &&
+			      ir.meta[var_type.self].decoration.decoration_flags.get(DecorationBufferBlock))) &&
+			    !ir.get_buffer_block_flags(var).get(DecorationNonWritable);
+			if (var.storage == StorageClassWorkgroup ||
+			    var.storage == StorageClassTaskPayloadWorkgroupEXT ||
+			    writable_ssbo)
+			{
+				shared_mutable_variables.push_back(var.self);
+			}
 			if (variable_storage_is_aliased(var))
 				aliased_variables.push_back(var.self);
 		}
@@ -2532,6 +2710,8 @@ const SPIRType &Compiler::get_pointee_type(uint32_t type_id) const
 uint32_t Compiler::get_variable_data_type_id(const SPIRVariable &var) const
 {
 	if (var.phi_variable || var.storage == StorageClassAtomicCounter)
+		return var.basetype;
+	if (!is_pointer(get<SPIRType>(var.basetype)))
 		return var.basetype;
 	return get_pointee_type_id(var.basetype);
 }
@@ -5561,12 +5741,16 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 		if (!static_loop_init)
 			continue;
 
+		auto &loop_var = get<SPIRVariable>(loop_variable.first);
+		if (type_is_array_of_pointers(get_variable_data_type(loop_var)) || !allow_loop_variable_initializer(loop_var))
+			continue;
+
 		// We have a loop variable.
 		header_block.loop_variables.push_back(loop_variable.first);
 		// Need to sort here as variables come from an unordered container, and pushing stuff in wrong order
 		// will break reproducability in regression runs.
 		sort(begin(header_block.loop_variables), end(header_block.loop_variables));
-		get<SPIRVariable>(loop_variable.first).loop_variable = true;
+		loop_var.loop_variable = true;
 	}
 }
 

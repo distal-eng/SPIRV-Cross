@@ -1381,6 +1381,45 @@ uint32_t CompilerMSL::get_uint_type_id()
 	return uint_type_id;
 }
 
+void CompilerMSL::emit_prologue_pointer_ref(const string &addr_space, const SPIRType &type,
+                                            uint32_t var_id, const string &ptr_expr)
+{
+	bool is_ptr_or_ptr_arr = is_pointer(type) || type_is_array_of_pointers(type);
+	uint32_t elem_id = is_ptr_or_ptr_arr
+	                       ? (has_propagated_device_pointer_qualifiers(var_id) ? var_id : 0u)
+	                       : var_id;
+	const SPIRType *natarr_elem_ptr = &type;
+	while (type_is_array_of_pointers(*natarr_elem_ptr) && natarr_elem_ptr->parent_type)
+		natarr_elem_ptr = &get<SPIRType>(natarr_elem_ptr->parent_type);
+	if (is_pointer_to_native_array(*natarr_elem_ptr))
+	{
+		string arr_sz = type_is_array_of_pointers(type) ? type_to_array_glsl(type, var_id) : string();
+		string lhs_inner = arr_sz.empty() ? join(addr_space, "& ", to_name(var_id))
+		                                  : join(addr_space, " (&", to_name(var_id), ")", arr_sz);
+		string rhs_inner = arr_sz.empty() ? join(addr_space, "*")
+		                                  : join(addr_space, " (*)", arr_sz);
+		statement(format_pointer_to_native_array_decl(*natarr_elem_ptr, lhs_inner, elem_id, false),
+		          " = *reinterpret_cast<",
+		          format_pointer_to_native_array_decl(*natarr_elem_ptr, rhs_inner, elem_id, false),
+		          ">(", ptr_expr, ");");
+		return;
+	}
+	string elem_t = type_to_glsl(type, elem_id, false, false);
+	string arr_sz = type_to_array_glsl(type, var_id);
+	string qual_elem = is_ptr_or_ptr_arr
+	                       ? join(elem_t, " ", addr_space)
+	                       : join(addr_space, " ", elem_t);
+	if (arr_sz.empty())
+	{
+		statement(qual_elem, "& ", to_name(var_id),
+		          " = *reinterpret_cast<", qual_elem, "*>(", ptr_expr, ");");
+	}
+	else
+	{
+		statement(qual_elem, " (&", to_name(var_id), ")", arr_sz,
+		          " = *reinterpret_cast<", qual_elem, " (*)", arr_sz, ">(", ptr_expr, ");");
+	}
+}
 void CompilerMSL::emit_entry_point_declarations()
 {
 	// FIXME: Get test coverage here ...
@@ -1788,6 +1827,7 @@ string CompilerMSL::compile()
 	analyze_workgroup_variables();
 	preprocess_op_codes();
 	analyze_physical_storage_buffer_immutability();
+	analyze_storage_buffer_pointer_qualifiers();
 	build_implicit_builtins();
 
 	if (needs_manual_helper_invocation_updates() && needs_helper_invocation)
@@ -2103,6 +2143,9 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 	for (auto block : func.blocks)
 	{
 		auto &b = get<SPIRBlock>(block);
+		for (const auto &phi : b.phi_variables)
+			if (global_var_ids.find(phi.local_variable) != global_var_ids.end())
+				added_arg_ids.insert(phi.local_variable);
 		for (auto &i : b.ops)
 		{
 			auto ops = stream(i);
@@ -2114,6 +2157,8 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			case OpInBoundsAccessChain:
 			case OpAccessChain:
 			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			case OpBitcast:
 			case OpArrayLength:
 			{
 				uint32_t base_id = ops[2];
@@ -2196,6 +2241,84 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 				break;
 			}
 
+			case OpCopyObject:
+			{
+				if (i.length >= 3 && global_var_ids.find(ops[2]) != global_var_ids.end())
+					added_arg_ids.insert(ops[2]);
+				break;
+			}
+
+			case OpCompositeConstruct:
+			{
+				for (uint32_t k = 2; k < i.length; k++)
+				{
+					uint32_t elem_id = ops[k];
+					if (global_var_ids.find(elem_id) != global_var_ids.end())
+						added_arg_ids.insert(elem_id);
+				}
+				break;
+			}
+
+			case OpCompositeInsert:
+			{
+				if (i.length >= 4)
+				{
+					if (global_var_ids.find(ops[2]) != global_var_ids.end())
+						added_arg_ids.insert(ops[2]);
+					if (global_var_ids.find(ops[3]) != global_var_ids.end())
+						added_arg_ids.insert(ops[3]);
+				}
+				break;
+			}
+
+			case OpCopyMemory:
+			case OpCopyMemorySized:
+			{
+				if (i.length < 2)
+					break;
+				uint32_t dst_id = ops[0];
+				if (global_var_ids.find(dst_id) != global_var_ids.end())
+				{
+					added_arg_ids.insert(dst_id);
+					if (msl_options.input_attachment_is_ds_attachment && dst_id == builtin_frag_depth_id)
+						writes_to_depth = true;
+				}
+				uint32_t src_id = ops[1];
+				if (global_var_ids.find(src_id) != global_var_ids.end())
+					added_arg_ids.insert(src_id);
+				if (needs_frag_discard_checks())
+				{
+					StorageClass sc = StorageClassMax;
+					auto tid = ir.ids[dst_id].get_type();
+					if (tid == TypeVariable || tid == TypeAccessChain || tid == TypeExpression ||
+					    tid == TypeConstant || tid == TypeConstantOp || tid == TypeUndef)
+					{
+						const auto &ptr_t = expression_type(dst_id);
+						if (ptr_t.pointer)
+							sc = ptr_t.storage;
+					}
+					if (sc == StorageClassMax)
+					{
+						if (const auto *bv = maybe_get_backing_variable(dst_id))
+						{
+							const auto &bt = get<SPIRType>(bv->basetype);
+							sc = bt.pointer ? bt.storage : bv->storage;
+						}
+					}
+					if (sc != StorageClassFunction && sc != StorageClassPrivate && sc != StorageClassOutput)
+						added_arg_ids.insert(builtin_helper_invocation_id);
+				}
+				break;
+			}
+
+			// OpAtomicLoad joins only the lock-table propagation — it must
+			// NOT inherit this block's unconditional helper-invocation/pointer
+			// propagation, which loads never had (default-off output stays
+			// byte-identical). The EMULATED 64-bit load's participate expression
+			// references the tracked HelperInvocation variable when discard checks are
+			// on (native 32-bit loads never guard, so this stays inside the 64-bit
+			// gate — review-caught: a called function otherwise emits an undeclared
+			// gl_HelperInvocation reference).
 			case OpAtomicExchange:
 			case OpAtomicCompareExchange:
 			case OpAtomicStore:
@@ -2414,6 +2537,9 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			// This kind of analysis is done in several places ...
 		}
 
+		if (b.terminator == SPIRBlock::Return && b.return_value &&
+		    global_var_ids.find(b.return_value) != global_var_ids.end())
+			added_arg_ids.insert(b.return_value);
 		if (b.terminator == SPIRBlock::EmitMeshTasks && builtin_task_grid_id != 0)
 			added_arg_ids.insert(builtin_task_grid_id);
 	}
@@ -5641,7 +5767,7 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 			    (lhs_expr_type.storage == StorageClassWorkgroup ||
 			     (p_var_lhs && (p_var_lhs->storage == StorageClassWorkgroup ||
 			                    get_variable_data_type(*p_var_lhs).basetype == SPIRType::Struct)));
-			std::string rhs_unpacked = to_unpacked_expression(rhs_expression);
+			std::string rhs_unpacked = to_pointer_expression(rhs_expression);
 			if (rhs_unpacked.empty())
 			{
 				register_write(lhs_expression);
@@ -6146,6 +6272,52 @@ void CompilerMSL::emit_custom_templates()
 			begin_scope();
 			statement("return elements[pos];");
 			end_scope();
+			{
+				const bool has_unsafe_arr_ptr =
+				    spv_function_implementations.count(SPVFuncImplUnsafeArrayPtr) != 0;
+				const bool emit_vol_device_ops =
+				    has_unsafe_arr_ptr || !volatile_device_psb_exprs.empty();
+				const bool emit_coh_device_ops =
+				    msl_options.supports_msl_version(3, 2) &&
+				    (has_unsafe_arr_ptr || !coherent_device_psb_exprs.empty());
+				const bool emit_vol_coh_device_ops =
+				    msl_options.supports_msl_version(3, 2) &&
+				    (has_unsafe_arr_ptr ||
+				     (!volatile_device_psb_exprs.empty() && !coherent_device_psb_exprs.empty()));
+				if (emit_vol_device_ops)
+				{
+					statement("volatile device T& operator [] (size_t pos) volatile device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+					statement("constexpr const volatile device T& operator [] (size_t pos) const volatile device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+				}
+				if (emit_coh_device_ops)
+				{
+					statement("coherent device T& operator [] (size_t pos) coherent device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+					statement("constexpr const coherent device T& operator [] (size_t pos) const coherent device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+				}
+				if (emit_vol_coh_device_ops)
+				{
+					statement("volatile coherent device T& operator [] (size_t pos) volatile coherent device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+					statement("constexpr const volatile coherent device T& operator [] (size_t pos) const volatile coherent device");
+					begin_scope();
+					statement("return elements[pos];");
+					end_scope();
+				}
+			}
 			statement("");
 			statement("constexpr const constant T& operator [] (size_t pos) const constant");
 			begin_scope();
@@ -6160,6 +6332,17 @@ void CompilerMSL::emit_custom_templates()
 			begin_scope();
 			statement("return elements[pos];");
 			end_scope();
+			if (is_ray_tracing_stage())
+			{
+				statement("volatile ray_data T& operator [] (size_t pos) volatile ray_data");
+				begin_scope();
+				statement("return elements[pos];");
+				end_scope();
+				statement("constexpr const volatile ray_data T& operator [] (size_t pos) const volatile ray_data");
+				begin_scope();
+				statement("return elements[pos];");
+				end_scope();
+			}
 			if (get_execution_model() == ExecutionModelMeshEXT ||
 			    get_execution_model() == ExecutionModelTaskEXT)
 			{
@@ -6241,9 +6424,19 @@ void CompilerMSL::emit_custom_templates()
 				statement("return reinterpret_cast<coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
 				end_scope();
 				statement("template<typename T, size_t Num>");
+				statement("inline const coherent device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(const coherent device T (*p)[Num])");
+				begin_scope();
+				statement("return reinterpret_cast<const coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
 				statement("inline coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(coherent device spvUnsafeArray<T, Num>* p)");
 				begin_scope();
 				statement("return reinterpret_cast<coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
+				statement("inline const coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(const coherent device spvUnsafeArray<T, Num>* p)");
+				begin_scope();
+				statement("return reinterpret_cast<const coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
 				end_scope();
 				statement("template<typename T, size_t Num>");
 				statement("inline volatile coherent device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(volatile coherent device T (*p)[Num])");
@@ -6251,9 +6444,19 @@ void CompilerMSL::emit_custom_templates()
 				statement("return reinterpret_cast<volatile coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
 				end_scope();
 				statement("template<typename T, size_t Num>");
+				statement("inline const volatile coherent device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(const volatile coherent device T (*p)[Num])");
+				begin_scope();
+				statement("return reinterpret_cast<const volatile coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
 				statement("inline volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(volatile coherent device spvUnsafeArray<T, Num>* p)");
 				begin_scope();
 				statement("return reinterpret_cast<volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
+				statement("inline const volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(const volatile coherent device spvUnsafeArray<T, Num>* p)");
+				begin_scope();
+				statement("return reinterpret_cast<const volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
 				end_scope();
 			}
 			statement("");
@@ -8701,11 +8904,39 @@ static string inject_top_level_storage_qualifier(const string &expr, const strin
 		return join(qualifier, " ", expr);
 	else
 	{
+		const bool has_space = last_significant + 1 < expr.size() && expr[last_significant + 1] == ' ';
 		return join(expr.substr(0, last_significant + 1), " ",
-		            qualifier, expr.substr(last_significant + 1, string::npos));
+		            qualifier, has_space ? "" : " ", expr.substr(last_significant + 1, string::npos));
 	}
 }
 
+
+// Collect functions reachable from ir.default_entry_point.
+unordered_set<uint32_t> CompilerMSL::collect_reachable_functions() const
+{
+	unordered_set<uint32_t> visited;
+	SmallVector<uint32_t> queue;
+	auto enqueue = [&](uint32_t fn_id) {
+		if (fn_id != 0 && maybe_get<SPIRFunction>(fn_id) != nullptr && visited.insert(fn_id).second)
+			queue.push_back(fn_id);
+	};
+
+	enqueue(ir.default_entry_point);
+	for (size_t qi = 0; qi < queue.size(); ++qi)
+	{
+		const auto &func = get<SPIRFunction>(queue[qi]);
+		for (uint32_t block_id : func.blocks)
+		{
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &inst : block.ops)
+			{
+				if (static_cast<Op>(inst.op) == OpFunctionCall && inst.length >= 3)
+					enqueue(stream(inst)[2]);
+			}
+		}
+	}
+	return visited;
+}
 void CompilerMSL::declare_constant_arrays()
 {
 	bool fully_inlined = ir.ids_for_type[TypeFunction].size() == 1;
@@ -8727,7 +8958,7 @@ void CompilerMSL::declare_constant_arrays()
 		{
 			add_resource_name(c.self);
 			auto name = to_name(c.self);
-			statement(inject_top_level_storage_qualifier(variable_decl(type, name), "constant"),
+			statement(inject_top_level_storage_qualifier(variable_decl(type, name, c.self), "constant"),
 			          " = ", constant_expression(c), ";");
 			emitted = true;
 		}
@@ -8759,7 +8990,7 @@ void CompilerMSL::declare_complex_constant_arrays()
 		{
 			add_resource_name(c.self);
 			auto name = to_name(c.self);
-			statement("", variable_decl(type, name), " = ", constant_expression(c), ";");
+			statement("", variable_decl(type, name, c.self), " = ", constant_expression(c), ";");
 			emitted = true;
 		}
 	});
@@ -8868,6 +9099,8 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 	// that ID.
 	std::unordered_map<uint32_t, ConstantID> unique_func_constants;
 
+	std::unordered_set<uint32_t> directly_used_spec_consts;
+	std::unordered_set<uint32_t> inlined_into_outer_spec_const;
 	for (auto &id_ : ir.ids_for_constant_undef_or_type)
 	{
 		auto &id = ir.ids[id_];
@@ -8925,6 +9158,7 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 						statement("constant ", sc_type_name, " ", sc_name, " = is_function_constant_defined(", sc_tmp_name,
 						          ") ? ", sc_true_expr, " : ", constant_expression(c), ";");
 					}
+					emitted = true;
 				}
 				else if (has_decoration(c.self, DecorationSpecId))
 				{
@@ -8941,13 +9175,19 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 
 					// Record the usage of macro
 					constant_macro_ids.insert(constant_id);
+					emitted = true;
 				}
 				else
 				{
 					// Composite specialization constants must be built from other specialization constants.
-					statement("constant ", sc_type_name, " ", sc_name, " = ", constant_expression(c), ";");
+					if (inlined_into_outer_spec_const.count(c.self) == 0 ||
+					    directly_used_spec_consts.count(c.self) != 0)
+					{
+						statement(inject_top_level_storage_qualifier(variable_decl(type, sc_name, c.self), "constant"),
+						          " = ", constant_expression(c), ";");
+						emitted = true;
+					}
 				}
-				emitted = true;
 			}
 		}
 		else if (id.get_type() == TypeConstantOp)
@@ -8956,8 +9196,14 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			auto &type = get<SPIRType>(c.basetype);
 			add_resource_name(c.self);
 			auto name = to_name(c.self);
-			statement("constant ", variable_decl(type, name), " = ", constant_op_expression(c), ";");
-			emitted = true;
+			string expr = constant_op_expression(c);
+			if (!(is_array(type) && type_is_non_assignable_array(type) &&
+			      directly_used_spec_consts.count(c.self) == 0))
+			{
+				statement(inject_top_level_storage_qualifier(variable_decl(type, name, c.self), "constant"),
+				          " = ", expr, ";");
+				emitted = true;
+			}
 		}
 		else if (id.get_type() == TypeType)
 		{
@@ -9033,9 +9279,9 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 
 			// Undefined global memory is not allowed in MSL.
 			// Declare constant and init to zeros. Use {}, as global constructors can break Metal.
-			statement(
-			    inject_top_level_storage_qualifier(variable_decl(type, to_name(undef.self), undef.self), "constant"),
-			    " = {};");
+			statement((type_is_non_assignable_array(type) ? "[[maybe_unused]] " : ""),
+			          inject_top_level_storage_qualifier(variable_decl(type, to_name(undef.self), undef.self), "constant"),
+			          " = {};");
 			emitted = true;
 		}
 	}
@@ -14351,6 +14597,27 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	auto int_type = to_signed_basetype(integer_width);
 	auto uint_type = to_unsigned_basetype(integer_width);
 
+	struct DeadMaybeUnusedScope
+	{
+		CompilerMSL &self;
+		uint32_t res_id = 0;
+		bool active = false;
+
+		DeadMaybeUnusedScope(CompilerMSL &s, uint32_t id, bool enable) : self(s), res_id(id)
+		{
+			active = enable && s.current_function && s.analyzed_fusion_func_id == s.current_function->self &&
+			         s.func_ssa_defs.count(id) != 0 &&
+			         !s.func_sink_live_ids.count(id) && s.can_declare_inline_temporary(id) &&
+			         !s.redirect_statement;
+			if (active)
+				s.dead_maybe_unused_tmp_ids.insert(id);
+		}
+		~DeadMaybeUnusedScope()
+		{
+			if (active)
+				self.dead_maybe_unused_tmp_ids.erase(res_id);
+		}
+	};
 
 	if ((opcode == OpCopyObject && instruction.length >= 3) ||
 	    (opcode == OpCompositeExtract && instruction.length >= 4))
@@ -14358,6 +14625,35 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		if (uint32_t u = resolve_undef_opaque_id(ops[2]))
 			undef_opaque_ids[ops[1]] = u;
 	}
+
+	auto opcode_supports_dead_maybe_unused = [](Op op) -> bool {
+		switch (op)
+		{
+		case OpLoad:
+		case OpCopyObject:
+		case OpSelect:
+		case OpAccessChain:
+		case OpInBoundsAccessChain:
+		case OpPtrAccessChain:
+		case OpInBoundsPtrAccessChain:
+		case OpUntypedAccessChainKHR:
+		case OpUntypedInBoundsAccessChainKHR:
+		case OpBitcast:
+		case OpConvertUToPtr:
+		case OpConvertPtrToU:
+		case OpCompositeExtract:
+		case OpCompositeConstruct:
+			return true;
+		default:
+			return false;
+		}
+	};
+	const bool dead_unused_enable =
+	    opcode_supports_dead_maybe_unused(opcode) &&
+	    (opcode == OpLoad ? (instruction.length >= 3 && !expression_is_non_value_type_array(ops[0], ops[2]))
+	                      : (instruction.length >= 2));
+	DeadMaybeUnusedScope dead_scope(*this, dead_unused_enable ? ops[1] : 0u, dead_unused_enable);
+
 	switch (opcode)
 	{
 	case OpLoad:
@@ -15863,6 +16159,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+		CompilerGLSL::emit_instruction(instruction);
 	default:
 	{
 		// Prevent GLSL cooperative matrix code from leaking into MSL output.
@@ -16314,6 +16611,24 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		uint32_t pcur = unwrap_ptr_source_id(pid);
 		return pcur != 0 && access_chain_base_requires_coherent_device(pcur);
 	};
+	auto is_ssbo_volatile_ptr = [&](uint32_t pid) -> bool {
+		uint32_t pcur = unwrap_ptr_source_id(pid);
+		if (!pcur)
+			return false;
+		if (volatile_ssbo_ptr_exprs.count(pcur) != 0)
+			return true;
+		const auto *pv = maybe_get_backing_variable(pcur);
+		return pv && volatile_ssbo_ptr_exprs.count(pv->self) != 0;
+	};
+	auto is_ssbo_coherent_ptr = [&](uint32_t pid) -> bool {
+		uint32_t pcur = unwrap_ptr_source_id(pid);
+		if (!pcur)
+			return false;
+		if (coherent_ssbo_ptr_exprs.count(pcur) != 0)
+			return true;
+		const auto *pv = maybe_get_backing_variable(pcur);
+		return pv && coherent_ssbo_ptr_exprs.count(pv->self) != 0;
+	};
 	auto has_coherent_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side,
 	                                  StorageClass sc) -> bool {
 		if (!is_psb_side && sc != StorageClassStorageBuffer && sc != StorageClassUniform)
@@ -16321,6 +16636,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		return has_decoration(var_expr_id, DecorationCoherent) ||
 		       (v && (has_decoration(v->self, DecorationCoherent) ||
 		              buffer_var_has_block_flag(*v, DecorationCoherent))) ||
+		       (!is_psb_side && is_ssbo_coherent_ptr(var_expr_id)) ||
 		       (is_psb_side && is_psb_coherent_ptr(var_expr_id));
 	};
 	auto is_volatile_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side,
@@ -16328,6 +16644,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		return has_decoration(var_expr_id, DecorationVolatile) ||
 		       (v && (has_decoration(v->self, DecorationVolatile) ||
 		              buffer_var_has_block_flag(*v, DecorationVolatile))) ||
+		       (!is_psb_side && is_ssbo_volatile_ptr(var_expr_id)) ||
 		       (is_psb_side && is_psb_volatile_ptr(var_expr_id)) ||
 		       (!msl_options.supports_msl_version(3, 2) &&
 		        has_coherent_array_var(v, var_expr_id, is_psb_side, sc));
@@ -16408,8 +16725,14 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 	auto decl_has_msl_coherent = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side) -> bool {
 		if (!is_psb_side)
 		{
-			return v && (has_decoration(v->self, DecorationCoherent) ||
-			             buffer_var_has_block_flag(*v, DecorationCoherent));
+			return (v && (has_decoration(v->self, DecorationCoherent) ||
+			              buffer_var_has_block_flag(*v, DecorationCoherent) ||
+			              coherent_ssbo_ptr_exprs.count(v->self) != 0)) ||
+			       (var_expr_id != 0 && coherent_ssbo_ptr_exprs.count(var_expr_id) != 0 &&
+			        is_pointer(expression_type(var_expr_id)) && should_dereference(var_expr_id) &&
+			        (forced_temporaries.count(var_expr_id) != 0 ||
+			         hoisted_temporaries.count(var_expr_id) != 0 ||
+			         ssbo_expr_decl_has_qual(var_expr_id, "coherent")));
 		}
 		return var_expr_id != 0 && coherent_device_psb_exprs.count(var_expr_id) != 0 &&
 		       is_pointer(expression_type(var_expr_id)) && should_dereference(var_expr_id);
@@ -16472,10 +16795,13 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		// Assignment from an array initializer is fine.
 		string rhs = to_array_operand_expr(rhs_id);
 
+		const bool array_of_ptrs = type_is_array_of_pointers(value_type);
 		const bool lhs_is_payload_tmpl =
+		    !array_of_ptrs &&
 		    (lhs_storage == StorageClassTaskPayloadWorkgroupEXT || lhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_lhs_var && !type_is_explicit_layout(get<SPIRType>(orig_lhs_var->basetype));
 		const bool rhs_is_payload_tmpl =
+		    !array_of_ptrs &&
 		    (rhs_storage == StorageClassTaskPayloadWorkgroupEXT || rhs_storage == StorageClassIncomingRayPayloadKHR) &&
 		    orig_rhs_var && !type_is_explicit_layout(get<SPIRType>(orig_rhs_var->basetype));
 		const bool lhs_needs_elements = (expr == nullptr && lhs_is_psb) ?
@@ -16485,7 +16811,6 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		                                is_psb_spv_unsafe_array_expr(rhs_id) :
 		                                ((rhs_is_array_template || rhs_is_payload_tmpl) && !msl_options.force_native_arrays);
 
-		const bool array_of_ptrs = type_is_array_of_pointers(value_type);
 		uint32_t lhs_phys_id = (lhs_id && array_of_ptrs) ? get_extended_decoration(lhs_id, SPIRVCrossDecorationPhysicalTypeID) : 0;
 		uint32_t rhs_phys_id = array_of_ptrs ? get_extended_decoration(rhs_id, SPIRVCrossDecorationPhysicalTypeID) : 0;
 
@@ -16522,6 +16847,13 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		{
 			leaf_t.array.clear();
 			leaf_t.array_size_literal.clear();
+			if (leaf_t.pointer)
+				leaf_t.op = OpTypePointer;
+			else
+			{
+				leaf_t.parent_type = 0;
+				leaf_t.op = leaf_t.self ? get<SPIRType>(leaf_t.self).op : OpTypeVoid;
+			}
 		}
 
 		auto peel_phys_array = [&](uint32_t phys_dec_id, SPIRType &out_leaf) -> const SPIRType * {
@@ -16535,6 +16867,8 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 					out_leaf.array_size_literal.pop_back();
 			}
 			out_leaf.parent_type = 0;
+			if (out_leaf.array.empty())
+				out_leaf.op = out_leaf.pointer ? OpTypePointer : (out_leaf.self ? get<SPIRType>(out_leaf.self).op : OpTypeVoid);
 			return &out_leaf;
 		};
 
@@ -16667,6 +17001,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		// PhysicalStorageBuffer arrays) require per-element handling. Emit an explicit single-evaluation
 		// elementwise loop nest instead of calling spvArrayCopy*.
 		if ((lhs_needs_elements != rhs_needs_elements && copy_dims.size() > 1) ||
+		    array_of_ptrs ||
 		    lhs_phys_id != 0 || rhs_phys_id != 0 || lhs_is_vol || rhs_is_vol ||
 		    lhs_is_coh || rhs_is_coh || lhs_is_non_spvcopy_payload || rhs_is_non_spvcopy_payload ||
 		    bool_short_mismatch || needs_elem_layout_loop)
@@ -16736,7 +17071,15 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			auto emit_spv_arr_src_by_value = [&]() {
 				if (!rhs.empty() && rhs.front() == '{')
 				{
-					if (msl_options.force_native_arrays)
+					if (array_of_ptrs)
+					{
+						SPIRType val_t = value_type;
+						val_t.storage = StorageClassFunction;
+						uint32_t rhs_qual_id = has_propagated_device_pointer_qualifiers(rhs_id) ? rhs_id : 0u;
+						statement(inject_top_level_storage_qualifier(variable_decl(val_t, "spvArrSrc", rhs_qual_id), "const"),
+						          " = ", rhs, ";");
+					}
+					else if (msl_options.force_native_arrays)
 					{
 						SPIRType elem_t = leaf_t;
 						elem_t.storage = StorageClassFunction;
@@ -17293,7 +17636,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		// we cannot easily detect this case ahead of time since it's
 		// context dependent. We might have to force a recompile here
 		// if this is the only use of array copies in our shader.
-		add_spv_func_and_recompile(type.array.size() > 1 ? SPVFuncImplArrayCopyMultidim : SPVFuncImplArrayCopy);
+		add_spv_func_and_recompile(copy_dims.size() > 1 ? SPVFuncImplArrayCopyMultidim : SPVFuncImplArrayCopy);
 
 		const char *tag = nullptr;
 		if (lhs_is_thread_storage && is_constant)
@@ -18329,7 +18672,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	}
 	else if (ret_ptr_to_native_arr)
 	{
-		string formatted = format_pointer_to_native_array_decl(type, "@", 0);
+		string formatted = format_pointer_to_native_array_decl(type, "@", func.self);
 		size_t marker = formatted.find('@');
 		assert(marker != string::npos);
 		decl += formatted.substr(0, marker);
@@ -18348,10 +18691,30 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	if (is_array(type) && !type_can_return_array(type))
 	{
 		// Fake arrays returns by writing to an out array instead.
-		decl += "thread ";
-		decl += type_to_glsl(type, func.self);
-		decl += " (&spvReturnValue)";
-		decl += type_to_array_glsl(type, 0);
+		const SPIRType *natarr_elem_ptr = &type;
+		while (type_is_array_of_pointers(*natarr_elem_ptr) && natarr_elem_ptr->parent_type)
+			natarr_elem_ptr = &get<SPIRType>(natarr_elem_ptr->parent_type);
+		if (type_is_array_of_pointers(type) && is_pointer_to_native_array(*natarr_elem_ptr))
+		{
+			string inner = join("thread (&spvReturnValue)", type_to_array_glsl(type, func.self));
+			uint32_t ret_qual_id = has_propagated_device_pointer_qualifiers(func.self) ? uint32_t(func.self) : 0u;
+			decl += format_pointer_to_native_array_decl(*natarr_elem_ptr, inner, ret_qual_id, false);
+		}
+		else
+		{
+			if (type_is_array_of_pointers(type))
+			{
+				decl += type_to_glsl(type, func.self);
+				decl += " thread";
+			}
+			else
+			{
+				decl += "thread ";
+				decl += type_to_glsl(type, func.self);
+			}
+			decl += " (&spvReturnValue)";
+			decl += type_to_array_glsl(type, func.self);
+		}
 		if (!func.arguments.empty())
 			decl += ", ";
 	}
@@ -19478,7 +19841,8 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 		arg_str = join("spvDynamicImageSampler<", type_to_glsl(get<SPIRType>(type.image.type)), ">(");
 
 	auto *c = maybe_get<SPIRConstant>(id);
-	if (msl_options.force_native_arrays && c && !get<SPIRType>(c->constant_type).array.empty())
+	if (c && is_array(get<SPIRType>(c->constant_type)) &&
+	    (msl_options.force_native_arrays || type_is_array_of_pointers(get<SPIRType>(c->constant_type))))
 	{
 		// If we are passing a constant array directly to a function for some reason,
 		// the callee will expect an argument in thread const address space
@@ -19764,7 +20128,7 @@ bool CompilerMSL::function_returns_sampled_image_swizzle(const SPIRFunction &fun
 
 bool CompilerMSL::type_can_return_array(const SPIRType &type) const
 {
-	if (!is_array(type) || !msl_options.force_native_arrays)
+	if (!is_array(type) || (!type_is_array_of_pointers(type) && !msl_options.force_native_arrays))
 		return true;
 	return type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
 	       type.basetype == SPIRType::Sampler;
@@ -20056,8 +20420,16 @@ bool CompilerMSL::try_emit_unaligned_raw_psb_load(const Instruction &instruction
 	auto &e = emit_op(result_type, id, load_expr, forward, true);
 	e.loaded_from_ptr = ptr;
 	register_read(id, ptr, forward);
-	if (forward)
+	if (forward && expression_type(ptr).storage == StorageClassPhysicalStorageBuffer)
 		physical_storage_buffer_dependees.push_back(PhysicalStorageBufferDependee(id, ptr));
+	else if (forward && (expression_type(ptr).storage == StorageClassStorageBuffer ||
+	                     expression_type(ptr).storage == StorageClassWorkgroup))
+	{
+		const auto *backing_var = maybe_get_backing_variable(ptr);
+		if (!backing_var || backing_var->storage != expression_type(ptr).storage ||
+		    get_variable_data_type(*backing_var).pointer)
+			variable_pointer_dependees.push_back(id);
+	}
 	unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
 	unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
 	inherit_expression_dependencies(id, ptr);
@@ -20469,7 +20841,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
                                                     bool rhs_builtin_arr, bool lhs_builtin_arr,
                                                     uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
                                                     bool in_phys_struct, bool &vol_mat_ok, uint32_t depth,
-                                                    bool rhs_bool_as_short)
+                                                    bool rhs_bool_as_short, uint64_t parent_struct_mbr_key)
 {
 	if (depth > 8)
 	{
@@ -20478,27 +20850,40 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 	}
 	const SPIRType &bt = m_phys_t ? *m_phys_t : t;
 	const bool is_qual_load = is_volatile_load || (addr_qual && strstr(addr_qual, "coherent") != nullptr);
+	auto format_ptr_type = [&](const SPIRType &pt) -> string {
+		string ptr_t = is_pointer_to_native_array(pt) ? format_pointer_to_native_array_decl(pt, "", 0u, false)
+		                                              : type_to_glsl(pt);
+		if (parent_struct_mbr_key != ~uint64_t(0))
+			apply_struct_member_device_ptr_quals(uint32_t(parent_struct_mbr_key >> 32),
+			                                     uint32_t(parent_struct_mbr_key & 0xffffffffu), pt, ptr_t);
+		return ptr_t;
+	};
 	auto cast_val = [&](const SPIRType &vt, const string &expr) -> string {
 		if (is_pointer(vt))
-			return join("((", type_to_glsl(vt), ")(", expr, "))");
+			return join("((", format_ptr_type(vt), ")(", expr, "))");
 		return join(type_to_glsl(vt), "(", expr, ")");
 	};
 
-	if (!t.array.empty())
+	if (is_array(t) && !t.array.empty())
 	{
-		if ((!in_phys_struct && depth == 0 && msl_options.force_native_arrays) ||
+		if ((!in_phys_struct && depth == 0 && (msl_options.force_native_arrays || type_is_array_of_pointers(t))) ||
 		    t.array_size_literal.size() != t.array.size() || !t.array_size_literal.back() ||
 		    t.array.back() == 0)
 		{
 			vol_mat_ok = false;
 			return {};
 		}
-		SPIRType elem_t = t;
-		elem_t.array.pop_back();
-		elem_t.array_size_literal.pop_back();
+		SPIRType elem_t = t.parent_type ? get<SPIRType>(t.parent_type) : t;
+		if (!t.parent_type)
+		{
+			elem_t.array.pop_back();
+			elem_t.array_size_literal.pop_back();
+			if (elem_t.array.empty())
+				elem_t.op = elem_t.pointer ? OpTypePointer : OpTypeVoid;
+		}
 
 		uint32_t len = t.array.back();
-		if (in_phys_struct && m_phys_t && !m_phys_t->array.empty() &&
+		if (in_phys_struct && m_phys_t && is_array(*m_phys_t) && !m_phys_t->array.empty() &&
 		    m_phys_t->array_size_literal.size() == m_phys_t->array.size() &&
 		    m_phys_t->array_size_literal.back() && m_phys_t->array.back() > 0)
 		{
@@ -20508,23 +20893,25 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		SPIRType elem_phys_storage{OpTypeVoid};
 		const SPIRType *elem_phys_t = peel_phys_array_type(m_phys_t, elem_t, elem_phys_storage);
 
+		const bool elem_rhs_builtin = rhs_builtin_arr || type_is_array_of_pointers(t);
+		const bool elem_lhs_builtin = lhs_builtin_arr || type_is_array_of_pointers(t);
 		SmallVector<string> elems;
 		elems.reserve(len);
 		for (uint32_t i = 0; i < len; i++)
 		{
-			string elem_lval = rhs_builtin_arr ? join("(", lval, ")[", i, "]")
-			                                   : join("(", lval, ").elements[", i, "]");
-			if (elem_t.array.empty() && rhs_pad_stride != 0)
+			string elem_lval = elem_rhs_builtin ? join("(", lval, ")[", i, "]")
+			                                    : join("(", lval, ").elements[", i, "]");
+			if (!is_array(elem_t) && rhs_pad_stride != 0)
 				elem_lval = join("(", elem_lval, ").data");
 			string mat_elem = materialize_volatile_value_expr(
 			    elem_lval, elem_t, elem_phys_t, m_packed, m_tr, relaxed, elem_t.vecsize, addr_qual,
-			    is_volatile_load, rhs_builtin_arr, lhs_builtin_arr,
-			    elem_t.array.empty() ? 0u : rhs_pad_stride,
-			    elem_t.array.empty() ? 0u : lhs_pad_stride,
-			    in_phys_struct, vol_mat_ok, depth + 1, rhs_bool_as_short);
+			    is_volatile_load, elem_rhs_builtin, elem_lhs_builtin,
+			    !is_array(elem_t) ? 0u : rhs_pad_stride,
+			    !is_array(elem_t) ? 0u : lhs_pad_stride,
+			    in_phys_struct, vol_mat_ok, depth + 1, rhs_bool_as_short, parent_struct_mbr_key);
 			if (!vol_mat_ok)
 				return {};
-			if (elem_t.array.empty() && lhs_pad_stride != 0)
+			if (!is_array(elem_t) && lhs_pad_stride != 0)
 			{
 				const SPIRType &leaf_phys = elem_phys_t ? *elem_phys_t : elem_t;
 				mat_elem = join("spvPaddedArrayElement<", type_to_glsl(leaf_phys), ", ", lhs_pad_stride,
@@ -20532,9 +20919,9 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			}
 			elems.push_back(std::move(mat_elem));
 		}
-		if (in_phys_struct && lhs_builtin_arr)
+		if (in_phys_struct && elem_lhs_builtin)
 			return join("{ ", merge(elems, ", "), " }");
-		if (!in_phys_struct && lhs_builtin_arr)
+		if (!in_phys_struct && elem_lhs_builtin)
 		{
 			vol_mat_ok = false;
 			return {};
@@ -20565,12 +20952,13 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			bool mrel = has_member_decoration(t.self, m, DecorationRelaxedPrecision);
 			bool mbr_builtin = msl_options.force_native_arrays ||
 			                   has_member_decoration(t.self, m, DecorationOffset) ||
-			                   has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
+			                   has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary) ||
+			                   type_is_array_of_pointers(mt);
 			uint32_t mbr_pad_stride = padded_struct_array_stride(mt, t.member_types[m], mpt ? mpt : &mt);
 			mbrs.push_back(materialize_volatile_value_expr(
 			    join("(", lval, ").", to_member_name(t, m)), mt, mpt, mpk, mrow, mrel, mt.vecsize, addr_qual,
 			    is_volatile_load, mbr_builtin, mbr_builtin, mbr_pad_stride, mbr_pad_stride,
-			    true, vol_mat_ok, depth + 1));
+			    true, vol_mat_ok, depth + 1, false, (uint64_t(t.self) << 32) | uint64_t(m)));
 			if (!vol_mat_ok)
 				return {};
 		}
@@ -20770,7 +21158,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 				return {};
 			}
 			if (is_pointer(bt))
-				return join("((", type_to_glsl(bt), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
+				return join("((", format_ptr_type(bt), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
 			if (bt.basetype == SPIRType::Boolean)
 			{
 				SPIRType short_t = bt;
@@ -20902,13 +21290,13 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			vol_mat_ok = false;
 			return {};
 		}
-		v = join("((", type_to_glsl(t), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
+		v = join("((", format_ptr_type(t), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
 	}
 	else
 	{
 		v = cast_val(t, lval);
 	}
-	if (self_vecsize > t.vecsize)
+	if (!t.pointer && self_vecsize > t.vecsize)
 		v = enclose_expression(v + vector_swizzle(t.vecsize, 0));
 	return v;
 }
@@ -21328,7 +21716,8 @@ bool CompilerMSL::type_has_volatile_or_coherent_member(const SPIRType &type, uin
 
 bool CompilerMSL::buffer_var_has_block_flag(const SPIRVariable &var, Decoration flag) const
 {
-	return get<SPIRType>(var.basetype).basetype == SPIRType::Struct &&
+	const auto &btype = get<SPIRType>(var.basetype);
+	return btype.pointer_depth <= 1 && btype.basetype == SPIRType::Struct &&
 	       ir.get_buffer_block_flags(var).get(flag);
 }
 
@@ -21397,27 +21786,121 @@ void CompilerMSL::emit_fixup()
 			statement(builtin_to_glsl(BuiltInPointSize, StorageClassOutput), " = ", format_float(msl_options.default_point_size), ";");
 
 		if (is_vertex_like_shader() && !qual_pos_var_name.empty())
+			(void)0;
+	}
+}
+
+void CompilerMSL::apply_struct_member_device_ptr_quals(uint32_t struct_type_id, uint32_t member_index,
+                                                         const SPIRType &declared_type,
+                                                         std::string &target_decl) const
+{
+	const SPIRType *elem_ptr = &declared_type;
+	while (type_is_array_of_pointers(*elem_ptr) && elem_ptr->parent_type)
+		elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
+	const bool is_psb = is_physical_pointer(*elem_ptr);
+	const bool is_ssbo = elem_ptr->pointer && elem_ptr->storage == StorageClassStorageBuffer;
+	if (!is_psb && !is_ssbo)
+		return;
+	uint64_t mbr_key = (uint64_t(struct_type_id) << 32) | uint64_t(member_index);
+	bool want_vol = (is_ssbo && volatile_ssbo_struct_members.count(mbr_key) != 0) ||
+	                (is_psb && volatile_psb_struct_members.count(mbr_key) != 0);
+	bool want_coh = (is_ssbo && coherent_ssbo_struct_members.count(mbr_key) != 0) ||
+	                (is_psb && coherent_psb_struct_members.count(mbr_key) != 0);
+	bool want_const = is_psb && const_psb_struct_members.count(mbr_key) != 0;
+	if ((want_vol || want_coh || want_const) && !msl_options.supports_msl_version(3, 2) && want_coh)
+	{
+		want_vol = true;
+		want_coh = false;
+	}
+	if (!want_vol && !want_coh && !want_const)
+		return;
+	auto build_canonical_device_quals = [&](bool has_vol, bool has_const, bool has_coh) -> std::string {
+		bool final_const = want_const || has_const;
+		bool final_coh = msl_options.supports_msl_version(3, 2) && (want_coh || has_coh);
+		bool final_vol = want_vol || has_vol || (!msl_options.supports_msl_version(3, 2) && (want_coh || has_coh));
+		std::string q;
+		if (final_coh)
 		{
-			if (msl_options.emulate_reversed_depth_viewport)
+			if (final_const)
+				q += "const ";
+			if (final_vol)
+				q += "volatile ";
+			q += "coherent ";
+		}
+		else
+		{
+			if (final_vol)
+				q += "volatile ";
+			if (final_const)
+				q += "const ";
+		}
+		return q;
+	};
+	const SPIRType &pointee_t = get_pointee_type(*elem_ptr);
+	if (!is_pointer(pointee_t) && !type_is_array_of_pointers(pointee_t))
+	{
+		bool has_vol = false;
+		bool has_const = false;
+		bool has_coh = false;
+		size_t p = 0u;
+		for (;;)
+		{
+			if (target_decl.compare(p, 9u, "volatile ") == 0)
 			{
-				if (qual_viewport_idx_var_name.empty())
-					// If ViewportIndex is not written, the primitive uses viewport 0.
-					statement("if ((spvEmulatedReversedDepthViewportMask & 1u) != 0u)");
-				else
-					statement("if (((spvEmulatedReversedDepthViewportMask >> uint(", qual_viewport_idx_var_name,
-					          ")) & 1u) != 0u)");
-				begin_scope();
-				statement(qual_pos_var_name, ".z = ", qual_pos_var_name, ".w - ", qual_pos_var_name,
-				          ".z;    // Emulate reversed-depth viewport");
-				end_scope();
+				has_vol = true;
+				p += 9u;
 			}
-
-			if (options.vertex.fixup_clipspace)
-				statement(qual_pos_var_name, ".z = (", qual_pos_var_name, ".z + ", qual_pos_var_name,
-						  ".w) * 0.5;       // Adjust clip-space for Metal");
-
-			if (options.vertex.flip_vert_y)
-				statement(qual_pos_var_name, ".y = -(", qual_pos_var_name, ".y);", "    // Invert Y-axis for Metal");
+			else if (target_decl.compare(p, 6u, "const ") == 0)
+			{
+				has_const = true;
+				p += 6u;
+			}
+			else if (target_decl.compare(p, 9u, "coherent ") == 0)
+			{
+				has_coh = true;
+				p += 9u;
+			}
+			else
+				break;
+		}
+		if (target_decl.compare(p, 7u, "device ") == 0)
+		{
+			std::string prefix = build_canonical_device_quals(has_vol, has_const, has_coh);
+			prefix += "device ";
+			target_decl = join(prefix, target_decl.substr(p + 7u));
+		}
+	}
+	else
+	{
+		size_t dev_pos = target_decl.rfind("device");
+		if (dev_pos != std::string::npos)
+		{
+			size_t start_pos = dev_pos;
+			bool has_coh = false;
+			bool has_const = false;
+			bool has_vol = false;
+			for (;;)
+			{
+				if (start_pos >= 9u && target_decl.compare(start_pos - 9u, 9u, "coherent ") == 0)
+				{
+					has_coh = true;
+					start_pos -= 9u;
+				}
+				else if (start_pos >= 6u && target_decl.compare(start_pos - 6u, 6u, "const ") == 0)
+				{
+					has_const = true;
+					start_pos -= 6u;
+				}
+				else if (start_pos >= 9u && target_decl.compare(start_pos - 9u, 9u, "volatile ") == 0)
+				{
+					has_vol = true;
+					start_pos -= 9u;
+				}
+				else
+					break;
+			}
+			std::string mid = build_canonical_device_quals(has_vol, has_const, has_coh);
+			target_decl = join(target_decl.substr(0, start_pos), mid, target_decl.substr(dev_pos));
 		}
 	}
 }
@@ -21611,72 +22094,25 @@ string CompilerMSL::to_struct_member(const SPIRType &type, uint32_t member_type_
 		const SPIRType *elem_ptr = declared_type;
 		while (type_is_array_of_pointers(*elem_ptr) && elem_ptr->parent_type)
 			elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
-		if (is_physical_pointer(*elem_ptr))
+		if (is_pointer_to_native_array(*elem_ptr))
 		{
-			uint64_t mbr_key = (uint64_t(type.self) << 32) | uint64_t(index);
-			bool want_vol = volatile_psb_struct_members.count(mbr_key) != 0;
-			bool want_coh = coherent_psb_struct_members.count(mbr_key) != 0;
-			if (want_vol || want_coh)
-			{
-				if (!is_pointer(get_pointee_type(*elem_ptr)))
-				{
-					bool has_vol = decl_type.compare(0, 9, "volatile ") == 0;
-					size_t p = has_vol ? 9u : 0u;
-					bool has_const = decl_type.compare(p, 6, "const ") == 0;
-					if (has_const)
-						p += 6u;
-					bool has_coh = decl_type.compare(p, 9, "coherent ") == 0;
-					if (has_coh)
-						p += 9u;
-					if (decl_type.compare(p, 7, "device ") == 0)
-					{
-						std::string prefix;
-						if (want_vol || has_vol)
-							prefix += "volatile ";
-						if (has_const)
-							prefix += "const ";
-						else if (want_coh || has_coh)
-							prefix += "coherent ";
-						prefix += "device ";
-						decl_type = join(prefix, decl_type.substr(p + 7u));
-					}
-				}
-				else
-				{
-					size_t dev_pos = decl_type.rfind("device");
-					if (dev_pos != std::string::npos)
-					{
-						size_t start_pos = dev_pos;
-						bool has_coh = false;
-						bool has_const = false;
-						bool has_vol = false;
-						if (start_pos >= 9u && decl_type.compare(start_pos - 9u, 9u, "coherent ") == 0)
-						{
-							has_coh = true;
-							start_pos -= 9u;
-						}
-						if (start_pos >= 6u && decl_type.compare(start_pos - 6u, 6u, "const ") == 0)
-						{
-							has_const = true;
-							start_pos -= 6u;
-						}
-						if (start_pos >= 9u && decl_type.compare(start_pos - 9u, 9u, "volatile ") == 0)
-						{
-							has_vol = true;
-							start_pos -= 9u;
-						}
-						std::string mid;
-						if (want_vol || has_vol)
-							mid += "volatile ";
-						if (has_const)
-							mid += "const ";
-						else if (want_coh || has_coh)
-							mid += "coherent ";
-						decl_type = join(decl_type.substr(0, start_pos), mid, decl_type.substr(dev_pos));
-					}
-				}
-			}
+			const auto &mflags = get_member_decoration_bitset(type.self, index);
+			const char *restrict_pfx = ((mflags.get(DecorationRestrict) || mflags.get(DecorationRestrictPointer)) &&
+			                            !mflags.get(DecorationAliased) && !mflags.get(DecorationAliasedPointer))
+			                               ? "__restrict "
+			                               : "";
+			std::string inner = join(restrict_pfx, qualifier, to_member_name(type, index),
+			                         member_attribute_qualifier(type, index), array_type);
+			std::string natarr_decl = format_pointer_to_native_array_decl(*elem_ptr, inner, orig_id, false);
+			apply_struct_member_device_ptr_quals(type.self, index, *declared_type, natarr_decl);
+			const char *overlapping_binding_tag =
+			    has_extended_member_decoration(type.self, index, SPIRVCrossDecorationOverlappingBinding)
+			        ? "// Overlapping binding: "
+			        : "";
+			is_using_builtin_array = false;
+			return join(overlapping_binding_tag, pack_pfx, natarr_decl, ";");
 		}
+		apply_struct_member_device_ptr_quals(type.self, index, *declared_type, decl_type);
 	}
 
 	if (is_physical_pointer(*declared_type) && decl_type.find("__restrict") == std::string::npos)
@@ -22383,14 +22819,31 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 	// This can be called for variable pointer contexts as well, so be very careful about which method we choose.
 	Bitset flags;
 	auto *var = maybe_get<SPIRVariable>(id);
-	if (var && type.basetype == SPIRType::Struct &&
+	const auto *var_btype = var ? &get<SPIRType>(var->basetype) : nullptr;
+	const bool var_matches_type_level =
+	    var_btype && var_btype->pointer_depth == type.pointer_depth &&
+	    (var_btype->storage == type.storage ||
+	     (var_btype->basetype == SPIRType::Image && var_btype->storage == StorageClassUniformConstant));
+	const bool var_is_local_ptr_holder =
+	    var_btype &&
+	    (var_btype->storage == StorageClassPrivate ||
+	     (var_btype->storage == StorageClassFunction && !var->basevariable &&
+	      (!var->parameter || !var->parameter->alias_global_variable))) &&
+	    var_btype->parent_type &&
+	    var_btype->pointer_depth == type.pointer_depth + 1 &&
+	    get<SPIRType>(var_btype->parent_type).storage == type.storage;
+	const bool var_is_direct_block = var_matches_type_level && var_btype->pointer_depth <= 1;
+	if (var_is_direct_block && type.basetype == SPIRType::Struct &&
 	    (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock)))
+	{
 		flags = get_buffer_block_flags(id);
+	}
 	else
 	{
-		flags = get_decoration_bitset(id);
+		if (!var || var_matches_type_level || var_is_local_ptr_holder)
+			flags = get_decoration_bitset(id);
 
-		if (type.basetype == SPIRType::Struct &&
+		if (type.pointer_depth <= 1 && type.basetype == SPIRType::Struct &&
 		    (type.storage == StorageClassPhysicalStorageBuffer ||
 		     has_decoration(type.self, DecorationBlock) ||
 		     has_decoration(type.self, DecorationBufferBlock)))
@@ -22408,6 +22861,17 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		if (const_device_psb_exprs.count(id))
 			flags.set(DecorationNonWritable);
 	}
+
+	// Materialized buffer variable pointers (phi / select / parameter / return / array-of-pointers) inherit Volatile/Coherent from the
+	// buffer they point into, otherwise `volatile device T *` would be assigned to a plain `device T *`.
+	if (id != 0 && (type.pointer || type_is_array_of_pointers(type)) && type.storage == StorageClassStorageBuffer)
+	{
+		if (volatile_ssbo_ptr_exprs.count(id))
+			flags.set(DecorationVolatile);
+		if (coherent_ssbo_ptr_exprs.count(id))
+			flags.set(DecorationCoherent);
+	}
+
 	const char *addr_space = nullptr;
 	switch (type.storage)
 	{
@@ -22567,7 +23031,7 @@ const char *CompilerMSL::to_restrict(uint32_t id, bool space)
 	{
 		uint32_t type_id = expression_type_id(id);
 		auto &type = expression_type(id);
-		if (type.basetype == SPIRType::Struct &&
+		if (type.pointer_depth <= 1 && type.basetype == SPIRType::Struct &&
 		    (has_decoration(type_id, DecorationBlock) || has_decoration(type_id, DecorationBufferBlock)) &&
 		    !is_physical_pointer(type))
 			flags = get_buffer_block_flags(id);
@@ -24257,7 +24721,14 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	uint32_t name_id = var.self;
 	if (arg.alias_global_variable && var.basevariable)
 		name_id = var.basevariable;
-	bool is_nonarray_builtin = has_decoration(var.self, DecorationBuiltIn) && builtin_translates_to_nonarray(BuiltIn(get_decoration(arg.id, DecorationBuiltIn)));
+	uint32_t orig_var_id = name_id;
+
+	bool builtin = has_decoration(var.self, DecorationBuiltIn);
+	auto builtin_type = BuiltIn(get_decoration(arg.id, DecorationBuiltIn));
+	bool is_nonarray_builtin = builtin && builtin_translates_to_nonarray(builtin_type);
+
+	// Allow Metal to use the array<T> template to make arrays a value type
+	string address_space = arg.alias_global_variable ? get_variable_address_space(var) : get_leaf_argument_address_space(var);
 
 	bool constref = !arg.alias_global_variable && !passed_by_value && is_pointer(var_type) && arg.write_count == 0;
 	// Framebuffer fetch is plain value, const looks out of place, but it is not wrong.
@@ -24275,6 +24746,8 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		constref = true;
 	}
 
+	bool is_byval_array_of_ptrs = !arg.alias_global_variable && !builtin && !is_pointer(var_type) &&
+	                              type_is_array_of_pointers(type);
 	bool type_is_image = type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
 	                     type.basetype == SPIRType::Sampler;
 	bool type_is_tlas = type.basetype == SPIRType::AccelerationStructure;
@@ -24292,10 +24765,18 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	                              type.image.dim == Dim2D && type_is_floating_point(get<SPIRType>(type.image.type)) &&
 	                              spv_function_implementations.count(SPVFuncImplDynamicImageSampler);
 
-	// Allow Metal to use the array<T> template to make arrays a value type
-	string address_space = arg.alias_global_variable ? get_variable_address_space(var) : get_leaf_argument_address_space(var);
-	bool builtin = has_decoration(var.self, DecorationBuiltIn);
-	auto builtin_type = BuiltIn(get_decoration(arg.id, DecorationBuiltIn));
+	uint32_t qual_id = arg.alias_global_variable ? orig_var_id : uint32_t(arg.id);
+	bool forward_qual_id = false;
+	if (is_pointer(data_type) || type_is_array_of_pointers(data_type))
+	{
+		const auto &qvar_btype = get<SPIRType>(get<SPIRVariable>(qual_id).basetype);
+		forward_qual_id =
+		    passed_by_value || is_byval_array_of_ptrs ||
+		    has_propagated_device_pointer_qualifiers(qual_id) ||
+		    (arg.alias_global_variable
+		         ? qvar_btype.storage == StorageClassPrivate
+		         : qvar_btype.storage == StorageClassFunction);
+	}
 
 	if (var.basevariable && (var.basevariable == stage_in_ptr_var_id || var.basevariable == stage_out_ptr_var_id))
 		decl = join(cv_qualifier, type_to_glsl(type, arg.id));
@@ -24337,7 +24818,8 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			decl = join("spvDescriptorArray<", address_space, " ", type_name, "*>");
 		address_space = "const";
 	}
-	else if ((type_storage == StorageClassUniform || type_storage == StorageClassStorageBuffer) && is_array(type))
+	else if ((type_storage == StorageClassUniform || type_storage == StorageClassStorageBuffer) && is_array(type) &&
+	         !is_byval_array_of_ptrs)
 	{
 		is_using_builtin_array = true;
 		decl += join(cv_qualifier, type_to_glsl(type, arg.id), "*");
@@ -24355,7 +24837,7 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		// to the `&` binding emitted below; forwarding `arg.id` here produces duplicate `__restrict`.
 		if (is_pointer(data_type) || type_is_array_of_pointers(data_type))
 		{
-			decl = type_to_glsl(type, arg.id);
+			decl = type_to_glsl(type, forward_qual_id ? qual_id : 0u, false, passed_by_value);
 			if (*cv_qualifier != '\0')
 				decl += join(" ", cv_qualifier);
 		}
@@ -24386,9 +24868,6 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 				decl += " ";
 				decl += restrict_kw;
 			}
-			decl += to_expression(name_id);
-			decl += ")";
-			decl += type_to_array_glsl(type, name_id);
 		}
 		else
 		{
@@ -24399,7 +24878,7 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			{
 				const char *restrict_kw = to_restrict(name_id, false);
 				string inner = join((*restrict_kw ? join(restrict_kw, " ") : string()), to_expression(name_id));
-				decl = format_pointer_to_native_array_decl(type, inner, 0);
+				decl = format_pointer_to_native_array_decl(type, inner, name_id);
 			}
 			else
 			{
@@ -24451,48 +24930,107 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		}
 		else
 		{
-			auto array_size_decl = type_to_array_glsl(type, name_id);
-			if (array_size_decl.empty())
-				decl += "& ";
-			else
-				decl += " (&";
+			// Arrays of opaque types are special cased.
+			if (!address_space.empty())
+				decl = type_is_array_of_pointers(data_type) ? join(decl, " ", address_space) : join(address_space, " ", decl);
 
-			const char *restrict_kw = to_restrict(name_id, true);
-			if (*restrict_kw)
+			// spvDescriptorArray absorbs the address space inside the template.
+			if (!is_var_runtime_size_array(var))
 			{
-				decl += " ";
-				decl += restrict_kw;
+				const char *argument_buffer_space = descriptor_address_space(name_id, type_storage, nullptr);
+				if (argument_buffer_space)
+				{
+					decl += " ";
+					decl += argument_buffer_space;
+				}
 			}
-			decl += to_expression(name_id);
 
-			if (!array_size_decl.empty())
+			// Special case, need to override the array size here if we're using tess level as an argument.
+			if (is_tesc_shader() && builtin &&
+			    (builtin_type == BuiltInTessLevelInner || builtin_type == BuiltInTessLevelOuter))
 			{
-				decl += ")";
-				decl += array_size_decl;
+				uint32_t array_size = get_physical_tess_level_array_size(builtin_type);
+				if (array_size == 1)
+				{
+					decl += " &";
+					decl += to_expression(name_id);
+				}
+				else
+				{
+					decl += " (&";
+					decl += to_expression(name_id);
+					decl += ")";
+					decl += join("[", array_size, "]");
+				}
+			}
+			else if (is_var_runtime_size_array(var))
+			{
+				decl += " " + to_expression(name_id);
+			}
+			else
+			{
+				auto array_size_decl = type_to_array_glsl(type, name_id);
+				if (array_size_decl.empty())
+					decl += "& ";
+				else
+					decl += " (&";
+
+				const char *restrict_kw = to_restrict(name_id, true);
+				if (*restrict_kw)
+				{
+					decl += " ";
+					decl += restrict_kw;
+				}
+				decl += to_expression(name_id);
+
+				if (!array_size_decl.empty())
+				{
+					decl += ")";
+					decl += array_size_decl;
+				}
 			}
 		}
 	}
 	else if (!type_is_image && !type_is_tlas &&
 	         (!pull_model_inputs.count(var.basevariable) || type.basetype == SPIRType::Struct))
 	{
-		// If this is going to be a reference to a variable pointer, the address space
-		// for the reference has to go before the '&', but after the '*'.
-		if (!address_space.empty())
+		if (is_pointer_to_native_array(type))
 		{
-			if (is_pointer(data_type))
+			string inner = cv_qualifier;
+			if (!address_space.empty())
 			{
-				if (*cv_qualifier == '\0')
-					decl += ' ';
-				decl += join(address_space, " ");
+				if (!inner.empty())
+					inner += ' ';
+				inner += address_space;
 			}
-			else
-				decl = join(address_space, " ", decl);
+			if (!inner.empty())
+				inner += ' ';
+			inner += "& ";
+			inner += to_restrict(name_id, true);
+			inner += to_expression(name_id);
+			decl = format_pointer_to_native_array_decl(type, inner, forward_qual_id ? qual_id : 0u, false);
 		}
+		else
+		{
+			// If this is going to be a reference to a variable pointer, the address space
+			// for the reference has to go before the '&', but after the '*'.
+			if (!address_space.empty())
+			{
+				if (is_pointer(data_type))
+				{
+					if (*cv_qualifier == '\0')
+						decl += ' ';
+					decl += join(address_space, " ");
+				}
+				else
+					decl = join(address_space, " ", decl);
+			}
 
-		decl += "&";
-		decl += " ";
-		decl += to_restrict(name_id, true);
-		decl += to_expression(name_id);
+			decl += "&";
+			decl += " ";
+			decl += to_restrict(name_id, true);
+			decl += to_expression(name_id);
+		}
 	}
 	else if (type_is_image || type_is_tlas)
 	{
@@ -24968,7 +25506,11 @@ string CompilerMSL::to_qualifiers_glsl(uint32_t id)
 	if (type.storage == StorageClassTaskPayloadWorkgroupEXT)
 		quals += "object_data ";
 
-	if (type.storage == StorageClassWorkgroup || (var && variable_decl_is_remapped_storage(*var, StorageClassWorkgroup)))
+	// A Function-storage local holding a Workgroup *pointer* (e.g. an OpPhi over Workgroup pointers) already prints the
+	// address space as part of its pointer type, so it must not be qualified a second time.
+	const bool is_function_local_workgroup_pointer = var && var->storage == StorageClassFunction && is_pointer(type);
+	if ((type.storage == StorageClassWorkgroup && !is_function_local_workgroup_pointer) ||
+	    (var && variable_decl_is_remapped_storage(*var, StorageClassWorkgroup)))
 		quals += "threadgroup ";
 
 	return quals;
@@ -24993,7 +25535,7 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 			const SPIRType *elem_ptr = &type;
 			while (type_is_array_of_pointers(*elem_ptr))
 				elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
-			return type_to_glsl(*elem_ptr, id);
+			return type_to_glsl(*elem_ptr, id, member, allow_restrict);
 		}
 
 		const char *restrict_kw;
@@ -25027,7 +25569,10 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 		// Prefer emitting thread T *foo over T thread* foo since it's more readable,
 		// but we'll have to emit thread T * thread * T constant bar; for example.
 		if (is_pointer(type) && is_pointer(*p_parent_type))
-			type_name = join(type_to_glsl(*p_parent_type, 0), " ", type_address_space, " ");
+		{
+			uint32_t inner_id = has_propagated_device_pointer_qualifiers(id) ? id : 0u;
+			type_name = join(type_to_glsl(*p_parent_type, inner_id), " ", type_address_space, " ");
+		}
 		else if (type_is_array_of_pointers(*p_parent_type))
 		{
 			SmallVector<string, 4> outer_dim_sizes;
@@ -25037,7 +25582,8 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 				outer_dim_sizes.push_back(to_array_size(*elem_ptr, uint32_t(elem_ptr->array.size()) - 1));
 				elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
 			}
-			string elem_ptr_str = type_to_glsl(*elem_ptr, 0);
+			uint32_t inner_id = has_propagated_device_pointer_qualifiers(id) ? id : 0u;
+			string elem_ptr_str = type_to_glsl(*elem_ptr, inner_id);
 			if (is_physical_pointer(type))
 			{
 				add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
@@ -25129,7 +25675,7 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 		default:
 			// Anything else can be a raw pointer.
 			type_name += "*";
-			restrict_kw = to_restrict(id, false);
+			restrict_kw = allow_restrict ? to_restrict(id, false) : "";
 			if (*restrict_kw)
 			{
 				type_name += " ";
@@ -25411,7 +25957,7 @@ bool CompilerMSL::access_chain_base_has_psb_qualifier(uint32_t id, bool check_vo
 		if (is_physical_pointer(pct))
 		{
 			const auto &ppt = get_pointee_type(pct);
-			if (ppt.basetype == SPIRType::Struct)
+			if (ppt.pointer_depth == 0 && ppt.basetype == SPIRType::Struct)
 			{
 				Bitset pflags = ir.get_buffer_block_type_flags(ppt);
 				if (check_vol && decoration_flags_signal_volatile(pflags))
@@ -26059,7 +26605,7 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 		return off ? join("(", byte_ptr_expr, " + ", off, "u)") : byte_ptr_expr;
 	};
 
-	if (!t.array.empty())
+	if (is_array(t) && !t.array.empty())
 	{
 		if (t.array_size_literal.size() != t.array.size() || !t.array_size_literal.back() || t.array.back() == 0)
 			SPIRV_CROSS_THROW("Unaligned PSB array load requires literal constant array extent.");
@@ -26073,6 +26619,8 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 			elem_t.array.pop_back();
 			elem_t.array_size_literal.pop_back();
 			elem_t.parent_type = 0;
+			if (elem_t.array.empty())
+				elem_t.op = elem_t.pointer ? OpTypePointer : OpTypeVoid;
 		}
 		SPIRType elem_phys_storage{ OpTypeVoid };
 		const SPIRType *elem_phys_t = peel_phys_array_type(phys_t, elem_t, elem_phys_storage);
@@ -26096,7 +26644,7 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 			elem_align = a ? a : 1u;
 		}
 		const bool use_native_arr = dst_native_arr || type_is_array_of_pointers(t);
-		uint32_t pad_s = (in_struct && !elem_t.pointer && elem_t.array.empty())
+		uint32_t pad_s = (in_struct && !elem_t.pointer && !is_array(elem_t))
 		                     ? padded_struct_array_stride(t, tid, phys_t ? phys_t : &t)
 		                     : 0u;
 		for (uint32_t i = 0; i < len; i++)
@@ -26137,7 +26685,8 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 			                            : 0u;
 			bool mbr_native_arr = msl_options.force_native_arrays ||
 			                      has_member_decoration(t.self, m, DecorationOffset) ||
-			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
+			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary) ||
+			                      type_is_array_of_pointers(mt);
 			uint32_t mbr_align = mbr_off ? std::min(align_bytes, mbr_off & (~mbr_off + 1u)) : align_bytes;
 			emit_psb_unaligned_byte_load(join("(", dst_lval, ").", to_member_name(t, m)), byte_ptr_expr,
 			                             byte_off + mbr_off, mt, t.member_types[m], mpt, mpk, mrow, is_vol, src_aq,
@@ -26146,7 +26695,7 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 		return;
 	}
 
-	if (is_matrix(t))
+	if (!t.pointer && is_matrix(t))
 	{
 		uint32_t mem_cols = m_tr ? t.vecsize : t.columns;
 		uint32_t mem_rows = m_tr ? t.columns : t.vecsize;
@@ -26221,7 +26770,7 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 		return;
 	}
 
-	if (t.vecsize > 1)
+	if (!t.pointer && t.vecsize > 1)
 	{
 		std::string vec_glsl = type_to_glsl(t);
 		SPIRType scalar_t = t;
@@ -26288,9 +26837,16 @@ void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, cons
 		return;
 	}
 
-	std::string scalar_glsl = (in_struct && t.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(t);
+	std::string scalar_glsl =
+	    (in_struct && !t.pointer && t.basetype == SPIRType::Boolean)
+	        ? std::string("short")
+	        : (is_pointer_to_native_array(t) ? format_pointer_to_native_array_decl(t, "", 0u, false) : type_to_glsl(t));
 	std::string byte_at = make_byte_at(byte_off);
-	std::string ptr_cast_t = t.pointer ? join(scalar_glsl, " ", src_aq, "*") : join(src_aq, " ", scalar_glsl, "*");
+	std::string ptr_cast_t = t.pointer
+	                             ? (is_pointer_to_native_array(t)
+	                                    ? format_pointer_to_native_array_decl(t, join(src_aq, "*"), 0u, false)
+	                                    : join(scalar_glsl, " ", src_aq, "*"))
+	                             : join(src_aq, " ", scalar_glsl, "*");
 	std::string val_expr;
 	if ((t.pointer || t.width == 64) && align_bytes < 8u)
 	{
@@ -26338,7 +26894,7 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 		return off ? join("(", byte_ptr_expr, " + ", off, "u)") : byte_ptr_expr;
 	};
 
-	if (!t.array.empty())
+	if (is_array(t) && !t.array.empty())
 	{
 		if (t.array_size_literal.size() != t.array.size() || !t.array_size_literal.back() || t.array.back() == 0)
 			SPIRV_CROSS_THROW("Unaligned PSB array store requires literal constant array extent.");
@@ -26352,6 +26908,8 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 			elem_t.array.pop_back();
 			elem_t.array_size_literal.pop_back();
 			elem_t.parent_type = 0;
+			if (elem_t.array.empty())
+				elem_t.op = elem_t.pointer ? OpTypePointer : OpTypeVoid;
 		}
 		SPIRType elem_phys_storage{ OpTypeVoid };
 		const SPIRType *elem_phys_t = peel_phys_array_type(phys_t, elem_t, elem_phys_storage);
@@ -26375,7 +26933,7 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 			elem_align = a ? a : 1u;
 		}
 		const bool use_native_arr = src_native_arr || type_is_array_of_pointers(t);
-		uint32_t pad_s = (in_struct && !elem_t.pointer && elem_t.array.empty())
+		uint32_t pad_s = (in_struct && !elem_t.pointer && !is_array(elem_t))
 		                     ? padded_struct_array_stride(t, tid, phys_t ? phys_t : &t)
 		                     : 0u;
 		for (uint32_t i = 0; i < len; i++)
@@ -26416,7 +26974,8 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 			                            : 0u;
 			bool mbr_native_arr = msl_options.force_native_arrays ||
 			                      has_member_decoration(t.self, m, DecorationOffset) ||
-			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
+			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary) ||
+			                      type_is_array_of_pointers(mt);
 			uint32_t mbr_align = mbr_off ? std::min(align_bytes, mbr_off & (~mbr_off + 1u)) : align_bytes;
 			emit_psb_unaligned_byte_store(byte_ptr_expr, byte_off + mbr_off,
 			                              join("(", src_rval, ").", to_member_name(t, m)), mt, t.member_types[m], mpt,
@@ -26426,7 +26985,7 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 		return;
 	}
 
-	if (is_matrix(t))
+	if (!t.pointer && is_matrix(t))
 	{
 		uint32_t mem_cols = m_tr ? t.vecsize : t.columns;
 		uint32_t mem_rows = m_tr ? t.columns : t.vecsize;
@@ -26518,7 +27077,7 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 
 	std::string src_val = (in_struct && phys_t && phys_t->vecsize > 4) ? join("(", src_rval, ").data") : src_rval;
 	std::string byte_at = make_byte_at(byte_off);
-	if (t.vecsize > 1)
+	if (!t.pointer && t.vecsize > 1)
 	{
 		std::string vec_glsl = type_to_glsl(t);
 		SPIRType scalar_t = t;
@@ -26570,8 +27129,15 @@ void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr
 		return;
 	}
 
-	std::string scalar_glsl = (in_struct && t.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(t);
-	std::string ptr_cast_t = t.pointer ? join(scalar_glsl, " ", dst_aq, "*") : join(dst_aq, " ", scalar_glsl, "*");
+	std::string scalar_glsl =
+	    (in_struct && !t.pointer && t.basetype == SPIRType::Boolean)
+	        ? std::string("short")
+	        : (is_pointer_to_native_array(t) ? format_pointer_to_native_array_decl(t, "", 0u, false) : type_to_glsl(t));
+	std::string ptr_cast_t = t.pointer
+	                             ? (is_pointer_to_native_array(t)
+	                                    ? format_pointer_to_native_array_decl(t, join(dst_aq, "*"), 0u, false)
+	                                    : join(scalar_glsl, " ", dst_aq, "*"))
+	                             : join(dst_aq, " ", scalar_glsl, "*");
 	if ((t.pointer || t.width == 64) && align_bytes < 8u)
 	{
 		std::string u64_src = t.pointer ? join("ulong(", src_val, ")")
@@ -26664,9 +27230,93 @@ bool CompilerMSL::is_psb_address_only_value(uint32_t id)
 	return psb_not_addr_only.count(id) == 0;
 }
 
+bool CompilerMSL::array_lvalue_is_spv_unsafe_array(uint32_t id, const SPIRType &type) const
+{
+	if (msl_options.force_native_arrays || using_builtin_array())
+		return false;
+	if (!type.parent_type)
+		return false;
+	const auto &pt = get<SPIRType>(type.parent_type);
+	if (!is_array(pt) || type_is_array_of_pointers(pt))
+		return false;
+	if (const_cast<CompilerMSL *>(this)->expression_is_non_value_type_array(type.parent_type, id))
+		return false;
+
+	uint32_t cur = id;
+	for (uint32_t step = 0; step < 32 && cur; step++)
+	{
+		if (const auto *v = maybe_get<SPIRVariable>(cur))
+		{
+			if (is_builtin_variable(*v))
+				return false;
+			break;
+		}
+		auto it = func_chain_defs.find(cur);
+		if (it == func_chain_defs.end())
+			break;
+		const Instruction &inst = *it->second;
+		const uint32_t *ops = stream(inst);
+		Op op = static_cast<Op>(inst.op);
+		if (op == OpCopyObject && inst.length >= 3)
+		{
+			cur = ops[2];
+			continue;
+		}
+		if ((op == OpAccessChain || op == OpInBoundsAccessChain ||
+		     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+		    inst.length >= 3)
+		{
+			const SPIRType &base_ptr_t = expression_type(ops[2]);
+			uint32_t cur_tid = base_ptr_t.parent_type;
+			uint32_t w_start = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) ? 4u : 3u;
+			for (uint32_t w = w_start; w < inst.length && cur_tid; w++)
+			{
+				const SPIRType &ct = get<SPIRType>(cur_tid);
+				if (!ct.array.empty())
+				{
+					cur_tid = ct.parent_type;
+				}
+				else if (ct.basetype == SPIRType::Struct)
+				{
+					const auto *c = maybe_get<SPIRConstant>(ops[w]);
+					if (!c || c->scalar() >= ct.member_types.size())
+						return false;
+					uint32_t mbr = c->scalar();
+					if (has_member_decoration(ct.self, mbr, DecorationOffset) ||
+					    has_extended_member_decoration(ct.self, mbr, SPIRVCrossDecorationResourceIndexPrimary))
+						return false;
+					cur_tid = ct.member_types[mbr];
+				}
+				else
+					break;
+			}
+			cur = ops[2];
+			continue;
+		}
+		break;
+	}
+	return true;
+}
+
 string CompilerMSL::to_pointer_expression_impl(uint32_t id, bool enclosed, bool register_expression_read)
 {
 	const auto &type = expression_type(id);
+	if (is_pointer_to_native_array(type) && !msl_options.force_native_arrays &&
+	    expression_is_lvalue(id) && !should_dereference(id) &&
+	    array_lvalue_is_spv_unsafe_array(id, type))
+	{
+		flush_variable_declaration(id);
+		const SPIRVariable *bv = maybe_get_backing_variable(id);
+		uint32_t cast_qual_id = id;
+		if (bv && type.storage == StorageClassWorkgroup)
+			cast_qual_id = bv->parameter ? (bv->basevariable ? uint32_t(bv->basevariable) : uint32_t(bv->self)) : 0u;
+		else if (bv && (type.storage == StorageClassIncomingRayPayloadKHR ||
+		                type.storage == StorageClassTaskPayloadWorkgroupEXT))
+			cast_qual_id = bv->basevariable ? uint32_t(bv->basevariable) : uint32_t(bv->self);
+		std::string cast_t = format_pointer_to_native_array_decl(type, "", cast_qual_id, false);
+		return join("reinterpret_cast<", cast_t, ">(",
+		            address_of_expression(to_enclosed_expression(id, register_expression_read)), ")");
+	}
 	if (can_reinterpret_psb_lvalue_to_canonical_pointer(id, type))
 	{
 		std::string addr = address_of_expression(to_enclosed_expression(id, register_expression_read));
@@ -26817,6 +27467,11 @@ std::string CompilerMSL::post_pointer_var_qualifiers(uint32_t id) const
 	if (var->storage == StorageClassWorkgroup || variable_decl_is_remapped_storage(*var, StorageClassWorkgroup))
 		quals += "threadgroup ";
 	return quals;
+}
+
+const char *CompilerMSL::temporary_declaration_prefix(uint32_t result_id) const
+{
+	return dead_maybe_unused_tmp_ids.count(result_id) != 0 ? "[[maybe_unused]] " : "";
 }
 
 bool CompilerMSL::workgroup_pointer_targets_explicit_layout_block(uint32_t id, uint32_t arr_type_id) const
@@ -27129,9 +27784,27 @@ std::string CompilerMSL::format_pointer_to_native_array_decl(const SPIRType &typ
 	return join(ptr_base, " (*", emit_post_var_quals ? post_pointer_var_qualifiers(id) : std::string(),
 	            declarator_inner, ")", arr_decl);
 }
+
+bool CompilerMSL::loop_initializer_requires_standalone_decl(const SPIRVariable &var)
+{
+	const auto &vt = get_variable_data_type(var);
+	return is_pointer_to_native_array(vt) || !post_pointer_var_qualifiers(var.self).empty() ||
+	       *to_restrict(var.self, false) != '\0';
+}
+
 // GCC workaround of lambdas calling protected funcs
 std::string CompilerMSL::variable_decl(const SPIRType &type, const std::string &name, uint32_t id)
 {
+	const SPIRType *natarr_elem_ptr = &type;
+	while (type_is_array_of_pointers(*natarr_elem_ptr) && natarr_elem_ptr->parent_type)
+		natarr_elem_ptr = &get<SPIRType>(natarr_elem_ptr->parent_type);
+	if (is_pointer_to_native_array(*natarr_elem_ptr))
+	{
+		const char *restrict_kw = to_restrict(id, false);
+		std::string arr_suffix = type_is_array_of_pointers(type) ? type_to_array_glsl(type, id) : std::string();
+		std::string inner = join((*restrict_kw ? join(restrict_kw, " ") : std::string()), name, arr_suffix);
+		return format_pointer_to_native_array_decl(*natarr_elem_ptr, inner, id);
+	}
 	std::string post_quals = post_pointer_var_qualifiers(id);
 	if (!post_quals.empty())
 	{
@@ -27147,6 +27820,27 @@ std::string CompilerMSL::variable_decl(const SPIRType &type, const std::string &
 	return CompilerGLSL::variable_decl(type, name, id);
 }
 
+bool CompilerMSL::type_is_pointer_holder_struct(const SPIRType &type) const
+{
+	std::function<bool(const SPIRType &, uint32_t)> has_ptr_field =
+	    [&](const SPIRType &t, uint32_t depth) -> bool {
+		if (depth > 16u || is_pointer(t))
+			return false;
+		const SPIRType *cur = &t;
+		while (is_array(*cur) && cur->parent_type)
+			cur = &get<SPIRType>(cur->parent_type);
+		if (is_pointer(*cur) || cur->basetype != SPIRType::Struct)
+			return false;
+		for (uint32_t mtid : cur->member_types)
+		{
+			const auto &mt = get<SPIRType>(mtid);
+			if (is_pointer(mt) || type_is_array_of_pointers(mt) || has_ptr_field(mt, depth + 1u))
+				return true;
+		}
+		return false;
+	};
+	return has_ptr_field(type, 0u);
+}
 std::string CompilerMSL::sampler_type(const SPIRType &type, uint32_t id, bool member)
 {
 	auto *var = maybe_get<SPIRVariable>(id);
@@ -29760,12 +30454,25 @@ string CompilerMSL::to_initializer_expression(const SPIRVariable &var)
 	// FIXME: We cannot handle non-constant arrays being initialized.
 	// We will need to inject spvArrayCopy here somehow ...
 	auto &type = get<SPIRType>(var.basetype);
+	const auto &vdata_t = get_variable_data_type(var);
+	auto init_kind = ir.ids[var.initializer].get_type();
 	string expr;
-	if (ir.ids[var.initializer].get_type() == TypeConstant &&
-	    (!type.array.empty() || type.basetype == SPIRType::Struct))
-		expr = constant_expression(get<SPIRConstant>(var.initializer));
+	if (init_kind == TypeConstant && (!type.array.empty() || type.basetype == SPIRType::Struct))
+	{
+		const auto &c = get<SPIRConstant>(var.initializer);
+		if (!c.specialization || type_is_non_assignable_array(vdata_t))
+			expr = constant_expression(c);
+		else
+			expr = CompilerGLSL::to_initializer_expression(var);
+	}
+	else if (init_kind == TypeConstantOp && type_is_non_assignable_array(vdata_t))
+	{
+		expr = constant_op_expression(get<SPIRConstantOp>(var.initializer));
+	}
 	else
+	{
 		expr = CompilerGLSL::to_initializer_expression(var);
+	}
 	// If the initializer has more vector components than the variable, add a swizzle.
 	// FIXME: This can't handle arrays or structs.
 	auto &init_type = expression_type(var.initializer);
