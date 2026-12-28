@@ -210,6 +210,13 @@ uint32_t CompilerMSL::get_resource_array_size(const SPIRType &type, uint32_t id)
 	if (id == 0)
 		return array_size;
 
+	if (auto *var = maybe_get<SPIRVariable>(id))
+		if (var->basevariable)
+			id = var->basevariable;
+
+	if (!has_decoration(id, DecorationDescriptorSet) && !has_decoration(id, DecorationBinding))
+		return array_size;
+
 	// If we have argument buffers, we need to honor the ABI by using the correct array size
 	// from the layout. Only use shader declared size if we're not using argument buffers.
 	uint32_t desc_set = get_decoration(id, DecorationDescriptorSet);
@@ -9531,6 +9538,19 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				for (uint32_t i = 0; i < type.array[0]; i++)
 					statement(to_expression(id), "[", i, "] = ", to_expression(ptr), "[", i, "];");
 			}
+			else if (msl_options.force_native_arrays && is_sample_mask && is_array(get<SPIRType>(ops[0])))
+			{
+				auto &type = get<SPIRType>(ops[0]);
+				auto &elem_type = get<SPIRType>(type.parent_type);
+				emit_uninitialized_temporary_expression(ops[0], id);
+				statement(to_expression(id), "[0] = ", type_to_glsl(elem_type), "(", to_expression(ptr), ");");
+				if (!type.array.empty() && type.array_size_literal.front())
+				{
+					for (uint32_t i = 1; i < type.array[0]; i++)
+						statement(to_expression(id), "[", i, "] = ", type_to_glsl(elem_type), "(0);");
+				}
+				register_read(id, ptr, false);
+			}
 			else
 			{
 				// Sample mask input for Metal is not an array
@@ -16202,10 +16222,31 @@ bool CompilerMSL::type_is_msl_framebuffer_fetch(const SPIRType &type) const
 	       msl_options.use_framebuffer_fetch_subpasses;
 }
 
+
+// An ARRAY buffer descriptor carrying a dynamic offset is not read out of the argument buffer
+// directly: the dynamic-buffer prologue emits a function-scope shadow array of pointers with the
+// offset already folded in. That shadow is a local, so the array itself lives in THREAD space,
+// which is the one case where the "the pointer array is always constant" rule below does not
+// hold -- a leaf-function parameter declared `constant T * constant (&a)[N]` will not bind it.
+// The non-array form emits a reference to the argument-buffer storage and is unaffected.
+bool CompilerMSL::descriptor_has_thread_local_dynamic_offset_shadow(uint32_t id) const
+{
+	auto itr = buffers_requiring_dynamic_offset.find(
+	    { get_decoration(id, DecorationDescriptorSet), get_decoration(id, DecorationBinding) });
+	if (itr == buffers_requiring_dynamic_offset.end() || itr->second.var_id != id)
+		return false;
+
+	auto *var = maybe_get<SPIRVariable>(id);
+	return var && is_array(get_variable_data_type(*var));
+}
+
 const char *CompilerMSL::descriptor_address_space(uint32_t id, StorageClass storage, const char *plain_address_space) const
 {
 	if (msl_options.argument_buffers)
 	{
+		if (descriptor_has_thread_local_dynamic_offset_shadow(id))
+			return plain_address_space;
+
 		bool storage_class_is_descriptor = storage == StorageClassUniform ||
 		                                   storage == StorageClassStorageBuffer ||
 		                                   storage == StorageClassUniformConstant;
@@ -16251,6 +16292,7 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	uint32_t name_id = var.self;
 	if (arg.alias_global_variable && var.basevariable)
 		name_id = var.basevariable;
+	bool is_nonarray_builtin = has_decoration(var.self, DecorationBuiltIn) && builtin_translates_to_nonarray(BuiltIn(get_decoration(arg.id, DecorationBuiltIn)));
 
 	bool constref = !arg.alias_global_variable && !passed_by_value && is_pointer(var_type) && arg.write_count == 0;
 	// Framebuffer fetch is plain value, const looks out of place, but it is not wrong.
