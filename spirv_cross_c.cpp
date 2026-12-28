@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -782,6 +783,9 @@ spvc_result spvc_compiler_options_set_uint(spvc_compiler_options options, spvc_c
 
 	case SPVC_COMPILER_OPTION_MSL_FORCE_FRAGMENT_WITH_SIDE_EFFECTS_EXECUTION:
 		options->msl.force_fragment_with_side_effects_execution = value != 0;
+		break;
+	case SPVC_COMPILER_OPTION_MSL_FORCE_POSITION_INVARIANT:
+		options->msl.force_position_invariant = value != 0;
 		break;
 #endif
 

@@ -1229,6 +1229,7 @@ void CompilerMSL::build_implicit_builtins()
 		set<SPIRVariable>(var_id, type_ptr_id, StorageClassOutput);
 		set_decoration(var_id, DecorationBuiltIn, BuiltInPosition);
 		mark_implicit_builtin(StorageClassOutput, BuiltInPosition, var_id);
+		synthesized_implicit_position = true;
 	}
 
 	if (is_mesh_shader())
@@ -1919,6 +1920,8 @@ string CompilerMSL::compile()
 
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
+	synthesized_implicit_position = false;
+	forced_position_invariant = false;
 	has_64bit_subgroup_op = false;
 	has_64bit_subgroup_all_equal = false;
 	deferred_wg_size_const_id = 0;
@@ -42449,6 +42452,20 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
 }
 
 // Returns an MSL string attribute qualifer for a SPIR-V builtin
+bool CompilerMSL::should_force_position_invariant() const
+{
+	if (!msl_options.force_position_invariant || !msl_options.supports_msl_version(2, 1))
+		return false;
+	if (capture_output_to_buffer || msl_options.disable_rasterization || get_is_rasterization_disabled())
+		return false;
+	if (synthesized_implicit_position || !active_output_builtins.get(BuiltInPosition))
+		return false;
+	auto model = get_execution_model();
+	return (model == ExecutionModelVertex && !msl_options.vertex_for_tessellation) ||
+	       model == ExecutionModelTessellationEvaluation ||
+	       model == ExecutionModelMeshEXT;
+}
+
 string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 {
 	auto &execution = get_entry_point();
@@ -42481,6 +42498,11 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 		{
 			if (!msl_options.supports_msl_version(2, 1))
 				SPIRV_CROSS_THROW("Invariant position is only supported on MSL 2.1 and up.");
+			return "position, invariant";
+		}
+		else if (should_force_position_invariant())
+		{
+			forced_position_invariant = true;
 			return "position, invariant";
 		}
 		else
@@ -52673,10 +52695,230 @@ void CompilerMSL::emit_direct_mesh_packet_slot(const MeshOutputDirectSlot &slot,
 		statement(hw_target, " = ", rhs_expr, ";");
 	}
 }
-bool CompilerMSL::try_emit_direct_mesh_store(const Instruction &)
+
+bool CompilerMSL::try_emit_direct_mesh_store(const Instruction &instr)
 {
-	return false;
+	if (!is_mesh_shader() || !mesh_direct_plan.any_direct())
+		return false;
+
+	const uint32_t *ops = stream(instr);
+	if (mesh_direct_plan.direct_indices && mesh_direct_plan.index_store_offsets.count(instr.offset) != 0)
+	{
+		require_non_simple_continue_block();
+		const auto &idx_info = direct_chain_index_expr[ops[0]];
+		std::string rhs_expr = to_unpacked_expression(ops[1]);
+		auto &execution = get_entry_point();
+		if (execution.flags.get(ExecutionModeOutputTrianglesEXT))
+		{
+			std::string idx_var = idx_info.expr;
+			if (!idx_info.is_local_tmp)
+			{
+				idx_var = join("spvPIdx_", mesh_direct_tmp_counter++);
+				statement("const uint ", idx_var, " = ", idx_info.expr, ";");
+			}
+			std::string val_var = join("spvIVal_", mesh_direct_tmp_counter++);
+			statement("const uint3 ", val_var, " = ", rhs_expr, ";");
+			statement("spvMesh.set_index(", idx_var, " * 3u + 0u, ", val_var, ".x);");
+			statement("spvMesh.set_index(", idx_var, " * 3u + 1u, ", val_var, ".y);");
+			statement("spvMesh.set_index(", idx_var, " * 3u + 2u, ", val_var, ".z);");
+		}
+		else if (execution.flags.get(ExecutionModeOutputLinesEXT))
+		{
+			std::string idx_var = idx_info.expr;
+			if (!idx_info.is_local_tmp)
+			{
+				idx_var = join("spvPIdx_", mesh_direct_tmp_counter++);
+				statement("const uint ", idx_var, " = ", idx_info.expr, ";");
+			}
+			std::string val_var = join("spvIVal_", mesh_direct_tmp_counter++);
+			statement("const uint2 ", val_var, " = ", rhs_expr, ";");
+			statement("spvMesh.set_index(", idx_var, " * 2u + 0u, ", val_var, ".x);");
+			statement("spvMesh.set_index(", idx_var, " * 2u + 1u, ", val_var, ".y);");
+		}
+		else
+		{
+			statement("spvMesh.set_index(", idx_info.expr, ", ", rhs_expr, ");");
+		}
+		return true;
+	}
+
+	bool per_primitive = false;
+	const MeshOutputDirectStoreAction *action = nullptr;
+	auto vit = mesh_direct_plan.vertex_store_actions.find(instr.offset);
+	if (mesh_direct_plan.direct_vertices && vit != mesh_direct_plan.vertex_store_actions.end())
+	{
+		per_primitive = false;
+		action = &vit->second;
+	}
+	else
+	{
+		auto pit = mesh_direct_plan.primitive_store_actions.find(instr.offset);
+		if (mesh_direct_plan.direct_primitives && pit != mesh_direct_plan.primitive_store_actions.end())
+		{
+			per_primitive = true;
+			action = &pit->second;
+		}
+	}
+
+	if (!action)
+		return false;
+
+	require_non_simple_continue_block();
+
+	auto &active_packets = per_primitive ? active_direct_primitive_packets : active_direct_vertex_packets;
+	const auto &slots = per_primitive ? mesh_direct_plan.primitive_slots : mesh_direct_plan.vertex_slots;
+	const uint32_t block_type_id = per_primitive ? mesh_out_per_primitive : mesh_out_per_vertex;
+	const auto &slot = slots[action->slot_index];
+
+	// Structured 2-arm diamond pre-store and branch-store capture.
+	if (action->diamond_role == MeshOutputDirectStoreAction::DiamondPreStore)
+	{
+		auto &astate = active_direct_diamonds[action->diamond_id];
+		const auto &dplan = mesh_direct_plan.diamonds.at(action->diamond_id);
+		if (astate.pre_vars.size() < dplan.pre_temps.size())
+			astate.pre_vars.resize(dplan.pre_temps.size());
+		if (action->diamond_capture_idx)
+		{
+			const auto &idx_info = direct_chain_index_expr[ops[0]];
+			if (idx_info.is_local_tmp)
+				astate.idx_var = idx_info.expr;
+			else
+			{
+				astate.idx_var = join("spvDiamIdx_", mesh_direct_tmp_counter++);
+				statement("const uint ", astate.idx_var, " = ", idx_info.expr, ";");
+			}
+		}
+		std::string pvar = join("spvPre_", mesh_direct_tmp_counter++);
+		statement("const ", type_to_glsl(get<SPIRType>(dplan.pre_temps[action->diamond_temp_index].spirv_type_id)),
+		          " ", pvar, " = ", to_unpacked_expression(ops[1]), ";");
+		astate.pre_vars[action->diamond_temp_index] = std::move(pvar);
+		return true;
+	}
+	if (action->diamond_role == MeshOutputDirectStoreAction::DiamondBranchStore)
+	{
+		auto &astate = active_direct_diamonds[action->diamond_id];
+		if (action->diamond_capture_idx)
+		{
+			const auto &idx_info = direct_chain_index_expr[ops[0]];
+			statement(astate.idx_var, " = ", idx_info.expr, ";");
+		}
+		statement(astate.diam_vars[action->diamond_temp_index], " = ", to_unpacked_expression(ops[1]), ";");
+		return true;
+	}
+
+	if (action->is_first_in_packet)
+	{
+		std::string pkt_var = join(per_primitive ? "spvP_" : "spvV_", mesh_direct_tmp_counter++);
+		const auto &idx_info = direct_chain_index_expr[ops[0]];
+		statement(per_primitive ? "spvPerPrimitive " : "spvPerVertex ", pkt_var, " = {};");
+		if (!per_primitive && !mesh_direct_plan.vertex_default_point_size_member.empty())
+		{
+			statement(pkt_var, ".", mesh_direct_plan.vertex_default_point_size_member, " = ",
+			          format_float(msl_options.default_point_size), ";");
+		}
+
+		ActiveDirectPacketEmit emit_state;
+		emit_state.var_name = pkt_var;
+		if (!action->is_last_in_packet && !idx_info.is_local_tmp)
+		{
+			std::string idx_var = join(per_primitive ? "spvPIdx_" : "spvVIdx_", mesh_direct_tmp_counter++);
+			statement("const uint ", idx_var, " = ", idx_info.expr, ";");
+			emit_state.index_expr = idx_var;
+		}
+		else
+		{
+			emit_state.index_expr = idx_info.expr;
+		}
+		active_packets[action->packet_id] = std::move(emit_state);
+	}
+
+	auto &pkt = active_packets[action->packet_id];
+	if (!action->composite_slot_indices.empty())
+	{
+		// Whole-composite output store expansion.
+		std::string comp_var = join("spvCompTmp_", mesh_direct_tmp_counter++);
+		const auto &comp_t = get<SPIRType>(action->composite_type_id);
+		statement("const ", type_to_glsl(comp_t), " ", comp_var, " = ", to_unpacked_expression(ops[1]), ";");
+		const auto &type_blk = get<SPIRType>(block_type_id);
+		for (uint32_t sl_idx : action->composite_slot_indices)
+		{
+			const auto &cslot = slots[sl_idx];
+			std::string sub_expr = comp_var;
+			if (cslot.ib_member_index != UINT32_MAX &&
+			    has_extended_member_decoration(type_blk.self, cslot.ib_member_index,
+			                                   SPIRVCrossDecorationInterfaceLeafUID))
+			{
+				uint32_t leaf_uid = get_extended_member_decoration(type_blk.self, cslot.ib_member_index,
+				                                                   SPIRVCrossDecorationInterfaceLeafUID);
+				const auto &steps = stage_io_leaf_paths.at(leaf_uid);
+				uint32_t cur_tid = action->composite_type_id;
+				for (size_t si = action->composite_prefix_depth; si < steps.size(); ++si)
+				{
+					const auto &st = steps[si];
+					if (st.kind == StageIOLeafStep::Member)
+					{
+						sub_expr += "." + to_member_name(get<SPIRType>(cur_tid), st.index);
+						cur_tid = st.type_id;
+					}
+					else if (st.kind == StageIOLeafStep::ArrayElem || st.kind == StageIOLeafStep::MatrixCol)
+					{
+						sub_expr += join("[", st.index, "]");
+						cur_tid = st.type_id;
+					}
+					else if (st.kind == StageIOLeafStep::Split64Half)
+					{
+						break;
+					}
+				}
+			}
+			emit_direct_mesh_packet_slot(cslot, block_type_id, pkt.var_name, sub_expr, per_primitive, -1,
+			                             action->packet_has_partial_position);
+			if (cslot.builtin == BuiltInPointSize)
+				writes_to_point_size = true;
+		}
+	}
+	else
+	{
+		auto &slot_var = get<SPIRVariable>(slot.var_id);
+		auto &slot_elem_type = get_variable_element_type(slot_var);
+		bool invariant_target = has_decoration(slot.var_id, DecorationInvariant) ||
+		                        (!slot.member_path.empty() && slot_elem_type.basetype == SPIRType::Struct &&
+		                         has_member_decoration(slot_elem_type.self, slot.member_path[0], DecorationInvariant)) ||
+		                        (should_force_position_invariant() && !per_primitive && slot.builtin == BuiltInPosition);
+		if (invariant_target)
+		{
+			if (auto *rhs_expr_obj = maybe_get<SPIRExpression>(ops[1]))
+				disallow_forwarding_in_expression_chain(*rhs_expr_obj);
+		}
+		std::string rhs_expr = to_unpacked_expression(ops[1]);
+		emit_direct_mesh_packet_slot(slot, block_type_id, pkt.var_name, rhs_expr, per_primitive,
+		                             action->vector_comp_index, action->packet_has_partial_position);
+		if (slot.builtin == BuiltInPointSize)
+			writes_to_point_size = true;
+	}
+
+	if (action->is_last_in_packet)
+	{
+		if (action->packet_has_partial_position && !per_primitive)
+		{
+			const auto &type_blk = get<SPIRType>(block_type_id);
+			for (const auto &vsl : slots)
+			{
+				if (vsl.builtin == BuiltInPosition && vsl.ib_member_index != UINT32_MAX)
+				{
+					emit_position_transform_statements(join(pkt.var_name, ".", to_member_name(type_blk, vsl.ib_member_index)));
+					break;
+				}
+			}
+		}
+		statement(per_primitive ? "spvMesh.set_primitive(" : "spvMesh.set_vertex(",
+		          pkt.index_expr, ", ", pkt.var_name, ");");
+		active_packets.erase(action->packet_id);
+	}
+
+	return true;
 }
+
 void CompilerMSL::emit_mesh_outputs()
 {
 	auto &mode = get_entry_point();

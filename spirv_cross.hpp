@@ -577,6 +577,10 @@ public:
 	bool try_evaluate_constant_u32(uint32_t id, uint32_t &out) const;
 
 protected:
+	// Allows a backend to treat output BuiltInPosition stores as invariant for expression-forwarding
+	// materialization without mutating DecorationInvariant onto shared gl_PerVertex struct types.
+	virtual bool should_force_position_invariant_store() const { return false; }
+
 	const uint32_t *stream(const Instruction &instr) const
 	{
 		// If we're not going to use any arguments, just return nullptr.

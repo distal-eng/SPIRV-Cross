@@ -11645,6 +11645,20 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 	bool is_packed = base_is_packed || has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
 	uint32_t physical_type = get_extended_decoration(base, SPIRVCrossDecorationPhysicalTypeID);
 	bool is_invariant = has_decoration(base, DecorationInvariant);
+	const bool base_is_pointer = ((flags & ACCESS_CHAIN_FORCE_COMPOSITE_BIT) == 0) &&
+	                             is_pointer(get<SPIRType>(type_id));
+	auto *invariant_base_var = base_is_pointer ? maybe_get_backing_variable(base) : nullptr;
+	const bool root_is_output = base_is_pointer &&
+	                            (invariant_base_var ? is_output_backing_variable(invariant_base_var)
+	                                                : (get<SPIRType>(type_id).storage == StorageClassOutput));
+	if (!is_invariant && should_force_position_invariant_store() && root_is_output &&
+	    ((invariant_base_var && has_decoration(invariant_base_var->self, DecorationBuiltIn) &&
+	      get_decoration(invariant_base_var->self, DecorationBuiltIn) == BuiltInPosition) ||
+	     (has_decoration(base, DecorationBuiltIn) &&
+	      get_decoration(base, DecorationBuiltIn) == BuiltInPosition)))
+	{
+		is_invariant = true;
+	}
 	bool is_volatile = has_decoration(base, DecorationVolatile);
 	bool is_coherent = has_decoration(base, DecorationCoherent);
 	bool relaxed_precision = has_decoration(base, DecorationRelaxedPrecision);
@@ -12076,6 +12090,12 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 
 			if (has_member_decoration(type->self, index, DecorationInvariant))
 				is_invariant = true;
+			else if (should_force_position_invariant_store() && root_is_output)
+			{
+				BuiltIn mbr_builtin = BuiltInMax;
+				if (is_member_builtin(*type, index, &mbr_builtin) && mbr_builtin == BuiltInPosition)
+					is_invariant = true;
+			}
 			if (has_member_decoration(type->self, index, DecorationVolatile))
 				is_volatile = true;
 			if (has_member_decoration(type->self, index, DecorationCoherent))
@@ -13448,7 +13468,18 @@ void CompilerGLSL::handle_store_to_invariant_variable(uint32_t store_id, uint32_
 	// expressions to be temporaries.
 	// It is uncertain if this is enough to support invariant in all possible cases, but it should be good enough
 	// for all reasonable uses of invariant.
-	if (!has_decoration(store_id, DecorationInvariant))
+	auto is_forced_pos_invariant_target = [&]() -> bool {
+		if (!should_force_position_invariant_store())
+			return false;
+		const auto *var = maybe_get_backing_variable(store_id);
+		if (!is_output_backing_variable(var))
+			return false;
+		return (has_decoration(store_id, DecorationBuiltIn) &&
+		        get_decoration(store_id, DecorationBuiltIn) == BuiltInPosition) ||
+		       (has_decoration(var->self, DecorationBuiltIn) &&
+		        get_decoration(var->self, DecorationBuiltIn) == BuiltInPosition);
+	};
+	if (!has_decoration(store_id, DecorationInvariant) && !is_forced_pos_invariant_target())
 		return;
 
 	auto *expr = maybe_get<SPIRExpression>(value_id);
@@ -22408,6 +22439,16 @@ bool CompilerGLSL::is_stage_output_block_member_masked(const SPIRVariable &var, 
 		uint32_t component = get_member_decoration(type.self, index, DecorationComponent);
 		return is_stage_output_location_masked(location, component);
 	}
+}
+
+bool CompilerGLSL::is_output_backing_variable(const SPIRVariable *var) const
+{
+	if (!var)
+		return false;
+	if (var->storage == StorageClassOutput)
+		return true;
+	const auto &bt = get<SPIRType>(var->basetype);
+	return bt.pointer && bt.storage == StorageClassOutput;
 }
 
 bool CompilerGLSL::is_per_primitive_variable(const SPIRVariable &var) const

@@ -551,6 +551,11 @@ public:
 		// Requires MSL 3.2 or above, and has no effect with earlier MSL versions.
 		bool use_fast_math_pragmas = false;
 
+
+		// Forces [[position, invariant]] and invariant-store temporary materialization on rasterizing
+		// Vertex, TessellationEvaluation, and MeshEXT shaders that explicitly output BuiltInPosition
+		// (MSL >= 2.1, !capture_output_to_buffer). Defaults to false for upstream parity.
+		bool force_position_invariant = false;
 		bool is_ios() const
 		{
 			return platform == iOS;
@@ -600,6 +605,11 @@ public:
 		                                     get_entry_point().model == ExecutionModelTessellationControl ||
 		                                     get_entry_point().model == ExecutionModelTessellationEvaluation ||
 		                                     get_entry_point().model == ExecutionModelMeshEXT);
+	}
+
+	bool is_emitted_position_invariant() const
+	{
+		return position_invariant || forced_position_invariant;
 	}
 
 	// Provide feedback to calling API to allow it to pass an auxiliary
@@ -1768,6 +1778,10 @@ protected:
 	bool using_builtin_array() const;
 
 	bool is_rasterization_disabled = false;
+	bool synthesized_implicit_position = false;
+	bool forced_position_invariant = false;
+	bool should_force_position_invariant() const;
+	bool should_force_position_invariant_store() const override { return should_force_position_invariant(); }
 	bool has_descriptor_side_effects_buffer = false;
 	bool capture_output_to_buffer = false;
 	bool needs_swizzle_buffer_def = false;

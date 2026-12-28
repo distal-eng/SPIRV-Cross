@@ -4016,7 +4016,8 @@ void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_exp
 {
 	auto *ptr_e = maybe_get<SPIRExpression>(dst);
 
-	if (is_position_invariant() && ptr_e && maybe_get<SPIRExpression>(source_expression))
+	if ((is_position_invariant() || should_force_position_invariant_store()) &&
+	    ptr_e && maybe_get<SPIRExpression>(source_expression))
 	{
 		auto &deps = ptr_e->invariance_dependencies;
 		if (std::find(deps.begin(), deps.end(), source_expression) == deps.end())
