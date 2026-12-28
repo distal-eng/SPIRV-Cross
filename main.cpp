@@ -748,6 +748,13 @@ struct CLIArguments
 	SmallVector<uint32_t> msl_argument_buffer_sized_buffer_descriptors;
 	SmallVector<pair<uint32_t, uint32_t>> msl_dynamic_buffers;
 	SmallVector<pair<uint32_t, uint32_t>> msl_inline_uniform_blocks;
+	struct MSLInlineUniformBlockExtentArg
+	{
+		uint32_t desc_set = 0;
+		uint32_t binding = 0;
+		uint32_t byte_extent = 0;
+	};
+	SmallVector<MSLInlineUniformBlockExtentArg> msl_inline_uniform_block_extents;
 	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
 	SmallVector<pair<uint32_t, uint32_t>> msl_frag_output_color_maps;
 	bool msl_emulate_sampler_reduction = false;
@@ -969,6 +976,7 @@ static void print_help_msl()
 	                "\t\tThe offset is applied in the shader with pointer arithmetic.\n"
 	                "\t\tUseful for argument buffers where it is non-trivial to apply dynamic offset otherwise.\n"
 	                "\t[--msl-inline-uniform-block <set index> <binding>]:\n\t\tIn argument buffers, mark an UBO as being an inline uniform block which is embedded into the argument buffer itself.\n"
+	                "\t[--msl-inline-uniform-block-extent <set index> <binding> <byte extent>]:\n\t\tIn argument buffers, mark an UBO as a 16-byte-aligned inline uniform block with explicit descriptor byte extent (> 0).\n"
 	                "\t[--msl-emulate-sampler-reduction]:\n\t\tEmulate sampler min/max reduction for bindings given by the two options below.\n"
 	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
 	                "\t[--msl-emulate-sampler-lod-bias]:\n\t\tEmulate VkSamplerCreateInfo::mipLodBias using sampler records.\n"
@@ -1460,6 +1468,8 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			msl_comp->add_dynamic_buffer(v.first, v.second, i++);
 		for (auto &v : args.msl_inline_uniform_blocks)
 			msl_comp->add_inline_uniform_block(v.first, v.second);
+		for (auto &v : args.msl_inline_uniform_block_extents)
+			msl_comp->add_inline_uniform_block(v.desc_set, v.binding, v.byte_extent);
 		for (auto &v : args.msl_subpass_input_color_maps)
 			msl_comp->add_msl_subpass_input_color_attachment_mapping(v.first, v.second);
 		for (auto &v : args.msl_frag_output_color_maps)
@@ -1956,6 +1966,14 @@ static int main_inner(int argc, char *argv[])
 		uint32_t desc_set = parser.next_uint();
 		uint32_t binding = parser.next_uint();
 		args.msl_inline_uniform_blocks.push_back(make_pair(desc_set, binding));
+	});
+	cbs.add("--msl-inline-uniform-block-extent", [&args](CLIParser &parser) {
+		args.msl_argument_buffers = true;
+		CLIArguments::MSLInlineUniformBlockExtentArg iub_arg;
+		iub_arg.desc_set = parser.next_uint();
+		iub_arg.binding = parser.next_uint();
+		iub_arg.byte_extent = parser.next_uint();
+		args.msl_inline_uniform_block_extents.push_back(iub_arg);
 	});
 	cbs.add("--msl-emulate-sampler-reduction", [&args](CLIParser &) { args.msl_emulate_sampler_reduction = true; });
 	cbs.add("--msl-emulate-sampler-lod-bias", [&args](CLIParser &) { args.msl_emulate_sampler_lod_bias = true; });

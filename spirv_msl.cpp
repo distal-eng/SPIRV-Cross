@@ -199,10 +199,25 @@ void CompilerMSL::add_constant_sampler_record(uint32_t desc_set, uint32_t bindin
 	source.word1 = word1;
 	sampler_record_sources[{ desc_set, binding }] = source;
 }
+
+static inline uint32_t msl_iub_aligned_n16(uint32_t byte_extent)
+{
+	return byte_extent ? (((byte_extent - 1u) / 16u) + 1u) : 1u;
+}
+
 void CompilerMSL::add_inline_uniform_block(uint32_t desc_set, uint32_t binding)
 {
 	SetBindingPair pair = { desc_set, binding };
 	inline_uniform_blocks.insert(pair);
+}
+
+void CompilerMSL::add_inline_uniform_block(uint32_t desc_set, uint32_t binding, uint32_t byte_extent)
+{
+	if (byte_extent == 0u)
+		SPIRV_CROSS_THROW("Inline uniform block byte extent must be > 0.");
+	SetBindingPair pair = { desc_set, binding };
+	inline_uniform_blocks.insert(pair);
+	inline_uniform_block_extents[pair] = byte_extent;
 }
 
 void CompilerMSL::add_discrete_descriptor_set(uint32_t desc_set)
@@ -3317,6 +3332,7 @@ string CompilerMSL::compile()
 	}
 
 	analyze_sized_buffer_array_callee_params();
+	propagate_const_device_iub_callee_params();
 
 	analyze_aliased_structs();
 
@@ -18912,6 +18928,32 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			// Align and emit declarable structs...but avoid declaring each more than once.
 			if (is_declarable_struct && declared_structs.count(type_id) == 0)
 			{
+				auto emit_iub_struct = [&](uint32_t iub_tid) {
+					auto iub_it = inline_uniform_block_struct_ulongs.find(iub_tid);
+					if (iub_it == end(inline_uniform_block_struct_ulongs) || !declared_structs.insert(iub_tid).second)
+						return;
+					if (emitted)
+						statement("");
+					emitted = false;
+					statement("struct alignas(16) ", to_name(iub_tid));
+					begin_scope();
+					statement("ulong data[", iub_it->second, "];");
+					end_scope_decl();
+					statement("");
+				};
+
+				if (inline_uniform_block_struct_ulongs.count(type_id) != 0)
+				{
+					emit_iub_struct(type_id);
+					continue;
+				}
+
+				if (argument_buffer_struct_type_ids.count(type_id) != 0)
+				{
+					for (uint32_t mbr_tid : type.member_types)
+						emit_iub_struct(mbr_tid);
+				}
+
 				if (emitted)
 					statement("");
 				emitted = false;
@@ -36210,6 +36252,14 @@ string CompilerMSL::robust_buffer_size_expression(const MSLRobustBufferBound &bo
 // route and reads the `spvDescMeta` record the driver now writes for it.
 uint32_t CompilerMSL::robust_buffer_inline_uniform_block_size(const SPIRVariable &var)
 {
+	if (has_decoration(var.self, DecorationDescriptorSet) && has_decoration(var.self, DecorationBinding))
+	{
+		SetBindingPair pair = { get_decoration(var.self, DecorationDescriptorSet),
+		                        get_decoration(var.self, DecorationBinding) };
+		auto it = inline_uniform_block_extents.find(pair);
+		if (it != end(inline_uniform_block_extents))
+			return it->second;
+	}
 	auto &data_type = get_variable_data_type(var);
 	// An inline uniform block cannot be a descriptor array (VUID-VkDescriptorSetLayoutBinding), so
 	// the variable's data type is the block struct itself.
@@ -56017,6 +56067,33 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 			addr_space = "const device";
 			break;
 		}
+		if (type.storage == StorageClassUniform && !ssbo && !inline_uniform_block_extents.empty())
+		{
+			uint32_t canonical_id = resolve_canonical_descriptor_var_id(id);
+			const auto *backing_var = maybe_get<SPIRVariable>(canonical_id);
+			if (backing_var && robust_buffer_is_inline_uniform_block(*backing_var) &&
+			    has_decoration(backing_var->self, DecorationDescriptorSet) &&
+			    has_decoration(backing_var->self, DecorationBinding) &&
+			    inline_uniform_block_extents.count(SetBindingPair{
+			        get_decoration(backing_var->self, DecorationDescriptorSet),
+			        get_decoration(backing_var->self, DecorationBinding) }) != 0)
+			{
+				addr_space = descriptor_address_space(canonical_id, StorageClassUniform, "constant");
+				break;
+			}
+			if (const_device_uniform_callee_params.count(id) != 0 ||
+			    const_device_uniform_callee_params.count(canonical_id) != 0)
+			{
+				addr_space = "const device";
+				break;
+			}
+			if (const_uniform_iub_callee_params.count(id) != 0 ||
+			    const_uniform_iub_callee_params.count(canonical_id) != 0)
+			{
+				addr_space = "constant";
+				break;
+			}
+		}
 		if (type.basetype == SPIRType::Struct)
 		{
 			if (ssbo)
@@ -58611,11 +58688,22 @@ uint32_t CompilerMSL::get_metal_resource_index(SPIRVariable &var, SPIRType::Base
 	if (allocate_argument_buffer_ids)
 	{
 		// Allocate from a flat ID binding space.
-		resource_index = next_metal_resource_ids[var_desc_set];
-		if (is_sized_buffer_descriptor_var(var))
-			next_metal_resource_ids[var_desc_set] += 2u * std::max<uint32_t>(1u, binding_stride);
+		auto iub_it = inline_uniform_block_extents.find(SetBindingPair{ var_desc_set, var_binding });
+		if (iub_it != end(inline_uniform_block_extents))
+		{
+			next_metal_resource_ids[var_desc_set] = (next_metal_resource_ids[var_desc_set] + 1u) & ~1u;
+			resource_index = next_metal_resource_ids[var_desc_set];
+			uint32_t n16 = msl_iub_aligned_n16(iub_it->second);
+			next_metal_resource_ids[var_desc_set] += 2u * n16;
+		}
 		else
-			next_metal_resource_ids[var_desc_set] += binding_stride;
+		{
+			resource_index = next_metal_resource_ids[var_desc_set];
+			if (is_sized_buffer_descriptor_var(var))
+				next_metal_resource_ids[var_desc_set] += 2u * std::max<uint32_t>(1u, binding_stride);
+			else
+				next_metal_resource_ids[var_desc_set] += binding_stride;
+		}
 	}
 	else
 	{
@@ -70803,6 +70891,82 @@ void CompilerMSL::analyze_argument_buffers()
 		    { &var, to_name(var_id), SPIRType::Struct, get_metal_resource_index(var, SPIRType::Struct), 1, 0, 0 });
 	}
 
+	// Load-pressure-gated const device promotion
+	// for byte-extent inline uniform blocks. Runs ONLY when byte-extent IUBs are present,
+	// non-RT, and constant_buffer_device_demote_bytes > 0.
+	inline_uniform_block_struct_ulongs.clear();
+	if (!inline_uniform_block_extents.empty() && !inline_block_vars.empty() &&
+	    !is_ray_tracing_stage() && msl_options.constant_buffer_device_demote_bytes > 0u)
+	{
+		std::vector<uint32_t> iub_candidates;
+		std::unordered_map<uint32_t, std::vector<uint32_t>> iubs_by_set;
+		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> iub_set_members;
+		for (uint32_t vid : inline_block_vars)
+		{
+			uint32_t ds = get_decoration(vid, DecorationDescriptorSet);
+			uint32_t bi = get_decoration(vid, DecorationBinding);
+			if (ds >= kMaxArgumentBuffers || (argument_buffer_device_storage_mask & (1u << ds)) != 0)
+				continue;
+			if (inline_uniform_block_extents.count(SetBindingPair{ ds, bi }) == 0)
+				continue;
+			iub_candidates.push_back(vid);
+			iubs_by_set[ds].push_back(vid);
+			iub_set_members[ds].insert(vid);
+		}
+		if (!iub_candidates.empty())
+		{
+			UniformBlockLoadPressureResult iub_res;
+			analyze_uniform_block_load_pressure(iub_candidates, false, true, iub_res);
+			for (const auto &kv : iubs_by_set)
+			{
+				uint32_t ds = kv.first;
+				const auto &set_vids = kv.second;
+				const auto &set_vset = iub_set_members[ds];
+				bool safe = true;
+				uint32_t accessed_iub_bytes = 0u;
+				uint32_t iub_call_weighted_loads = 0u;
+				for (uint32_t vid : set_vids)
+				{
+					uint32_t rep = iub_res.uf_find(vid);
+					if (iub_res.poisoned_reps.count(rep) != 0)
+					{
+						safe = false;
+						break;
+					}
+					auto rit = iub_res.rep_roots.find(rep);
+					if (rit != end(iub_res.rep_roots))
+					{
+						for (uint32_t root_v : rit->second)
+						{
+							if (set_vset.count(root_v) == 0)
+							{
+								safe = false;
+								break;
+							}
+						}
+					}
+					if (!safe)
+						break;
+					uint32_t bi = get_decoration(vid, DecorationBinding);
+					uint32_t ext_b = inline_uniform_block_extents[SetBindingPair{ ds, bi }];
+					uint64_t ext_aligned = uint64_t(msl_iub_aligned_n16(ext_b)) * 16ull;
+					auto bit = iub_res.accessed_member_bytes.find(vid);
+					if (bit != end(iub_res.accessed_member_bytes))
+						accessed_iub_bytes += uint32_t(std::min<uint64_t>(uint64_t(bit->second), ext_aligned));
+					auto lit = iub_res.weighted_loads.find(vid);
+					if (lit != end(iub_res.weighted_loads))
+						iub_call_weighted_loads = std::min(1000000u, iub_call_weighted_loads + lit->second);
+				}
+				if (safe &&
+				    accessed_iub_bytes >= msl_options.constant_buffer_device_demote_bytes &&
+				    (msl_options.constant_buffer_device_demote_min_loads == 0u ||
+				     iub_call_weighted_loads >= msl_options.constant_buffer_device_demote_min_loads))
+				{
+					argument_buffer_device_storage_mask |= (1u << ds);
+				}
+			}
+		}
+	}
 
 	struct PendingArgbufPtrHoist
 	{
@@ -71005,6 +71169,40 @@ void CompilerMSL::analyze_argument_buffers()
 			// member_index and next_arg_buff_index are incremented when padding members are added.
 			if (msl_options.pad_argument_buffer_resources && resource.plane == 0 && resource.overlapping_var_id == 0)
 			{
+				auto has_argbuf_slot = [&](uint32_t slot) -> bool {
+					StageSetBinding arg_idx_tuple = { get_entry_point().model, desc_set, slot };
+					auto arg_itr = resource_arg_buff_idx_to_binding_number.find(arg_idx_tuple);
+					if (arg_itr == end(resource_arg_buff_idx_to_binding_number))
+						return false;
+					StageSetBinding bind_tuple = { get_entry_point().model, desc_set, arg_itr->second };
+					return resource_bindings.find(bind_tuple) != end(resource_bindings);
+				};
+				auto is_iub_at_slot = [&](uint32_t slot) -> bool {
+					if (inline_uniform_block_extents.empty())
+						return false;
+					StageSetBinding arg_idx_tuple = { get_entry_point().model, desc_set, slot };
+					auto arg_itr = resource_arg_buff_idx_to_binding_number.find(arg_idx_tuple);
+					if (arg_itr == end(resource_arg_buff_idx_to_binding_number))
+						return false;
+					return inline_uniform_block_extents.count(SetBindingPair{ desc_set, arg_itr->second }) != 0;
+				};
+				auto emit_odd_iub_gap_pad = [&]() {
+					if (!inline_uniform_block_extents.empty() &&
+					    (next_arg_buff_index & 1u) == 1u &&
+					    next_arg_buff_index < resource.index &&
+					    !has_argbuf_slot(next_arg_buff_index) &&
+					    is_iub_at_slot(next_arg_buff_index + 1u))
+					{
+						MSLResourceBinding pad1_rb = {};
+						pad1_rb.basetype = SPIRType::Void;
+						pad1_rb.count = 1u;
+						add_argument_buffer_padding_buffer_type(buffer_type, member_index, next_arg_buff_index, pad1_rb);
+					}
+				};
+
+				if (prev_was_scalar_on_array_offset == 0)
+					emit_odd_iub_gap_pad();
+
 				auto rez_bind = get_argument_buffer_resource(
 				    desc_set, next_arg_buff_index - prev_was_scalar_on_array_offset * prev_was_scalar_on_array_slot_stride);
 				rez_bind.count -= prev_was_scalar_on_array_offset;
@@ -71029,9 +71227,15 @@ void CompilerMSL::analyze_argument_buffers()
 					case SPIRType::Double:
 					{
 						MSLResourceBinding pad_rb = rez_bind;
-						if (is_sized_buffer_descriptor_set(desc_set) &&
-						    inline_uniform_blocks.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0 &&
-						    buffers_requiring_dynamic_offset.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0)
+						auto iub_pad_it = inline_uniform_block_extents.find(SetBindingPair{ desc_set, rez_bind.binding });
+						if (iub_pad_it != end(inline_uniform_block_extents))
+						{
+							uint32_t n16 = msl_iub_aligned_n16(iub_pad_it->second);
+							pad_rb.count = 2u * n16;
+						}
+						else if (is_sized_buffer_descriptor_set(desc_set) &&
+						         inline_uniform_blocks.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0 &&
+						         buffers_requiring_dynamic_offset.count(SetBindingPair{ desc_set, rez_bind.binding }) == 0)
 						{
 							pad_rb.count = rez_bind.count * 2u;
 						}
@@ -71059,22 +71263,45 @@ void CompilerMSL::analyze_argument_buffers()
 						break;
 					}
 
+					// After padding, handle any odd 1-slot alignment gap before an unused/used 16B-aligned IUB.
+					emit_odd_iub_gap_pad();
+
 					// After padding, retrieve the resource again. It will either be more padding, or the actual resource.
 					rez_bind = get_argument_buffer_resource(desc_set, next_arg_buff_index);
 					prev_was_scalar_on_array_offset = 0;
 					prev_was_scalar_on_array_slot_stride = 1;
 				}
 
-				uint32_t count = rez_bind.count;
+				auto active_iub_it = inline_uniform_block_extents.find(SetBindingPair{ desc_set, rez_bind.binding });
+				if (active_iub_it != end(inline_uniform_block_extents))
+				{
+					uint32_t n16 = msl_iub_aligned_n16(active_iub_it->second);
+					next_arg_buff_index += 2u * n16;
+					prev_was_scalar_on_array_offset = 0;
+					prev_was_scalar_on_array_slot_stride = 1;
+				}
+				else
+				{
+					uint32_t count = rez_bind.count;
+					uint32_t slot_stride = is_sized_buffer_descriptor_var(var) ? 2u : resource.plane_count;
 
-				// If the current resource is an array in the descriptor, but is a scalar
-				// in the shader, only the first element will be consumed. The next pass
-				// will add a padding member to consume the remaining array elements.
-				if (count > 1 && type.array.empty())
-					count = prev_was_scalar_on_array_offset = 1;
+					// If the current resource is an array in the descriptor, but is a scalar
+					// in the shader, only the first element will be consumed. The next pass
+					// will add a padding member to consume the remaining array elements.
+					if (count > 1 && type.array.empty())
+					{
+						count = prev_was_scalar_on_array_offset = 1;
+						prev_was_scalar_on_array_slot_stride = slot_stride;
+					}
+					else
+					{
+						prev_was_scalar_on_array_offset = 0;
+						prev_was_scalar_on_array_slot_stride = 1;
+					}
 
-				// Adjust the number of slots consumed by current member itself.
-				next_arg_buff_index += resource.plane_count * count;
+					// Adjust the number of slots consumed by current member itself.
+					next_arg_buff_index += slot_stride * count;
+				}
 			}
 
 			// Here we're locking down the member name early before compilation loops, so ensure that
@@ -71146,9 +71373,41 @@ void CompilerMSL::analyze_argument_buffers()
 				}
 				else if (inline_uniform_blocks.count(pair))
 				{
-					// Put the buffer block itself into the argument buffer.
-					buffer_type.member_types.push_back(get_variable_data_type_id(var));
-					set_qualified_name(var.self, join(to_name(buffer_variable_id), ".", mbr_name));
+					auto ext_it = inline_uniform_block_extents.find(pair);
+					if (ext_it != end(inline_uniform_block_extents))
+					{
+						const char *iub_addr_space =
+						    (argument_buffer_device_storage_mask & (1u << desc_set)) ? "const device" : "constant";
+						if (has_extended_decoration(var.self, SPIRVCrossDecorationOverlappingBinding))
+						{
+							buffer_type.member_types.push_back(get_variable_data_type_id(var));
+							string base_mbr = argbuf_var_base_name[resource.overlapping_var_id];
+							set_qualified_name(var.self,
+							                   join("(*reinterpret_cast<", iub_addr_space, " ",
+							                        type_to_glsl(get_variable_data_type(var)), "*>(&",
+							                        to_name(buffer_variable_id), ".", base_mbr, "))"));
+						}
+						else
+						{
+							uint32_t n16 = msl_iub_aligned_n16(ext_it->second);
+							uint32_t iub_struct_id = ir.increase_bound_by(1);
+							auto &iub_struct = set<SPIRType>(iub_struct_id, OpTypeStruct);
+							iub_struct.basetype = SPIRType::Struct;
+							set_name(iub_struct_id, join("spvIUB_", var.self));
+							inline_uniform_block_struct_ulongs[iub_struct_id] = 2u * n16;
+							buffer_type.member_types.push_back(iub_struct_id);
+							set_qualified_name(var.self,
+							                   join("(*reinterpret_cast<", iub_addr_space, " ",
+							                        type_to_glsl(get_variable_data_type(var)), "*>(&",
+							                        to_name(buffer_variable_id), ".", mbr_name, "))"));
+						}
+					}
+					else
+					{
+						// Put the buffer block itself into the argument buffer.
+						buffer_type.member_types.push_back(get_variable_data_type_id(var));
+						set_qualified_name(var.self, join(to_name(buffer_variable_id), ".", mbr_name));
+					}
 				}
 				else if (atomic_image_vars_emulated.count(var.self))
 				{

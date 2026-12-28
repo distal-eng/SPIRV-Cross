@@ -1363,6 +1363,13 @@ public:
 	// buffer, instead of being referenced indirectly via pointer.
 	void add_inline_uniform_block(uint32_t desc_set, uint32_t binding);
 
+	// Byte-extent inline-uniform-block overload: registers an inline uniform block with its exact
+	// Vulkan descriptor byte extent (> 0; throws CompilerError on 0). Emits a 16-byte-aligned
+	// opaque wrapper `struct alignas(16) spvIUB_<id> { ulong data[2 * N16]; };` inside the
+	// argument buffer, enforces odd-slot leading alignment padding, and uses byte_extent for
+	// robustBufferAccess clamping.
+	void add_inline_uniform_block(uint32_t desc_set, uint32_t binding, uint32_t byte_extent);
+
 	// When using MSL argument buffers, we can force "classic" MSL 1.0 binding schemes for certain descriptor sets.
 	// This corresponds to VK_KHR_push_descriptor in Vulkan.
 	void add_discrete_descriptor_set(uint32_t desc_set);
@@ -3754,6 +3761,7 @@ protected:
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;
 	std::unordered_map<SetBindingPair, uint32_t, InternalHasher> inline_uniform_block_extents;
+	std::unordered_map<uint32_t, uint32_t> inline_uniform_block_struct_ulongs;
 	std::unordered_set<uint32_t> const_device_uniform_callee_params;
 	std::unordered_set<uint32_t> const_uniform_iub_callee_params;
 
