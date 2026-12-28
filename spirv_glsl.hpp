@@ -468,7 +468,8 @@ protected:
 	std::string constant_expression(const SPIRConstant &c,
 	                                bool inside_block_like_struct_scope = false,
 	                                bool inside_struct_scope = false);
-	virtual std::string constant_op_expression(const SPIRConstantOp &cop);
+	virtual std::string constant_op_expression(const SPIRConstantOp &cop, bool inside_block_like_struct_scope = false,
+	                                         bool inside_struct_scope = false);
 	virtual std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector);
 	virtual void emit_fixup();
 	virtual std::string variable_decl(const SPIRType &type, const std::string &name, uint32_t id = 0);
@@ -523,6 +524,9 @@ protected:
 
 	void emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id, uint32_t rhs_id, uint32_t rhs_type_id,
 	                            SmallVector<uint32_t> chain);
+	void emit_copy_logical_subchain(uint32_t lhs_id, uint32_t lhs_type_id, SmallVector<uint32_t> lhs_chain,
+	                                uint32_t rhs_id, uint32_t rhs_type_id, SmallVector<uint32_t> rhs_chain,
+	                                const std::unordered_set<uint32_t> *top_members = nullptr);
 
 	StringStream<> buffer;
 
@@ -864,7 +868,13 @@ protected:
 			bool register_expression_read = true);
 	std::string to_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_composite_constructor_expression(const SPIRType &parent_type, uint32_t id, bool block_like_type);
-	std::string to_rerolled_array_expression(const SPIRType &parent_type, const std::string &expr, const SPIRType &type);
+	bool request_complex_continue_if_needed();
+	virtual bool try_build_repacked_struct_composite_expression(const SPIRType &type, const uint32_t *elems,
+	                                                            uint32_t length, bool is_constant_expr,
+	                                                            bool is_replicated, std::string &out_inner_expr);
+	std::string to_rerolled_array_expression(const SPIRType &parent_type, const std::string &expr,
+	                                         const SPIRType &type, uint32_t root_id = 0,
+	                                         bool target_is_block_like = false);
 	std::string to_enclosed_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_row_major_matrix_expression(uint32_t id);
@@ -1116,6 +1126,12 @@ protected:
 
 	bool expression_is_constant_null(uint32_t id) const;
 	bool expression_is_non_value_type_array(uint32_t value_type_id, uint32_t ptr);
+	virtual bool backend_pointer_targets_padded_array(uint32_t base_id, uint32_t arr_type_id) const
+	{
+		(void)base_id;
+		(void)arr_type_id;
+		return false;
+	}
 	bool type_is_non_assignable_array(const SPIRType &type) const;
 	void emit_non_assignable_array_expr_copy(const SPIRType &type, const std::string &lhs_expr,
 	                                         const std::string &rhs_expr, uint32_t depth = 0u);

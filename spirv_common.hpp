@@ -1769,6 +1769,9 @@ struct AccessChainMeta
 	bool relaxed_precision = false;
 	bool access_meshlet_position_y = false;
 	bool chain_is_builtin = false;
+	bool storage_is_unpacked_array = false;
+	bool storage_is_offset_member = false;
+	bool traversed_struct_member = false;
 	spv::BuiltIn builtin = {};
 };
 
@@ -1862,6 +1865,9 @@ enum ExtendedDecorations
 	// distinct struct types, or multi-struct non-Restrict written PhysicalStorageBuffer).
 	// Emits __attribute__((__may_alias__)) so Metal Clang struct-path TBAA uses omnipotent char.
 	SPIRVCrossDecorationMayAliasStruct,
+
+	SPIRVCrossDecorationTailTrimmedStructArray,
+
 	SPIRVCrossDecorationCount
 };
 

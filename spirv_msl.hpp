@@ -900,6 +900,7 @@ protected:
 		SPVFuncImplVariableDescriptorArray,
 		SPVFuncImplPaddedStd140,
 		SPVFuncImplPaddedArrayElement,
+		SPVFuncImplTailTrimmedArray,
 		SPVFuncImplReduceAdd,
 		SPVFuncImplImageFence,
 		SPVFuncImplTextureCast,
@@ -985,7 +986,8 @@ protected:
 	                                   const SPIRType *phys_t, bool m_packed, bool m_tr, bool is_vol,
 	                                   const char *dst_aq, uint32_t matrix_stride, uint32_t align_bytes,
 	                                   bool src_native_arr, bool in_struct, uint32_t depth = 0);
-	std::string constant_op_expression(const SPIRConstantOp &cop) override;
+	std::string constant_op_expression(const SPIRConstantOp &cop, bool inside_block_like_struct_scope = false,
+	                                 bool inside_struct_scope = false) override;
 
 	bool variable_decl_is_remapped_storage(const SPIRVariable &variable, StorageClass storage) const override;
 
@@ -1110,6 +1112,7 @@ protected:
 
 	void emit_custom_templates();
 	void emit_custom_functions();
+	const char *rt_preamble_inline_attr(bool mark_unused) const;
 	void emit_resources();
 	void emit_specialization_constants_and_structs();
 	void emit_interface_block(uint32_t ib_var_id);
@@ -1183,7 +1186,44 @@ protected:
 	uint32_t get_declared_struct_size_msl(const SPIRType &struct_type) const;
 
 	std::string to_component_argument(uint32_t id);
+	struct StructArrayLayoutInfo
+	{
+		TypeID leaf_struct_id = 0;
+		SmallVector<uint32_t> counts;
+		SmallVector<uint32_t> strides;
+		uint32_t inner_stride = 0;
+		uint32_t prefix_bytes = 0;
+		uint32_t full_padded_span = 0;
+		bool all_sizes_literal = false;
+		bool has_noncompact_outer_stride = false;
+
+		uint32_t sub_prefix_from(size_t dim) const
+		{
+			uint32_t sub = 0;
+			for (size_t k = dim + 1; k < counts.size(); k++)
+				sub += (counts[k] - 1u) * strides[k];
+			return sub;
+		}
+	};
+
+	uint32_t to_original_member_index(const SPIRType &type, uint32_t sorted_idx) const;
+	void sort_buffer_block_repacked_structs(const SmallVector<uint32_t> &scalar_layout_structs);
+	void resolve_repacked_buffer_structs(const SmallVector<uint32_t> &scalar_layout_structs);
+	void tighten_struct_for_budget_msl(SPIRType &s_type, uint32_t max_bytes, uint32_t depth = 0);
+	uint32_t get_tail_trimmed_struct_array_size_msl(TypeID mbr_type_id) const;
+	bool compute_struct_array_layout_info_from_type(TypeID array_type_id, uint32_t outer_stride_fallback,
+	                                                StructArrayLayoutInfo &out) const;
+	bool compute_struct_array_layout_info(const SPIRType &parent_type, uint32_t member_index,
+	                                      StructArrayLayoutInfo &out) const;
 	void settle_non_struct_members_msl(SPIRType &element_type);
+	bool check_tail_trimmed_whole_array_pointer_escape(uint32_t id) const;
+	bool is_access_chain_to_tail_trimmed_member(uint32_t ptr_id, StructArrayLayoutInfo *out_info = nullptr,
+	                                            size_t *out_dim = nullptr) const;
+	bool access_chain_traverses_tightly_packed_struct(uint32_t ptr_id) const;
+	void note_address_of_packed_member_if_needed(uint32_t ptr_id);
+	bool try_build_repacked_struct_composite_expression(const SPIRType &type, const uint32_t *elems, uint32_t length,
+	                                                    bool is_constant_expr, bool is_replicated,
+	                                                    std::string &out_inner_expr) override;
 	void align_struct(SPIRType &ib_type, std::unordered_set<uint32_t> &aligned_structs);
 	bool struct_member_overruns_next_offset(const SPIRType &type, uint32_t index, uint32_t spirv_offset,
 	                                        uint32_t spirv_offset_next) const;
@@ -1453,6 +1493,7 @@ protected:
 	const Instruction *current_load_instruction = nullptr;
 	std::unordered_map<uint32_t, uint32_t> psb_load_alignment;
 	std::unordered_set<uint32_t> psb_volatile_loads;
+	std::unordered_map<uint32_t, const Instruction *> func_ptr_load_defs;
 	mutable bool aliased_binding_buffers_computed = false;
 	mutable std::unordered_set<uint32_t> aliased_binding_buffer_vars;
 	bool is_aliased_binding_buffer_var(uint32_t var_id) const;
@@ -1480,6 +1521,7 @@ protected:
 	uint32_t padded_struct_array_stride(const SPIRType &logical_t, uint32_t array_type_id,
 	                                    const SPIRType *phys_t) const;
 	bool workgroup_pointer_targets_explicit_layout_block(uint32_t id, uint32_t arr_type_id) const;
+	bool backend_pointer_targets_padded_array(uint32_t base_id, uint32_t arr_type_id) const override;
 	const SPIRType *peel_phys_array_type(const SPIRType *phys_t, const SPIRType &elem_t,
 	                                     SPIRType &out_storage) const;
 	std::string materialize_volatile_value_expr(const std::string &lval, const SPIRType &t,
@@ -1490,7 +1532,9 @@ protected:
 	                                            uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
 	                                            bool in_phys_struct, bool &vol_mat_ok,
 	                                            uint32_t depth = 0, bool rhs_bool_as_short = false,
-	                                            uint64_t parent_struct_mbr_key = ~uint64_t(0));
+	                                            uint64_t parent_struct_mbr_key = ~uint64_t(0),
+	                                            const StructArrayLayoutInfo *lhs_tail_info = nullptr,
+	                                            size_t lhs_tail_dim = 0);
 	void emit_volatile_store_statements(const std::string &dst_lval, const std::string &src_rval,
 	                                    const SPIRType &t, const SPIRType *m_phys_t,
 	                                    bool m_packed, bool m_tr,
