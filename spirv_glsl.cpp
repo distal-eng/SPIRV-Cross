@@ -6004,16 +6004,178 @@ SmallVector<ConstantID> CompilerGLSL::get_composite_constant_ids(ConstantID cons
 	if (auto *constant = maybe_get<SPIRConstant>(const_id))
 	{
 		const auto &type = get<SPIRType>(constant->constant_type);
+		if (constant->replicated && !constant->subconstants.empty())
+		{
+			uint32_t rep_cnt = 0;
+			if (is_array(type))
+				rep_cnt = to_array_size_literal(type);
+			else if (type.basetype == SPIRType::Struct)
+				rep_cnt = uint32_t(type.member_types.size());
+			else if (is_matrix(type))
+				rep_cnt = type.columns;
+			else if (is_vector(type))
+				rep_cnt = type.vecsize;
+			else
+				SPIRV_CROSS_THROW("Unexpected scalar constant!");
+			SmallVector<ConstantID> rep_slots;
+			rep_slots.reserve(rep_cnt);
+			for (uint32_t ri = 0; ri < rep_cnt; ++ri)
+				rep_slots.push_back(constant->subconstants[0]);
+			return rep_slots;
+		}
 		if (is_array(type) || type.basetype == SPIRType::Struct)
 			return constant->subconstants;
 		if (is_matrix(type))
-			return SmallVector<ConstantID>(constant->m.id);
+		{
+			SmallVector<ConstantID> cols;
+			cols.reserve(type.columns);
+			for (uint32_t col = 0; col < type.columns; ++col)
+			{
+				if (constant->m.id[col] != 0)
+				{
+					cols.push_back(constant->m.id[col]);
+				}
+				else
+				{
+					uint32_t col_id = ir.increase_bound_by(1);
+					auto &col_c = set<SPIRConstant>(col_id, type.parent_type);
+					col_c.m.columns = 1;
+					col_c.m.c[0] = get<SPIRConstant>(const_id).m.c[col];
+					col_c.m.c[0].vecsize = type.vecsize;
+					synthetic_composite_constants.insert(col_id);
+					forwarded_temporaries.insert(col_id);
+					cols.push_back(col_id);
+				}
+			}
+			return cols;
+		}
 		if (is_vector(type))
-			return SmallVector<ConstantID>(constant->m.c[0].id);
+		{
+			SmallVector<ConstantID> lanes;
+			lanes.reserve(type.vecsize);
+			for (uint32_t row = 0; row < type.vecsize; ++row)
+			{
+				if (constant->m.c[0].id[row] != 0)
+				{
+					lanes.push_back(constant->m.c[0].id[row]);
+				}
+				else
+				{
+					bool non_zero = type.width > 32 ? (constant->m.c[0].r[row].u64 != 0)
+					                                : (constant->m.c[0].r[row].u32 != 0);
+					if (!non_zero)
+					{
+						lanes.push_back(ConstantID(0));
+					}
+					else
+					{
+						uint32_t lane_id = ir.increase_bound_by(1);
+						auto &lane_c = set<SPIRConstant>(lane_id, type.parent_type);
+						lane_c.m.columns = 1;
+						lane_c.m.c[0].vecsize = 1;
+						lane_c.m.c[0].r[0] = get<SPIRConstant>(const_id).m.c[0].r[row];
+						synthetic_composite_constants.insert(lane_id);
+						forwarded_temporaries.insert(lane_id);
+						lanes.push_back(lane_id);
+					}
+				}
+			}
+			return lanes;
+		}
 		SPIRV_CROSS_THROW("Unexpected scalar constant!");
 	}
+	if (auto *undef = maybe_get<SPIRUndef>(const_id))
+	{
+		TypeID undef_tid = undef->basetype;
+		const auto &type = get<SPIRType>(undef_tid);
+		if (is_vector(type))
+		{
+			SmallVector<ConstantID> lanes;
+			lanes.reserve(type.vecsize);
+			for (uint32_t row = 0; row < type.vecsize; ++row)
+				lanes.push_back(ConstantID(0));
+			return lanes;
+		}
+
+		uint32_t cnt = 0;
+		if (is_array(type))
+			cnt = to_array_size_literal(type);
+		else if (type.basetype == SPIRType::Struct)
+			cnt = uint32_t(type.member_types.size());
+		else if (is_matrix(type))
+			cnt = type.columns;
+		else
+			SPIRV_CROSS_THROW("Unexpected scalar OpUndef!");
+
+		SmallVector<ConstantID> out;
+		out.reserve(cnt);
+		for (uint32_t k = 0; k < cnt; ++k)
+		{
+			TypeID child_tid = get_composite_member_type(undef_tid, k);
+			uint32_t null_id = ir.increase_bound_by(1);
+			ir.make_constant_null(null_id, child_tid, false);
+			for (uint32_t nid = null_id; nid < uint32_t(ir.ids.size()); ++nid)
+			{
+				synthetic_composite_constants.insert(nid);
+				forwarded_temporaries.insert(nid);
+			}
+			out.push_back(null_id);
+		}
+		return out;
+	}
 	if (!const_composite_insert_ids.count(const_id))
+	{
+		if (const auto *cop = maybe_get<SPIRConstantOp>(const_id))
+		{
+			if (cop->opcode == OpCompositeInsert)
+			{
+				SPIRConstant dummy(0);
+				resolve_constant_op_composite_insert(*cop, dummy);
+				return const_composite_insert_ids.at(const_id);
+			}
+			if (cop->opcode == OpCompositeExtract && cop->arguments.size() >= 2)
+			{
+				ConstantID cur_id = cop->arguments[0];
+				SmallVector<uint32_t> extract_indices;
+				for (size_t i = 1; i < cop->arguments.size(); ++i)
+					extract_indices.push_back(cop->arguments[i]);
+				for (uint32_t k : extract_indices)
+				{
+					SmallVector<ConstantID> slots = get_composite_constant_ids(cur_id);
+					if (k >= slots.size())
+						SPIRV_CROSS_THROW("OpSpecConstantOp CompositeExtract index out of range.");
+					cur_id = slots[k];
+				}
+				return get_composite_constant_ids(cur_id);
+			}
+			if (cop->opcode == OpVectorShuffle && cop->arguments.size() >= 3)
+			{
+				ConstantID left_id = cop->arguments[0];
+				ConstantID right_id = cop->arguments[1];
+				SmallVector<uint32_t> shuffle_indices;
+				for (size_t i = 2; i < cop->arguments.size(); ++i)
+					shuffle_indices.push_back(cop->arguments[i]);
+				uint32_t left_len = expression_type(left_id).vecsize;
+				SmallVector<ConstantID> left_slots = get_composite_constant_ids(left_id);
+				SmallVector<ConstantID> right_slots = get_composite_constant_ids(right_id);
+				SmallVector<ConstantID> res;
+				res.reserve(shuffle_indices.size());
+				for (uint32_t idx : shuffle_indices)
+				{
+					if (idx == 0xFFFFFFFFu)
+						res.push_back(ConstantID(0));
+					else if (idx < left_len && idx < left_slots.size())
+						res.push_back(left_slots[idx]);
+					else if (idx >= left_len && (idx - left_len) < right_slots.size())
+						res.push_back(right_slots[idx - left_len]);
+					else
+						SPIRV_CROSS_THROW("OpSpecConstantOp VectorShuffle index out of range.");
+				}
+				return res;
+			}
+		}
 		SPIRV_CROSS_THROW("Unimplemented for this OpSpecConstantOp!");
+	}
 	return const_composite_insert_ids[const_id];
 }
 
@@ -6056,7 +6218,79 @@ void CompilerGLSL::set_composite_constant(ConstantID const_id, TypeID type_id,
 
 	auto &constant = set<SPIRConstant>(const_id, type_id);
 	fill_composite_constant(constant, type_id, initializers);
+	synthetic_composite_constants.insert(const_id);
 	forwarded_temporaries.insert(const_id);
+}
+
+bool CompilerGLSL::resolve_constant_op_composite_insert(const SPIRConstantOp &cop, SPIRConstant &out_const)
+{
+	if (cop.opcode != OpCompositeInsert || cop.arguments.size() < 3)
+		return false;
+
+	const uint32_t cop_self = cop.self;
+	const TypeID cop_basetype = cop.basetype;
+	const SmallVector<uint32_t> cop_args = cop.arguments;
+
+	if (!const_composite_insert_ids.count(cop_self))
+	{
+		SmallVector<ConstantID> new_init = get_composite_constant_ids(cop_args[1]);
+		size_t idx;
+		uint32_t target_id = cop_self;
+		uint32_t target_type_id = cop_basetype;
+		// We have to drill down to the part we want to modify, and create new
+		// constants for each containing part.
+		for (idx = 2; idx < cop_args.size() - 1; ++idx)
+		{
+			if (cop_args[idx] >= new_init.size())
+				SPIRV_CROSS_THROW("OpSpecConstantOp CompositeInsert index out of range.");
+			uint32_t new_const = ir.increase_bound_by(1);
+			uint32_t old_const = new_init[cop_args[idx]];
+			new_init[cop_args[idx]] = new_const;
+			set_composite_constant(target_id, target_type_id, new_init);
+			new_init = get_composite_constant_ids(old_const);
+			target_id = new_const;
+			target_type_id = get_composite_member_type(target_type_id, cop_args[idx]);
+		}
+		if (cop_args[idx] >= new_init.size())
+			SPIRV_CROSS_THROW("OpSpecConstantOp CompositeInsert index out of range.");
+		// Now replace the initializer with the one from this instruction.
+		new_init[cop_args[idx]] = cop_args[0];
+		set_composite_constant(target_id, target_type_id, new_init);
+	}
+	else
+	{
+		std::unordered_set<ConstantID> visited;
+		std::function<void(ConstantID)> mark_forwarded = [&](ConstantID cid) {
+			if (!cid || !visited.insert(cid).second)
+				return;
+			if (synthetic_composite_constants.count(cid))
+			{
+				forwarded_temporaries.insert(cid);
+				if (const auto *sc = maybe_get<SPIRConstant>(cid))
+				{
+					for (ConstantID sub : sc->subconstants)
+						mark_forwarded(sub);
+					for (uint32_t c = 0; c < 4; ++c)
+					{
+						mark_forwarded(sc->m.id[c]);
+						for (uint32_t r = 0; r < 4; ++r)
+							mark_forwarded(sc->m.c[c].id[r]);
+					}
+				}
+			}
+			else if (const_composite_insert_ids.count(cid))
+			{
+				for (ConstantID sub : const_composite_insert_ids[cid])
+					mark_forwarded(sub);
+			}
+		};
+		for (ConstantID sub : const_composite_insert_ids[cop_self])
+			mark_forwarded(sub);
+	}
+
+	out_const = SPIRConstant(cop_basetype);
+	fill_composite_constant(out_const, cop_basetype, const_composite_insert_ids[cop_self]);
+	return true;
 }
 
 TypeID CompilerGLSL::get_composite_member_type(TypeID type_id, uint32_t member_idx)
@@ -6225,19 +6459,82 @@ string CompilerGLSL::constant_op_expression(const SPIRConstantOp &cop, bool insi
 			expr = access_chain_internal(cop.arguments[0], &cop.arguments[1], uint32_t(cop.arguments.size() - 1),
 			                             ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &meta, nullptr);
 		}
-		if (meta.traversed_struct_member && !type.pointer && type.basetype == SPIRType::Boolean &&
-		    backend.boolean_in_struct_remapped_type != SPIRType::Boolean && !inside_struct_scope)
+		if (!is_array(type))
 		{
-			if (!is_array(type))
-				expr = join(type_to_glsl(type), "(", expr, ")");
-			else
+			if (meta.traversed_struct_member && !type.pointer && type.basetype == SPIRType::Boolean &&
+			    backend.boolean_in_struct_remapped_type != SPIRType::Boolean && !inside_struct_scope)
 			{
-				expr = to_rerolled_array_expression(type, expr, type, 0, inside_block_like_struct_scope);
-				if (backend.use_typed_initializer_list && backend.array_is_value_type &&
-				    !(inside_block_like_struct_scope && !backend.array_is_value_type_in_buffer_blocks) &&
-				    !type_is_array_of_pointers(type))
+				expr = join(type_to_glsl(type), "(", expr, ")");
+			}
+			return expr;
+		}
+		if (!type_contains_non_literal_array_size(type))
+		{
+			const bool src_is_non_value_arr =
+			    !backend.array_is_value_type || type_is_non_assignable_array(type) ||
+			    (!backend.array_is_value_type_in_buffer_blocks && meta.storage_is_offset_member);
+			const bool dst_is_block_like =
+			    !backend.array_is_value_type || type_is_non_assignable_array(type) ||
+			    (!backend.array_is_value_type_in_buffer_blocks && inside_block_like_struct_scope);
+			const bool src_is_remapped_bool =
+			    meta.traversed_struct_member && !type.pointer && type.basetype == SPIRType::Boolean &&
+			    backend.boolean_in_struct_remapped_type != SPIRType::Boolean;
+			const bool dst_is_remapped_bool =
+			    inside_struct_scope && !type.pointer && type.basetype == SPIRType::Boolean &&
+			    backend.boolean_in_struct_remapped_type != SPIRType::Boolean;
+			if (src_is_non_value_arr || dst_is_block_like || (src_is_remapped_bool != dst_is_remapped_bool))
+			{
+				const bool need_leaf_bool_cast = (src_is_remapped_bool != dst_is_remapped_bool);
+				SPIRType leaf_cast_type = type;
+				while (is_array(leaf_cast_type))
+					leaf_cast_type = get<SPIRType>(leaf_cast_type.parent_type);
+				if (dst_is_remapped_bool)
+					leaf_cast_type.basetype = backend.boolean_in_struct_remapped_type;
+
+				const bool wrap_value_array_struct =
+				    !dst_is_block_like && backend.array_is_value_type && !type_is_array_of_pointers(type);
+				SmallVector<uint32_t, 8> full_indices;
+				for (size_t ai = 1; ai < cop.arguments.size(); ai++)
+					full_indices.push_back(cop.arguments[ai]);
+				const uint32_t orig_base_id = cop.arguments[0];
+
+				std::function<string(const SPIRType &)> reroll_extract = [&](const SPIRType &cur_type) -> string {
+					uint32_t size = to_array_size_literal(cur_type);
+					const auto &parent = get<SPIRType>(cur_type.parent_type);
+					const bool double_brace = wrap_value_array_struct && is_array(parent);
+					string out = double_brace ? "{{ " : "{ ";
+					for (uint32_t i = 0; i < size; i++)
+					{
+						full_indices.push_back(i);
+						if (!is_array(parent))
+						{
+							string sub = access_chain_internal(
+							    orig_base_id, full_indices.data(), uint32_t(full_indices.size()),
+							    ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_FORCE_COMPOSITE_BIT,
+							    nullptr, nullptr);
+							if (need_leaf_bool_cast)
+								sub = join(type_to_glsl(leaf_cast_type), "(", sub, ")");
+							out += sub;
+						}
+						else
+						{
+							out += reroll_extract(parent);
+						}
+						full_indices.pop_back();
+						if (i + 1 < size)
+							out += ", ";
+					}
+					out += double_brace ? " }}" : " }";
+					return out;
+				};
+
+				expr = reroll_extract(type);
+				if (wrap_value_array_struct && backend.use_typed_initializer_list)
 				{
-					expr = join(type_to_glsl_constructor(type), "(", expr, ")");
+					SPIRType ctor_t = type;
+					if (dst_is_remapped_bool)
+						ctor_t.basetype = backend.boolean_in_struct_remapped_type;
+					expr = join(type_to_glsl_constructor(ctor_t), "(", expr, ")");
 				}
 			}
 		}
@@ -6246,27 +6543,8 @@ string CompilerGLSL::constant_op_expression(const SPIRConstantOp &cop, bool insi
 
 	case OpCompositeInsert:
 	{
-		SmallVector<ConstantID> new_init = get_composite_constant_ids(cop.arguments[1]);
-		uint32_t idx;
-		uint32_t target_id = cop.self;
-		uint32_t target_type_id = cop.basetype;
-		// We have to drill down to the part we want to modify, and create new
-		// constants for each containing part.
-		for (idx = 2; idx < cop.arguments.size() - 1; ++idx)
-		{
-			uint32_t new_const = ir.increase_bound_by(1);
-			uint32_t old_const = new_init[cop.arguments[idx]];
-			new_init[cop.arguments[idx]] = new_const;
-			set_composite_constant(target_id, target_type_id, new_init);
-			new_init = get_composite_constant_ids(old_const);
-			target_id = new_const;
-			target_type_id = get_composite_member_type(target_type_id, cop.arguments[idx]);
-		}
-		// Now replace the initializer with the one from this instruction.
-		new_init[cop.arguments[idx]] = cop.arguments[0];
-		set_composite_constant(target_id, target_type_id, new_init);
 		SPIRConstant tmp_const(cop.basetype);
-		fill_composite_constant(tmp_const, cop.basetype, const_composite_insert_ids[cop.self]);
+		resolve_constant_op_composite_insert(cop, tmp_const);
 		return constant_expression(tmp_const, inside_block_like_struct_scope, inside_struct_scope);
 	}
 
@@ -6388,7 +6666,7 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 		require_extension_internal("GL_EXT_null_initializer");
 		return backend.constant_null_initializer;
 	}
-	else if (c.replicated && type.op != OpTypeArray)
+	else if (c.replicated && !is_array(type) && !(type.basetype == SPIRType::Struct && backend.use_initializer_list))
 	{
 		if (type.op == OpTypeMatrix)
 		{
@@ -6482,11 +6760,7 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 		uint32_t subconstant_index = 0;
 		size_t num_elements = c.subconstants.size();
 		if (c.replicated)
-		{
-			if (type.array.size() != 1)
-				SPIRV_CROSS_THROW("Multidimensional arrays not yet supported as replicated constans");
-			num_elements = type.array[0];
-		}
+			num_elements = is_array(type) ? to_array_size_literal(type) : type.member_types.size();
 		for (size_t i = 0; i < num_elements; i++)
 		{
 			auto &elem = c.subconstants[c.replicated ? 0 : i];
@@ -6595,7 +6869,7 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 		for (uint32_t col = 0; col < c.columns(); col++)
 		{
 			if (c.specialization_constant_id(col) != 0)
-				res += to_name(c.specialization_constant_id(col));
+				res += to_expression(c.specialization_constant_id(col));
 			else
 				res += constant_expression_vector(c, col);
 
@@ -14110,105 +14384,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	// Composite munging
 	case OpCompositeConstruct:
 	{
-		uint32_t result_type = ops[0];
-		uint32_t id = ops[1];
-		const auto *const elems = &ops[2];
-		length -= 2;
-
-		bool forward = true;
-		for (uint32_t i = 0; i < length; i++)
-			forward = forward && should_forward(elems[i]);
-
-		auto &out_type = get<SPIRType>(result_type);
-		auto *in_type = length > 0 ? &expression_type(elems[0]) : nullptr;
-
-		// Only splat if we have vector constructors.
-		// Arrays and structs must be initialized properly in full.
-		bool composite = !out_type.array.empty() || out_type.basetype == SPIRType::Struct;
-
-		bool splat = false;
-		bool swizzle_splat = false;
-
-		if (in_type)
-		{
-			splat = in_type->vecsize == 1 && in_type->columns == 1 && !composite && backend.use_constructor_splatting;
-			swizzle_splat = in_type->vecsize == 1 && in_type->columns == 1 && backend.can_swizzle_scalar;
-
-			if (ir.ids[elems[0]].get_type() == TypeConstant && !type_is_floating_point(*in_type))
-			{
-				// Cannot swizzle literal integers as a special case.
-				swizzle_splat = false;
-			}
-		}
-
-		if (splat || swizzle_splat)
-		{
-			uint32_t input = elems[0];
-			for (uint32_t i = 0; i < length; i++)
-			{
-				if (input != elems[i])
-				{
-					splat = false;
-					swizzle_splat = false;
-				}
-			}
-		}
-
-		if (out_type.basetype == SPIRType::Struct && !backend.can_declare_struct_inline)
-			forward = false;
-		if (!out_type.array.empty() && !backend.can_declare_arrays_inline)
-			forward = false;
-		if (type_is_empty(out_type) && !backend.supports_empty_struct)
-			forward = false;
-
-		string constructor_op;
-		if (backend.use_initializer_list && composite)
-		{
-			bool needs_trailing_tracket = false;
-			// Only use this path if we are building composites.
-			// This path cannot be used for arithmetic.
-			if (backend.use_typed_initializer_list && out_type.basetype == SPIRType::Struct && out_type.array.empty())
-				constructor_op += type_to_glsl_constructor(get<SPIRType>(result_type));
-			else if (backend.use_typed_initializer_list && backend.array_is_value_type && !out_type.array.empty())
-			{
-				// MSL path. Array constructor is baked into type here, do not use _constructor variant.
-				constructor_op += type_to_glsl_constructor(get<SPIRType>(result_type)) + "(";
-				needs_trailing_tracket = true;
-			}
-			constructor_op += "{ ";
-
-			if (type_is_empty(out_type) && !backend.supports_empty_struct)
-				constructor_op += "0";
-			else if (splat)
-				constructor_op += to_unpacked_expression(elems[0]);
-			else
-				constructor_op += build_composite_combiner(result_type, elems, length);
-			constructor_op += " }";
-			if (needs_trailing_tracket)
-				constructor_op += ")";
-		}
-		else if (swizzle_splat && !composite)
-		{
-			constructor_op = remap_swizzle(get<SPIRType>(result_type), 1, to_unpacked_expression(elems[0]));
-		}
-		else
-		{
-			constructor_op = type_to_glsl_constructor(get<SPIRType>(result_type)) + "(";
-			if (type_is_empty(out_type) && !backend.supports_empty_struct)
-				constructor_op += "0";
-			else if (splat)
-				constructor_op += to_unpacked_expression(elems[0]);
-			else
-				constructor_op += build_composite_combiner(result_type, elems, length);
-			constructor_op += ")";
-		}
-
-		if (!constructor_op.empty())
-		{
-			emit_op(result_type, id, constructor_op, forward);
-			for (uint32_t i = 0; i < length; i++)
-				inherit_expression_dependencies(id, elems[i]);
-		}
+		emit_composite_construct(ops[0], ops[1], &ops[2], length - 2);
 		break;
 	}
 
@@ -17541,18 +17717,66 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t id = ops[1];
 
 		auto &type = get<SPIRType>(result_type);
+		const auto &elem_type = expression_type(ops[2]);
+		if (is_array(type) &&
+		    (!type.array_size_literal.back() ||
+		     (type_is_non_assignable_array(type) && type_contains_non_literal_array_size(type))))
+		{
+			const auto *ee = maybe_get<SPIRExpression>(ops[2]);
+			if (ee && !ee->expression.empty() && ee->expression.front() == '{' && !forced_temporaries.count(ops[2]))
+				force_temporary_and_recompile(ops[2]);
+			if (request_complex_continue_if_needed())
+			{
+				auto &e = set<SPIRExpression>(id, to_name(id), result_type, true);
+				e.unpacked_array_temporary = !type.pointer;
+				inherit_expression_dependencies(id, ops[2]);
+				break;
+			}
+			emit_uninitialized_temporary_expression(result_type, id);
+			std::string dim = to_array_size(type, uint32_t(type.array.size() - 1));
+			statement("for (uint spvRepIdx = 0u; spvRepIdx < uint(", dim, "); spvRepIdx++)");
+			begin_scope();
+			std::string dst_elem = join(to_name(id), "[spvRepIdx]");
+			if (type_is_non_assignable_array(elem_type) ||
+			    expression_is_non_value_type_array(expression_type_id(ops[2]), ops[2]))
+			{
+				emit_non_assignable_array_phi_assign(elem_type, 0u, dst_elem, ops[2], to_pointer_expression(ops[2]),
+				                                     false);
+			}
+			else
+			{
+				statement(dst_elem, " = ",
+				          (elem_type.pointer ? to_pointer_expression(ops[2])
+				                             : to_composite_constructor_expression(type, ops[2], false)),
+				          ";");
+			}
+			end_scope();
+			inherit_expression_dependencies(id, ops[2]);
+			break;
+		}
+
+		const bool use_legacy_1d_array =
+		    is_array(type) && type.array.size() == 1 && !type_contains_non_literal_array_size(type) &&
+		    !type_is_non_assignable_array(type) && !type_is_array_of_pointers(type) &&
+		    elem_type.basetype != SPIRType::Struct && !is_array(elem_type) && !forced_temporaries.count(id);
+		if (!use_legacy_1d_array && (is_array(type) || (type.basetype == SPIRType::Struct && type.array.empty())))
+		{
+			uint32_t rep_count = is_array(type) ? to_array_size_literal(type) : uint32_t(type.member_types.size());
+			SmallVector<uint32_t> rep_elems;
+			rep_elems.reserve(rep_count);
+			for (uint32_t i = 0; i < rep_count; i++)
+				rep_elems.push_back(ops[2]);
+			emit_composite_construct(result_type, id, rep_elems.data(), uint32_t(rep_elems.size()));
+			break;
+		}
+
 		auto value_to_replicate = to_expression(ops[2]);
 		std::string rhs;
 		// Matrices don't have a replicating constructor for vectors. Need to manually replicate
-		if (type.op == OpTypeMatrix || type.op == OpTypeArray)
+		if (type.op == OpTypeMatrix || is_array(type))
 		{
-			if (type.op == OpTypeArray && type.array.size() != 1)
-			{
-				SPIRV_CROSS_THROW(
-				    "Multi-dimensional arrays currently not supported for OpCompositeConstructReplicateEXT");
-			}
-			uint32_t num_elements = type.op == OpTypeMatrix ? type.columns : type.array[0];
-			if (backend.use_initializer_list && type.op == OpTypeArray)
+			uint32_t num_elements = is_array(type) ? to_array_size_literal(type) : type.columns;
+			if (backend.use_initializer_list && is_array(type))
 			{
 				rhs += "{";
 			}
@@ -17567,7 +17791,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 				if (i < num_elements - 1)
 					rhs += ", ";
 			}
-			if (backend.use_initializer_list && type.op == OpTypeArray)
+			if (backend.use_initializer_list && is_array(type))
 				rhs += "}";
 			else
 				rhs += ")";
@@ -17583,6 +17807,229 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	default:
 		statement("// unimplemented op ", instruction.op);
 		break;
+	}
+}
+
+void CompilerGLSL::emit_composite_construct(uint32_t result_type, uint32_t id, const uint32_t *elems, uint32_t length)
+{
+	bool forward = true;
+	for (uint32_t i = 0; i < length; i++)
+		forward = forward && should_forward(elems[i]);
+
+	auto &out_type = get<SPIRType>(result_type);
+	auto *in_type = length > 0 ? &expression_type(elems[0]) : nullptr;
+
+	// Only splat if we have vector constructors.
+	// Arrays and structs must be initialized properly in full.
+	bool composite = !out_type.array.empty() || out_type.basetype == SPIRType::Struct;
+
+	auto struct_member_sorted_idx = [&](uint32_t orig_idx) -> uint32_t {
+		return (orig_idx < out_type.member_type_index_redirection.size())
+		           ? out_type.member_type_index_redirection[orig_idx]
+		           : orig_idx;
+	};
+	auto is_native_c_array_struct_slot = [&](uint32_t orig_idx, const SPIRType &et) -> bool {
+		if (is_array(out_type) || out_type.basetype != SPIRType::Struct || !is_array(et) || et.pointer)
+			return false;
+		if (et.basetype == SPIRType::Boolean && backend.boolean_in_struct_remapped_type != SPIRType::Boolean)
+			return true;
+		uint32_t mbr_idx = struct_member_sorted_idx(orig_idx);
+		return !backend.array_is_value_type_in_buffer_blocks &&
+		       has_member_decoration(out_type.self, mbr_idx, DecorationOffset);
+	};
+
+	if (composite)
+	{
+		for (uint32_t i = 0; i < length; i++)
+		{
+			const auto *ee = maybe_get<SPIRExpression>(elems[i]);
+			if (ee && !ee->expression.empty() && ee->expression.front() == '{')
+			{
+				const auto &et = expression_type(elems[i]);
+				if (is_array(et) &&
+				    (!backend.array_is_value_type || backend.use_typed_initializer_list ||
+				     type_is_array_of_pointers(et) ||
+				     is_native_c_array_struct_slot(i, et)) &&
+				    !forced_temporaries.count(elems[i]))
+				{
+					force_temporary_and_recompile(elems[i]);
+				}
+			}
+		}
+	}
+
+	bool splat = false;
+	bool swizzle_splat = false;
+
+	if (in_type)
+	{
+		splat = in_type->vecsize == 1 && in_type->columns == 1 && !composite && backend.use_constructor_splatting;
+		swizzle_splat = in_type->vecsize == 1 && in_type->columns == 1 && backend.can_swizzle_scalar;
+
+		if (ir.ids[elems[0]].get_type() == TypeConstant && !type_is_floating_point(*in_type))
+		{
+			// Cannot swizzle literal integers as a special case.
+			swizzle_splat = false;
+		}
+	}
+
+	if (splat || swizzle_splat)
+	{
+		uint32_t input = elems[0];
+		for (uint32_t i = 0; i < length; i++)
+		{
+			if (input != elems[i])
+			{
+				splat = false;
+				swizzle_splat = false;
+			}
+		}
+	}
+
+	if (out_type.basetype == SPIRType::Struct && !backend.can_declare_struct_inline)
+		forward = false;
+	if (is_array(out_type) && (!backend.can_declare_arrays_inline || type_is_array_of_pointers(out_type)))
+		forward = false;
+	if (type_is_empty(out_type) && !backend.supports_empty_struct)
+		forward = false;
+
+	bool has_non_value_elem_arr = false;
+	if (composite)
+	{
+		for (uint32_t i = 0; i < length; i++)
+		{
+			const auto &et = expression_type(elems[i]);
+			if (is_array(et) && !et.pointer && type_contains_non_literal_array_size(et) &&
+			    (type_is_non_assignable_array(et) || is_native_c_array_struct_slot(i, et)))
+			{
+				has_non_value_elem_arr = true;
+				break;
+			}
+		}
+	}
+	if (!has_non_value_elem_arr && composite && backend.array_is_value_type &&
+	    !backend.array_is_value_type_in_buffer_blocks)
+	{
+		for (uint32_t i = 0; i < length; i++)
+		{
+			bool slot_expects_value_array =
+			    is_array(out_type) ||
+			    (out_type.basetype == SPIRType::Struct &&
+			     !has_member_decoration(out_type.self, struct_member_sorted_idx(i), DecorationOffset));
+			if (slot_expects_value_array &&
+			    expression_is_non_value_type_array(expression_type_id(elems[i]), elems[i]))
+			{
+				has_non_value_elem_arr = true;
+				break;
+			}
+		}
+	}
+	if (has_non_value_elem_arr)
+		forward = false;
+
+	if (has_non_value_elem_arr ||
+	    (!forward && type_is_non_assignable_array(out_type) && !can_declare_inline_temporary(id)))
+	{
+		if (!is_array(out_type) && out_type.basetype == SPIRType::Struct)
+		{
+			for (uint32_t i = 0; i < length; i++)
+			{
+				const auto *ee = maybe_get<SPIRExpression>(elems[i]);
+				if (ee && !ee->expression.empty() && ee->expression.front() == '{' && !forced_temporaries.count(elems[i]))
+					force_temporary_and_recompile(elems[i]);
+			}
+		}
+		emit_uninitialized_temporary_expression(result_type, id);
+		for (uint32_t i = 0; i < length; i++)
+		{
+			const auto &elem_t = expression_type(elems[i]);
+			AccessChainMeta chain_meta;
+			std::string dst_elem =
+			    is_array(out_type)
+			        ? join(to_name(id), "[", i, "]")
+			        : access_chain_internal(id, &i, 1u, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &chain_meta, nullptr);
+			if (!is_array(out_type) && out_type.basetype == SPIRType::Struct && !elem_t.pointer &&
+			    (is_native_c_array_struct_slot(i, elem_t) || chain_meta.storage_is_packed ||
+			     chain_meta.storage_physical_type != 0 || chain_meta.need_transpose ||
+			     (elem_t.basetype == SPIRType::Struct && !type_is_empty(elem_t))))
+			{
+				emit_copy_logical_subchain(id, out_type.member_types[struct_member_sorted_idx(i)], { i },
+				                           elems[i], expression_type_id(elems[i]), {});
+			}
+			else if (type_is_non_assignable_array(elem_t) ||
+			         expression_is_non_value_type_array(expression_type_id(elems[i]), elems[i]))
+			{
+				emit_non_assignable_array_phi_assign(elem_t, 0u, dst_elem, elems[i],
+				                                     to_pointer_expression(elems[i]), false);
+			}
+			else if (!is_array(out_type) && out_type.basetype == SPIRType::Struct && !elem_t.pointer &&
+			         elem_t.basetype == SPIRType::Boolean && backend.boolean_in_struct_remapped_type != SPIRType::Boolean)
+			{
+				SPIRType remapped_elem_t = elem_t;
+				remapped_elem_t.basetype = backend.boolean_in_struct_remapped_type;
+				statement(dst_elem, " = ", type_to_glsl(remapped_elem_t), "(", to_unpacked_expression(elems[i]), ");");
+			}
+			else
+			{
+				statement(dst_elem, " = ",
+				          (elem_t.pointer ? to_pointer_expression(elems[i])
+				                          : to_composite_constructor_expression(out_type, elems[i], false)),
+				          ";");
+			}
+			inherit_expression_dependencies(id, elems[i]);
+		}
+		return;
+	}
+
+	string constructor_op;
+	if (backend.use_initializer_list && composite)
+	{
+		bool needs_trailing_tracket = false;
+		// Only use this path if we are building composites.
+		// This path cannot be used for arithmetic.
+		if (backend.use_typed_initializer_list && out_type.basetype == SPIRType::Struct && !is_array(out_type) && !is_pointer(out_type))
+			constructor_op += type_to_glsl_constructor(get<SPIRType>(result_type));
+		else if (backend.use_typed_initializer_list && backend.array_is_value_type && is_array(out_type) && !type_is_array_of_pointers(out_type))
+		{
+			// MSL path. Array constructor is baked into type here, do not use _constructor variant.
+			constructor_op += type_to_glsl_constructor(get<SPIRType>(result_type)) + "(";
+			needs_trailing_tracket = true;
+		}
+		constructor_op += "{ ";
+
+		if (type_is_empty(out_type) && !backend.supports_empty_struct)
+			constructor_op += "0";
+		else if (splat)
+			constructor_op += to_unpacked_expression(elems[0]);
+		else
+			constructor_op += build_composite_combiner(result_type, elems, length);
+		constructor_op += " }";
+		if (needs_trailing_tracket)
+			constructor_op += ")";
+	}
+	else if (swizzle_splat && !composite)
+	{
+		constructor_op = remap_swizzle(get<SPIRType>(result_type), 1, to_unpacked_expression(elems[0]));
+	}
+	else
+	{
+		constructor_op = type_to_glsl_constructor(get<SPIRType>(result_type)) + "(";
+		if (type_is_empty(out_type) && !backend.supports_empty_struct)
+			constructor_op += "0";
+		else if (splat)
+			constructor_op += to_unpacked_expression(elems[0]);
+		else
+			constructor_op += build_composite_combiner(result_type, elems, length);
+		constructor_op += ")";
+	}
+
+	if (!constructor_op.empty())
+	{
+		auto &ce = emit_op(result_type, id, constructor_op, forward);
+		if (is_array(out_type) && !out_type.pointer)
+			ce.unpacked_array_temporary = true;
+		for (uint32_t i = 0; i < length; i++)
+			inherit_expression_dependencies(id, elems[i]);
 	}
 }
 

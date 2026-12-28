@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -1130,11 +1131,20 @@ void ParsedIR::make_constant_null(uint32_t id, uint32_t type, bool add_to_typed_
 	}
 	else if (!constant_type.member_types.empty())
 	{
-		uint32_t member_ids = increase_bound_by(uint32_t(constant_type.member_types.size()));
-		SmallVector<uint32_t> elements(constant_type.member_types.size());
-		for (uint32_t i = 0; i < constant_type.member_types.size(); i++)
+		const uint32_t member_count = uint32_t(constant_type.member_types.size());
+		uint32_t member_ids = increase_bound_by(member_count);
+		SmallVector<uint32_t> elements(member_count);
+		for (uint32_t i = 0; i < member_count; i++)
 		{
-			make_constant_null(member_ids + i, constant_type.member_types[i], add_to_typed_id_set);
+			uint32_t member_type_id = 0;
+			{
+				const auto &ct = get<SPIRType>(type);
+				uint32_t sorted_idx = i < ct.member_type_index_redirection.size()
+				                          ? ct.member_type_index_redirection[i]
+				                          : i;
+				member_type_id = ct.member_types[sorted_idx];
+			}
+			make_constant_null(member_ids + i, member_type_id, add_to_typed_id_set);
 			elements[i] = member_ids + i;
 		}
 

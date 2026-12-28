@@ -6191,6 +6191,11 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 			}
 			else if (!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type)))
 			{
+				if (request_complex_continue_if_needed())
+				{
+					register_write(lhs_expression);
+					return;
+				}
 				note_address_of_packed_member_if_needed(lhs_expression);
 				begin_scope();
 				std::string sv = join("spvVolStSrc_", lhs_expression);
@@ -9613,6 +9618,638 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 
 	std::unordered_set<uint32_t> directly_used_spec_consts;
 	std::unordered_set<uint32_t> inlined_into_outer_spec_const;
+	std::unordered_set<uint32_t> elide_when_inlined_spec_ops;
+	std::function<bool(const SPIRType &)> type_contains_remapped_boolean = [&](const SPIRType &t) -> bool {
+		if (backend.boolean_in_struct_remapped_type == SPIRType::Boolean || t.pointer)
+			return false;
+		if (t.basetype == SPIRType::Boolean)
+			return true;
+		if (t.basetype == SPIRType::Struct)
+		{
+			for (TypeID mt : t.member_types)
+				if (type_contains_remapped_boolean(get<SPIRType>(mt)))
+					return true;
+		}
+		return false;
+	};
+	{
+		struct VirtualSpecComposite
+		{
+			uint32_t type_id;
+			SmallVector<uint32_t> slots;
+			bool replicated;
+		};
+		std::vector<VirtualSpecComposite> vnodes;
+		std::unordered_map<uint32_t, uint32_t> vnode_of_id;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> cop_inlined_bases;
+
+		auto step_composite_type = [&](uint32_t tid, uint32_t idx) -> uint32_t {
+			const auto &t = get<SPIRType>(tid);
+			if (is_array(t) || is_matrix(t) || is_vector(t))
+				return uint32_t(t.parent_type);
+			if (t.basetype == SPIRType::Struct)
+			{
+				if (idx < t.member_type_index_redirection.size())
+					idx = t.member_type_index_redirection[idx];
+				if (idx < t.member_types.size())
+					return uint32_t(t.member_types[idx]);
+			}
+			return 0u;
+		};
+		auto push_unique = [](SmallVector<uint32_t> &vec, uint32_t val) {
+			if (val && std::find(vec.begin(), vec.end(), val) == vec.end())
+				vec.push_back(val);
+		};
+		auto load_vnode_slots = [&](uint32_t id_or_synth) -> SmallVector<uint32_t> {
+			if (id_or_synth >= ir.ids.size())
+				return vnodes[id_or_synth - uint32_t(ir.ids.size())].slots;
+			return vnodes[vnode_of_id.at(id_or_synth)].slots;
+		};
+
+		auto composite_slot_count = [&](const SPIRType &t) -> uint32_t {
+			if (t.pointer)
+				return 0u;
+			if (is_array(t))
+				return (!t.array.empty() && t.array.back()) ? to_array_size_literal(t) : 0u;
+			if (t.basetype == SPIRType::Struct)
+				return uint32_t(t.member_types.size());
+			if (is_matrix(t))
+				return t.columns;
+			if (t.vecsize > 1)
+				return t.vecsize;
+			return 0u;
+		};
+
+		for (uint32_t id_ : ir.ids_for_constant_undef_or_type)
+		{
+			const auto &id_obj = ir.ids[id_];
+			if (id_obj.get_type() == TypeConstant)
+			{
+				const auto &c = id_obj.get<SPIRConstant>();
+				const auto &t = get<SPIRType>(c.constant_type);
+				SmallVector<uint32_t> slots;
+				if (c.replicated && !c.subconstants.empty())
+				{
+					uint32_t rep_cnt = composite_slot_count(t);
+					for (uint32_t ri = 0; ri < rep_cnt; ri++)
+						slots.push_back(uint32_t(c.subconstants[0]));
+					vnode_of_id[uint32_t(c.self)] = uint32_t(vnodes.size());
+					vnodes.push_back(VirtualSpecComposite{ uint32_t(c.constant_type), std::move(slots), true });
+				}
+				else
+				{
+					if (is_array(t) || t.basetype == SPIRType::Struct)
+					{
+						for (uint32_t sid : c.subconstants)
+							slots.push_back(sid);
+					}
+					else if (is_matrix(t))
+						for (uint32_t ci = 0; ci < t.columns && ci < 4; ci++)
+							slots.push_back(uint32_t(c.m.id[ci]));
+					else if (t.vecsize > 1)
+						for (uint32_t vi = 0; vi < t.vecsize && vi < 4; vi++)
+							slots.push_back(uint32_t(c.m.c[0].id[vi]));
+					if (!slots.empty() || is_array(t) || t.basetype == SPIRType::Struct)
+					{
+						vnode_of_id[uint32_t(c.self)] = uint32_t(vnodes.size());
+						vnodes.push_back(VirtualSpecComposite{ uint32_t(c.constant_type), std::move(slots), false });
+					}
+				}
+			}
+			else if (id_obj.get_type() == TypeUndef)
+			{
+				const auto &u = id_obj.get<SPIRUndef>();
+				const auto &ut = get<SPIRType>(u.basetype);
+				if (!ut.pointer && (is_array(ut) || ut.basetype == SPIRType::Struct || is_matrix(ut) || ut.vecsize > 1))
+				{
+					uint32_t ucnt = composite_slot_count(ut);
+					SmallVector<uint32_t> slots;
+					slots.reserve(ucnt);
+					for (uint32_t ui = 0; ui < ucnt; ++ui)
+						slots.push_back(0u);
+					vnode_of_id[uint32_t(u.self)] = uint32_t(vnodes.size());
+					vnodes.push_back(VirtualSpecComposite{ uint32_t(u.basetype), std::move(slots), false });
+				}
+			}
+			else if (id_obj.get_type() == TypeConstantOp)
+			{
+				const auto &cop = id_obj.get<SPIRConstantOp>();
+				if (cop.opcode == OpCompositeInsert && cop.arguments.size() >= 3)
+				{
+					uint32_t cur_base_id = cop.arguments[1];
+					if (!vnode_of_id.count(cur_base_id))
+						continue;
+					auto &inlined_list = cop_inlined_bases[uint32_t(cop.self)];
+					push_unique(inlined_list, cur_base_id);
+					auto bit = cop_inlined_bases.find(cur_base_id);
+					if (bit != cop_inlined_bases.end())
+					{
+						for (uint32_t hb : bit->second)
+							push_unique(inlined_list, hb);
+					}
+					SmallVector<uint32_t> cur_slots = load_vnode_slots(cur_base_id);
+					uint32_t cur_type_id = uint32_t(cop.basetype);
+					uint32_t root_vidx = uint32_t(vnodes.size());
+					vnodes.push_back(VirtualSpecComposite{ 0u, {}, false });
+					vnode_of_id[uint32_t(cop.self)] = root_vidx;
+					uint32_t target_vidx = root_vidx;
+					bool valid_drill = true;
+					for (size_t idx = 2; idx + 1 < cop.arguments.size(); idx++)
+					{
+						uint32_t k = cop.arguments[idx];
+						if (k >= cur_slots.size())
+						{
+							valid_drill = false;
+							break;
+						}
+						uint32_t next_type_id = step_composite_type(cur_type_id, k);
+						if (!next_type_id)
+						{
+							valid_drill = false;
+							break;
+						}
+						uint32_t old_child = cur_slots[k];
+						SmallVector<uint32_t> child_slots;
+						if (old_child == 0)
+						{
+							uint32_t ccnt = composite_slot_count(get<SPIRType>(next_type_id));
+							child_slots.reserve(ccnt);
+							for (uint32_t ci = 0; ci < ccnt; ++ci)
+								child_slots.push_back(0u);
+						}
+						else if (old_child < ir.ids.size())
+						{
+							push_unique(inlined_list, old_child);
+							auto cbit = cop_inlined_bases.find(old_child);
+							if (cbit != cop_inlined_bases.end())
+							{
+								for (uint32_t hb : cbit->second)
+									push_unique(inlined_list, hb);
+							}
+							if (!vnode_of_id.count(old_child))
+							{
+								valid_drill = false;
+								break;
+							}
+							child_slots = load_vnode_slots(old_child);
+						}
+						else
+						{
+							child_slots = load_vnode_slots(old_child);
+						}
+						uint32_t child_vidx = uint32_t(vnodes.size());
+						vnodes.push_back(VirtualSpecComposite{ 0u, {}, false });
+						uint32_t synth_id = uint32_t(ir.ids.size()) + child_vidx;
+						cur_slots[k] = synth_id;
+						vnodes[target_vidx].type_id = cur_type_id;
+						vnodes[target_vidx].slots = std::move(cur_slots);
+						vnodes[target_vidx].replicated = false;
+						cur_slots = std::move(child_slots);
+						target_vidx = child_vidx;
+						cur_type_id = next_type_id;
+					}
+					uint32_t lk = cop.arguments.back();
+					if (valid_drill && lk < cur_slots.size())
+					{
+						cur_slots[lk] = cop.arguments[0];
+						vnodes[target_vidx].type_id = cur_type_id;
+						vnodes[target_vidx].slots = std::move(cur_slots);
+						vnodes[target_vidx].replicated = false;
+					}
+				}
+				else if (cop.opcode == OpCompositeExtract && cop.arguments.size() >= 2)
+				{
+					const auto &ct = get<SPIRType>(cop.basetype);
+					bool is_composite_res = !ct.pointer && (is_array(ct) || ct.basetype == SPIRType::Struct ||
+					                                        is_matrix(ct) || ct.vecsize > 1);
+					uint32_t cur_node = cop.arguments[0];
+					if (is_composite_res && vnode_of_id.count(cur_node))
+					{
+						SmallVector<uint32_t> traversed;
+						push_unique(traversed, cur_node);
+						auto bit = cop_inlined_bases.find(cur_node);
+						if (bit != cop_inlined_bases.end())
+						{
+							for (uint32_t hb : bit->second)
+								push_unique(traversed, hb);
+						}
+						uint32_t cur_type_id = vnodes[vnode_of_id.at(cur_node)].type_id;
+						bool ok = (cur_type_id != 0);
+						SmallVector<uint32_t> extracted_slots;
+						bool extracted_replicated = false;
+						for (size_t ai = 1; ai < cop.arguments.size() && ok; ai++)
+						{
+							uint32_t k = cop.arguments[ai];
+							cur_type_id = step_composite_type(cur_type_id, k);
+							if (!cur_type_id)
+							{
+								ok = false;
+								break;
+							}
+							if (cur_node == 0)
+							{
+								uint32_t ccnt = composite_slot_count(get<SPIRType>(cur_type_id));
+								extracted_slots.clear();
+								extracted_slots.reserve(ccnt);
+								for (uint32_t ci = 0; ci < ccnt; ++ci)
+									extracted_slots.push_back(0u);
+								extracted_replicated = false;
+								continue;
+							}
+							SmallVector<uint32_t> cur_slots = load_vnode_slots(cur_node);
+							if (k >= cur_slots.size())
+							{
+								ok = false;
+								break;
+							}
+							uint32_t next_id = cur_slots[k];
+							if (next_id == 0)
+							{
+								cur_node = 0;
+								uint32_t ccnt = composite_slot_count(get<SPIRType>(cur_type_id));
+								extracted_slots.clear();
+								extracted_slots.reserve(ccnt);
+								for (uint32_t ci = 0; ci < ccnt; ++ci)
+									extracted_slots.push_back(0u);
+								extracted_replicated = false;
+							}
+							else if (next_id >= ir.ids.size())
+							{
+								cur_node = next_id;
+								const auto &svn = vnodes[next_id - uint32_t(ir.ids.size())];
+								if (!svn.type_id)
+									ok = false;
+								extracted_slots = svn.slots;
+								extracted_replicated = svn.replicated;
+							}
+							else
+							{
+								push_unique(traversed, next_id);
+								auto nbit = cop_inlined_bases.find(next_id);
+								if (nbit != cop_inlined_bases.end())
+								{
+									for (uint32_t hb : nbit->second)
+										push_unique(traversed, hb);
+								}
+								auto nvit = vnode_of_id.find(next_id);
+								if (nvit == vnode_of_id.end() || !vnodes[nvit->second].type_id)
+								{
+									ok = false;
+									break;
+								}
+								cur_node = next_id;
+								extracted_slots = vnodes[nvit->second].slots;
+								extracted_replicated = vnodes[nvit->second].replicated;
+							}
+						}
+						if (ok)
+						{
+							cop_inlined_bases[uint32_t(cop.self)] = std::move(traversed);
+							vnode_of_id[uint32_t(cop.self)] = uint32_t(vnodes.size());
+							vnodes.push_back(VirtualSpecComposite{ uint32_t(cop.basetype), std::move(extracted_slots),
+							                                       extracted_replicated });
+						}
+					}
+				}
+				else if (cop.opcode == OpVectorShuffle && cop.arguments.size() >= 3)
+				{
+					uint32_t left_id = cop.arguments[0];
+					uint32_t right_id = cop.arguments[1];
+					if (vnode_of_id.count(left_id) || vnode_of_id.count(right_id))
+					{
+						const uint32_t left_len = expression_type(left_id).vecsize;
+						const uint32_t right_len = expression_type(right_id).vecsize;
+						SmallVector<uint32_t> left_slots =
+						    vnode_of_id.count(left_id) ? load_vnode_slots(left_id)
+						                               : SmallVector<uint32_t>(size_t(left_len));
+						SmallVector<uint32_t> right_slots =
+						    vnode_of_id.count(right_id) ? load_vnode_slots(right_id)
+						                                : SmallVector<uint32_t>(size_t(right_len));
+						SmallVector<uint32_t> shuf_slots;
+						shuf_slots.reserve(cop.arguments.size() - 2);
+						bool ok = true;
+						for (size_t i = 2; i < cop.arguments.size(); i++)
+						{
+							uint32_t idx = cop.arguments[i];
+							if (idx == 0xFFFFFFFFu)
+								shuf_slots.push_back(0u);
+							else if (idx < left_len && idx < left_slots.size())
+								shuf_slots.push_back(left_slots[idx]);
+							else if (idx >= left_len && (idx - left_len) < right_slots.size())
+								shuf_slots.push_back(right_slots[idx - left_len]);
+							else
+							{
+								ok = false;
+								break;
+							}
+						}
+						if (ok)
+						{
+							auto &inlined_list = cop_inlined_bases[uint32_t(cop.self)];
+							if (vnode_of_id.count(left_id))
+							{
+								push_unique(inlined_list, left_id);
+								auto lbit = cop_inlined_bases.find(left_id);
+								if (lbit != cop_inlined_bases.end())
+									for (uint32_t hb : lbit->second)
+										push_unique(inlined_list, hb);
+							}
+							if (vnode_of_id.count(right_id))
+							{
+								push_unique(inlined_list, right_id);
+								auto rbit = cop_inlined_bases.find(right_id);
+								if (rbit != cop_inlined_bases.end())
+									for (uint32_t hb : rbit->second)
+										push_unique(inlined_list, hb);
+							}
+							vnode_of_id[uint32_t(cop.self)] = uint32_t(vnodes.size());
+							vnodes.push_back(VirtualSpecComposite{ uint32_t(cop.basetype), std::move(shuf_slots), false });
+						}
+					}
+				}
+			}
+		}
+
+		std::unordered_set<uint64_t> expanded_spec_visited;
+		std::function<void(uint32_t, bool, bool, bool)> expand_vnode;
+		std::function<void(uint32_t, bool, bool, bool)> expand_emitted_spec_node =
+		    [&](uint32_t nid, bool inside_block_like_struct, bool inside_struct, bool from_spec_composite) {
+			if (!nid || nid >= ir.ids.size())
+				return;
+			if (const auto *sc = maybe_get<SPIRConstant>(nid))
+			{
+				if (sc->specialization)
+					from_spec_composite = true;
+			}
+			uint64_t visit_key = (uint64_t(nid) << 3) |
+			                     uint64_t(inside_block_like_struct ? 1 : 0) |
+			                     uint64_t(inside_struct ? 2 : 0) |
+			                     uint64_t(from_spec_composite ? 4 : 0);
+			if (!expanded_spec_visited.insert(visit_key).second)
+				return;
+			if (auto *cop = maybe_get<SPIRConstantOp>(nid))
+			{
+				if (cop->opcode == OpCompositeInsert)
+				{
+					bool mark_elide = from_spec_composite || inside_block_like_struct ||
+					                  has_extended_decoration(cop->basetype, SPIRVCrossDecorationBufferBlockRepacked) ||
+					                  type_contains_remapped_boolean(get<SPIRType>(cop->basetype));
+					auto bit = cop_inlined_bases.find(nid);
+					if (bit != cop_inlined_bases.end())
+					{
+						for (uint32_t bid : bit->second)
+						{
+							inlined_into_outer_spec_const.insert(bid);
+							if (mark_elide)
+								elide_when_inlined_spec_ops.insert(bid);
+						}
+					}
+					auto vit = vnode_of_id.find(nid);
+					if (vit != vnode_of_id.end() && vnodes[vit->second].type_id != 0)
+					{
+						expand_vnode(vit->second, inside_block_like_struct, inside_struct, from_spec_composite);
+					}
+					else
+					{
+						for (uint32_t arg : cop->arguments)
+						{
+							if (arg < ir.ids.size() &&
+							    (ir.ids[arg].get_type() == TypeConstant || ir.ids[arg].get_type() == TypeConstantOp ||
+							     ir.ids[arg].get_type() == TypeUndef))
+								directly_used_spec_consts.insert(arg);
+						}
+					}
+				}
+				else
+				{
+					for (uint32_t arg : cop->arguments)
+					{
+						if (arg < ir.ids.size() &&
+						    (ir.ids[arg].get_type() == TypeConstant || ir.ids[arg].get_type() == TypeConstantOp ||
+						     ir.ids[arg].get_type() == TypeUndef))
+							directly_used_spec_consts.insert(arg);
+					}
+				}
+			}
+			else
+			{
+				auto vit = vnode_of_id.find(nid);
+				if (vit != vnode_of_id.end())
+					expand_vnode(vit->second, inside_block_like_struct, inside_struct, from_spec_composite);
+			}
+		};
+
+		expand_vnode = [&](uint32_t vidx, bool in_blk, bool in_struct, bool from_spec_composite) {
+			const auto &vn = vnodes[vidx];
+			if (!vn.type_id)
+				return;
+			const auto &vt = get<SPIRType>(vn.type_id);
+			const bool parent_inlines_cop =
+			    is_array(vt) || (vt.basetype == SPIRType::Struct && (!vn.replicated || backend.use_initializer_list));
+			const bool child_in_struct = in_struct || (!is_array(vt) && vt.basetype == SPIRType::Struct);
+			const bool vt_repacked = has_extended_decoration(vt.self, SPIRVCrossDecorationBufferBlockRepacked);
+			for (size_t si = 0; si < vn.slots.size(); si++)
+			{
+				uint32_t elem = vn.slots[si];
+				if (!elem)
+					continue;
+				bool child_in_blk =
+				    in_blk || (!is_array(vt) && vt.basetype == SPIRType::Struct &&
+				               has_member_decoration(vt.self, uint32_t(si), DecorationOffset));
+				if (elem >= ir.ids.size())
+				{
+					expand_vnode(elem - uint32_t(ir.ids.size()), child_in_blk, child_in_struct, from_spec_composite);
+				}
+				else if (auto *op = maybe_get<SPIRConstantOp>(elem))
+				{
+					const auto &op_t = get<SPIRType>(op->basetype);
+					bool inline_cop = parent_inlines_cop &&
+					                  (backend.can_declare_arrays_inline || op->opcode == OpCompositeInsert ||
+					                   is_array(op_t) || op_t.basetype == SPIRType::Struct);
+					if (inline_cop)
+					{
+						inlined_into_outer_spec_const.insert(elem);
+						if (from_spec_composite || child_in_blk || vt_repacked ||
+						    op->opcode == OpCompositeExtract || type_contains_remapped_boolean(op_t))
+							elide_when_inlined_spec_ops.insert(elem);
+						expand_emitted_spec_node(elem, child_in_blk, child_in_struct, from_spec_composite);
+					}
+					else
+					{
+						directly_used_spec_consts.insert(elem);
+					}
+				}
+				else if (auto *subc = maybe_get<SPIRConstant>(elem))
+				{
+					if (!is_array(vt) && vt.basetype != SPIRType::Struct)
+					{
+						if (subc->specialization)
+							directly_used_spec_consts.insert(elem);
+					}
+					else
+					{
+						const auto &subc_t = get<SPIRType>(subc->constant_type);
+						bool elem_is_remapped_bool_array =
+						    child_in_struct && backend.boolean_in_struct_remapped_type != SPIRType::Boolean &&
+						    is_array(subc_t) && !subc_t.pointer && subc_t.basetype == SPIRType::Boolean;
+						bool subc_native = type_is_non_assignable_array(subc_t) ||
+						                   (is_array(subc_t) && !backend.array_is_value_type_in_buffer_blocks &&
+						                    child_in_blk) ||
+						                   elem_is_remapped_bool_array;
+						if (subc->specialization && !expression_is_forwarded(elem) && !subc_native)
+						{
+							directly_used_spec_consts.insert(elem);
+						}
+						else
+						{
+							if (subc->specialization)
+								inlined_into_outer_spec_const.insert(elem);
+							expand_emitted_spec_node(elem, child_in_blk, child_in_struct, from_spec_composite);
+						}
+					}
+				}
+				else if (maybe_get<SPIRUndef>(elem) != nullptr)
+				{
+					directly_used_spec_consts.insert(elem);
+				}
+			}
+		};
+
+		ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &t) {
+			for (size_t i = 0; i < t.array.size() && i < t.array_size_literal.size(); i++)
+				if (!t.array_size_literal[i] && t.array[i])
+					directly_used_spec_consts.insert(t.array[i]);
+		});
+		if (workgroup_size_id)
+			expand_emitted_spec_node(workgroup_size_id, false, false, false);
+		if (false)
+		{
+			const auto &ex = get_entry_point();
+			for (uint32_t wid : { ex.workgroup_size.id_x, ex.workgroup_size.id_y, ex.workgroup_size.id_z })
+				if (wid)
+					directly_used_spec_consts.insert(wid);
+		}
+
+		auto mark_const_or_cop = [&](uint32_t oid) {
+			if (oid && oid < ir.ids.size() &&
+			    (ir.ids[oid].get_type() == TypeConstant || ir.ids[oid].get_type() == TypeConstantOp ||
+			     ir.ids[oid].get_type() == TypeUndef))
+				directly_used_spec_consts.insert(oid);
+		};
+		auto scan_var_initializer = [&](uint32_t vid) {
+			const auto *v = maybe_get<SPIRVariable>(vid);
+			if (!v)
+				return;
+			if (v->static_expression && (v->loop_variable || variable_is_lut(*v)))
+				mark_const_or_cop(v->static_expression);
+			if (!v->initializer)
+				return;
+			const auto &vdata_t = get_variable_data_type(*v);
+			auto ik = ir.ids[v->initializer].get_type();
+			if (ik == TypeUndef)
+			{
+				directly_used_spec_consts.insert(v->initializer);
+			}
+			else if (ik == TypeConstant)
+			{
+				const auto &ic = get<SPIRConstant>(v->initializer);
+				if (!ic.specialization)
+				{
+					if (!vdata_t.array.empty() || vdata_t.basetype == SPIRType::Struct)
+						expand_emitted_spec_node(v->initializer, false, false, false);
+				}
+				else if (type_is_non_assignable_array(vdata_t))
+				{
+					inlined_into_outer_spec_const.insert(v->initializer);
+					expand_emitted_spec_node(v->initializer, false, false, false);
+				}
+				else
+				{
+					directly_used_spec_consts.insert(v->initializer);
+				}
+			}
+			else if (ik == TypeConstantOp)
+			{
+				if (type_is_non_assignable_array(vdata_t))
+				{
+					inlined_into_outer_spec_const.insert(v->initializer);
+					expand_emitted_spec_node(v->initializer, false, false, false);
+				}
+				else
+				{
+					directly_used_spec_consts.insert(v->initializer);
+				}
+			}
+		};
+
+		for (uint32_t gid : global_variables)
+			scan_var_initializer(gid);
+		if (ir.default_entry_point != 0)
+		{
+			for (uint32_t iface_id : get_entry_point().interface_variables)
+				scan_var_initializer(iface_id);
+		}
+		const auto reachable_funcs = collect_reachable_functions();
+		for (uint32_t fid : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fid);
+			for (uint32_t lid : fn.local_variables)
+				scan_var_initializer(lid);
+			for (uint32_t bid : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const auto &phi : blk.phi_variables)
+				{
+					mark_const_or_cop(phi.local_variable);
+					mark_const_or_cop(phi.function_variable);
+				}
+				mark_const_or_cop(blk.condition);
+				mark_const_or_cop(blk.return_value);
+				if (blk.terminator == SPIRBlock::EmitMeshTasks)
+				{
+					for (uint32_t gi = 0; gi < 3; gi++)
+						mark_const_or_cop(blk.mesh.groups[gi]);
+					mark_const_or_cop(blk.mesh.payload);
+				}
+				for (const auto &inst : blk.ops)
+				{
+					uint32_t rt = 0, rid = 0;
+					const uint32_t *ops = stream(inst);
+					bool has_res = instruction_to_result_type(rt, rid, static_cast<Op>(inst.op), ops, inst.length);
+					const uint32_t arg_start = has_res ? 2u : 0u;
+					for (uint32_t a = arg_start; a < inst.length; a++)
+						mark_const_or_cop(ops[a]);
+				}
+			}
+		}
+
+		for (size_t rev = ir.ids_for_constant_undef_or_type.size(); rev > 0; rev--)
+		{
+			const auto &id_obj = ir.ids[ir.ids_for_constant_undef_or_type[rev - 1]];
+			if (id_obj.get_type() == TypeConstantOp)
+			{
+				const auto &cop = id_obj.get<SPIRConstantOp>();
+				const auto &ct = get<SPIRType>(cop.basetype);
+				bool elide = ((is_array(ct) && type_is_non_assignable_array(ct)) ||
+				              ((type_contains_remapped_boolean(ct) ||
+				                elide_when_inlined_spec_ops.count(cop.self) != 0) &&
+				               inlined_into_outer_spec_const.count(cop.self) != 0)) &&
+				             directly_used_spec_consts.count(cop.self) == 0;
+				if (!elide)
+					expand_emitted_spec_node(cop.self, false, false, false);
+			}
+			else if (id_obj.get_type() == TypeConstant)
+			{
+				const auto &c = id_obj.get<SPIRConstant>();
+				if (!c.specialization || c.self == workgroup_size_id || has_decoration(c.self, DecorationSpecId))
+					continue;
+				bool elide = inlined_into_outer_spec_const.count(c.self) != 0 &&
+				             directly_used_spec_consts.count(c.self) == 0;
+				if (!elide)
+					expand_emitted_spec_node(c.self, false, false, false);
+			}
+		}
+	}
 	for (auto &id_ : ir.ids_for_constant_undef_or_type)
 	{
 		auto &id = ir.ids[id_];
@@ -9705,15 +10342,19 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 		else if (id.get_type() == TypeConstantOp)
 		{
 			auto &c = id.get<SPIRConstantOp>();
-			auto &type = get<SPIRType>(c.basetype);
-			add_resource_name(c.self);
-			auto name = to_name(c.self);
+			uint32_t cop_self = c.self;
+			TypeID cop_basetype = c.basetype;
+			add_resource_name(cop_self);
+			auto name = to_name(cop_self);
 			string expr = constant_op_expression(c);
+			const auto &type = get<SPIRType>(cop_basetype);
 			if (!(((is_array(type) && type_is_non_assignable_array(type)) ||
-			       inlined_into_outer_spec_const.count(c.self) != 0) &&
-			      directly_used_spec_consts.count(c.self) == 0))
+			       ((type_contains_remapped_boolean(type) ||
+			         elide_when_inlined_spec_ops.count(cop_self) != 0) &&
+			        inlined_into_outer_spec_const.count(cop_self) != 0)) &&
+			      directly_used_spec_consts.count(cop_self) == 0))
 			{
-				statement(inject_top_level_storage_qualifier(variable_decl(type, name, c.self), "constant"),
+				statement(inject_top_level_storage_qualifier(variable_decl(type, name, cop_self), "constant"),
 				          " = ", expr, ";");
 				emitted = true;
 			}
@@ -9792,7 +10433,10 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 
 			// Undefined global memory is not allowed in MSL.
 			// Declare constant and init to zeros. Use {}, as global constructors can break Metal.
-			statement((type_is_non_assignable_array(type) ? "[[maybe_unused]] " : ""),
+			bool undef_maybe_unused = type_is_non_assignable_array(type) ||
+			                          (inlined_into_outer_spec_const.count(undef.self) != 0 &&
+			                           directly_used_spec_consts.count(undef.self) == 0);
+			statement((undef_maybe_unused ? "[[maybe_unused]] " : ""),
 			          inject_top_level_storage_qualifier(variable_decl(type, to_name(undef.self), undef.self), "constant"),
 			          " = {};");
 			emitted = true;
@@ -28479,12 +29123,21 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 		return false;
 
 	auto format_const_leaf = [&](uint32_t eid, const SPIRType &parent_t, uint32_t sorted_idx, bool inside_block) -> std::string {
+		const bool remap_bool_in_struct = (backend.boolean_in_struct_remapped_type != SPIRType::Boolean);
 		if (const auto *op = maybe_get<SPIRConstantOp>(eid))
 		{
 			const auto &op_type = get<SPIRType>(op->basetype);
 			bool inline_cop = backend.can_declare_arrays_inline || op->opcode == OpCompositeInsert ||
 			                  is_array(op_type) || op_type.basetype == SPIRType::Struct;
-			return inline_cop ? constant_op_expression(*op, inside_block, true) : to_name(eid);
+			std::string op_expr = inline_cop ? constant_op_expression(*op, inside_block, true) : to_name(eid);
+			if (remap_bool_in_struct && !op_type.pointer && !is_array(op_type) &&
+			    op_type.basetype == SPIRType::Boolean && op->opcode != OpCompositeInsert)
+			{
+				SPIRType remapped_op_t = op_type;
+				remapped_op_t.basetype = backend.boolean_in_struct_remapped_type;
+				op_expr = join(type_to_glsl(remapped_op_t), "(", op_expr, ")");
+			}
+			return op_expr;
 		}
 		if (maybe_get<SPIRUndef>(eid) != nullptr)
 			return to_name(eid);
@@ -28493,9 +29146,22 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 		bool elem_is_offset_struct_array =
 		    is_array(subc_type) && !backend.array_is_value_type_in_buffer_blocks &&
 		    (inside_block || has_member_decoration(parent_t.self, sorted_idx, DecorationOffset));
-		bool subc_is_native_c_array = type_is_non_assignable_array(subc_type) || elem_is_offset_struct_array;
+		bool elem_is_remapped_bool_array =
+		    remap_bool_in_struct && is_array(subc_type) && !subc_type.pointer &&
+		    subc_type.basetype == SPIRType::Boolean;
+		bool subc_is_native_c_array =
+		    type_is_non_assignable_array(subc_type) || elem_is_offset_struct_array || elem_is_remapped_bool_array;
 		if (subc.specialization && !expression_is_forwarded(eid) && !subc_is_native_c_array)
-			return to_name(eid);
+		{
+			std::string sub_expr = to_name(eid);
+			if (remap_bool_in_struct && !subc_type.pointer && subc_type.basetype == SPIRType::Boolean)
+			{
+				SPIRType remapped_sub_t = subc_type;
+				remapped_sub_t.basetype = backend.boolean_in_struct_remapped_type;
+				sub_expr = join(type_to_glsl(remapped_sub_t), "(", sub_expr, ")");
+			}
+			return sub_expr;
+		}
 		return constant_expression(subc, inside_block, true);
 	};
 
@@ -28522,8 +29188,10 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 				if (cid != 0)
 					val = is_constant_expr ? fmt_const(cid, parent_t, sorted_idx, uses_off)
 					                       : comp.to_enclosed_expression(cid);
-				else if (!is_constant_expr && root_id != 0 &&
-				         (comp.maybe_get<SPIRExpression>(root_id) || comp.maybe_get<SPIRVariable>(root_id)))
+				else if (((!is_constant_expr && root_id != 0 &&
+				           (comp.maybe_get<SPIRExpression>(root_id) || comp.maybe_get<SPIRVariable>(root_id))) ||
+				          (is_constant_expr && root_id != 0 &&
+				           (comp.maybe_get<SPIRConstant>(root_id) || comp.maybe_get<SPIRConstantOp>(root_id)))))
 					val = comp.access_chain_internal(root_id, idx_chain.data(), uint32_t(idx_chain.size()),
 					                                 ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_FORCE_COMPOSITE_BIT,
 					                                 nullptr, nullptr);
@@ -28538,7 +29206,24 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 				return join("spvPaddedArrayElement<", leaf_decl, ", ", pad_stride, ">{ ", val, " }");
 			}
 
+			SPIRConstant tmp_cop_const(0);
 			const SPIRConstant *cc = (cid != 0) ? comp.maybe_get<SPIRConstant>(cid) : nullptr;
+			const SPIRConstantOp *cop_extract = nullptr;
+			if (!cc && cid != 0 && is_constant_expr)
+			{
+				if (const auto *cop = comp.maybe_get<SPIRConstantOp>(cid))
+				{
+					if (cop->opcode == OpCompositeInsert)
+					{
+						if (comp.resolve_constant_op_composite_insert(*cop, tmp_cop_const))
+							cc = &tmp_cop_const;
+					}
+					else if (cop->opcode == OpCompositeExtract && !cop->arguments.empty())
+					{
+						cop_extract = cop;
+					}
+				}
+			}
 			if (cc && cc->subconstants.empty() && !cc->replicated)
 				return "{}";
 
@@ -28548,15 +29233,35 @@ bool CompilerMSL::try_build_repacked_struct_composite_expression(const SPIRType 
 			std::string sub_dyn_base;
 			if (!cc)
 			{
-				if (cid != 0)
+				if (cop_extract)
+					sub_dyn_base = comp.access_chain_internal(
+					    cop_extract->arguments[0], &cop_extract->arguments[1],
+					    uint32_t(cop_extract->arguments.size() - 1),
+					    ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_FORCE_COMPOSITE_BIT, nullptr, nullptr);
+				else if (cid != 0)
 					sub_dyn_base = is_constant_expr ? fmt_const(cid, parent_t, sorted_idx, uses_off)
 					                                : comp.to_enclosed_expression(cid);
 				else
 					sub_dyn_base = dyn_expr;
 			}
-			uint32_t next_root = (cid != 0 && !cc) ? cid : root_id;
+			uint32_t next_root = root_id;
 			SmallVector<uint32_t, 4> local_chain;
-			SmallVector<uint32_t, 4> &active_chain = (cid != 0 && !cc) ? local_chain : idx_chain;
+			bool use_local_chain = false;
+			if (cid != 0 && !cc)
+			{
+				use_local_chain = true;
+				if (cop_extract)
+				{
+					next_root = cop_extract->arguments[0];
+					for (size_t ai = 1; ai < cop_extract->arguments.size(); ai++)
+						local_chain.push_back(cop_extract->arguments[ai]);
+				}
+				else
+				{
+					next_root = cid;
+				}
+			}
+			SmallVector<uint32_t, 4> &active_chain = use_local_chain ? local_chain : idx_chain;
 			for (uint32_t k = 0; k < count_d; k++)
 			{
 				if (cc && !cc->subconstants.empty())

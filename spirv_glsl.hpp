@@ -868,7 +868,9 @@ protected:
 			bool register_expression_read = true);
 	std::string to_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_composite_constructor_expression(const SPIRType &parent_type, uint32_t id, bool block_like_type);
+	void emit_composite_construct(uint32_t result_type, uint32_t id, const uint32_t *elems, uint32_t length);
 	bool request_complex_continue_if_needed();
+	bool resolve_constant_op_composite_insert(const SPIRConstantOp &cop, SPIRConstant &out_const);
 	virtual bool try_build_repacked_struct_composite_expression(const SPIRType &type, const uint32_t *elems,
 	                                                            uint32_t length, bool is_constant_expr,
 	                                                            bool is_replicated, std::string &out_inner_expr);
@@ -1191,6 +1193,7 @@ private:
 	void set_composite_constant(ConstantID const_id, TypeID type_id, const SmallVector<ConstantID> &initializers);
 	TypeID get_composite_member_type(TypeID type_id, uint32_t member_idx);
 	std::unordered_map<uint32_t, SmallVector<ConstantID>> const_composite_insert_ids;
+	std::unordered_set<uint32_t> synthetic_composite_constants;
 };
 } // namespace SPIRV_CROSS_NAMESPACE
 
