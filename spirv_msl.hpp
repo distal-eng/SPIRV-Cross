@@ -1894,6 +1894,323 @@ protected:
 
 	std::unordered_set<uint32_t> swizzle_pointer_temporaries;
 	std::unordered_set<std::string> swizzle_pointer_names;
+
+	// Reachable image write/alias analysis and intra-BB spvImageFence coalescing.
+	struct FencedImageKey
+	{
+		uint32_t var_id = 0;
+		bool has_sb = false;
+		SetBindingPair sb = {};
+		std::vector<uint64_t> const_indices;
+
+		bool operator==(const FencedImageKey &other) const
+		{
+			return var_id == other.var_id && has_sb == other.has_sb &&
+			       (!has_sb || sb == other.sb) && const_indices == other.const_indices;
+		}
+	};
+	struct FencedImageKeyHasher
+	{
+		size_t operator()(const FencedImageKey &k) const
+		{
+			size_t h = std::hash<uint32_t>{}(k.var_id);
+			if (k.has_sb)
+			{
+				h ^= std::hash<uint32_t>{}(k.sb.desc_set) + 0x9e3779b9 + (h << 6) + (h >> 2);
+				h ^= std::hash<uint32_t>{}(k.sb.binding) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			}
+			for (uint64_t idx : k.const_indices)
+				h ^= std::hash<uint64_t>{}(idx) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			return h;
+		}
+	};
+	struct ImageConstStep
+	{
+		uint32_t src_id = 0;
+		std::vector<uint64_t> const_indices;
+		ImageConstStep() = default;
+		ImageConstStep(uint32_t s, std::vector<uint64_t> idxs)
+		    : src_id(s), const_indices(std::move(idxs))
+		{
+		}
+	};
+	struct ImageDynStep
+	{
+		uint32_t src_id = 0;
+		SmallVector<uint32_t, 4> index_ssa_ids;
+		ImageDynStep() = default;
+		ImageDynStep(uint32_t s, SmallVector<uint32_t, 4> idxs)
+		    : src_id(s), index_ssa_ids(std::move(idxs))
+		{
+		}
+	};
+	enum ImageHazardBits : uint8_t
+	{
+		kImgHazClean = 0x00,
+		kImgHazFenceBeforeReadT = 0x01,
+		kImgHazFenceBeforeWriteT = 0x02,
+		kImgHazFenceBeforeReadD = 0x04,
+		kImgHazFenceBeforeWriteD = 0x08,
+		kImgHazDevFenceBeforeReadT = 0x10,
+		kImgHazDevFenceBeforeWriteT = 0x20,
+		kImgHazAllBits = 0x3F
+	};
+	struct ImageHazardVec
+	{
+		// 8 packed slots per uint64_t (8 bits/slot, bits [5:0] carry ImageHazardBits).
+		SmallVector<uint64_t, 4> words;
+
+		void reset_slots(uint32_t num_slots)
+		{
+			uint32_t nw = (num_slots + 7u) >> 3u;
+			words.clear();
+			words.resize(nw);
+			for (uint32_t i = 0; i < nw; ++i)
+				words[i] = 0ull;
+		}
+		void clear() { words.clear(); }
+		bool empty() const { return words.empty(); }
+		uint8_t get(uint32_t slot) const
+		{
+			uint32_t wi = slot >> 3u;
+			if (wi >= words.size())
+				return 0u;
+			return static_cast<uint8_t>((words[wi] >> ((slot & 7u) * 8u)) & 0x3Fu);
+		}
+		void or_slot(uint32_t slot, uint8_t bits)
+		{
+			uint32_t wi = slot >> 3u;
+			if (wi >= words.size())
+				return;
+			words[wi] |= (uint64_t(bits & 0x3Fu) << ((slot & 7u) * 8u));
+		}
+		void clear_slot_mask(uint32_t slot, uint8_t clear_bits)
+		{
+			uint32_t wi = slot >> 3u;
+			if (wi >= words.size())
+				return;
+			words[wi] &= ~(uint64_t(clear_bits & 0x3Fu) << ((slot & 7u) * 8u));
+		}
+		void clear_all_slots_mask(uint8_t clear_bits)
+		{
+			uint64_t m64 = uint64_t(clear_bits & 0x3Fu) * 0x0101010101010101ull;
+			for (auto &w : words)
+				w &= ~m64;
+		}
+		bool join_from(const ImageHazardVec &other)
+		{
+			bool changed = false;
+			size_t n = words.size() < other.words.size() ? words.size() : other.words.size();
+			for (size_t i = 0; i < n; ++i)
+			{
+				uint64_t next = words[i] | other.words[i];
+				if (next != words[i])
+				{
+					words[i] = next;
+					changed = true;
+				}
+			}
+			return changed;
+		}
+		bool intersect_from(const ImageHazardVec &other)
+		{
+			bool changed = false;
+			size_t n = words.size() < other.words.size() ? words.size() : other.words.size();
+			for (size_t i = 0; i < n; ++i)
+			{
+				uint64_t next = words[i] & other.words[i];
+				if (next != words[i])
+				{
+					words[i] = next;
+					changed = true;
+				}
+			}
+			return changed;
+		}
+		void apply_kill_gen(const ImageHazardVec &kill, const ImageHazardVec &gen)
+		{
+			size_t n = words.size();
+			for (size_t i = 0; i < n; ++i)
+			{
+				uint64_t kw = i < kill.words.size() ? kill.words[i] : 0ull;
+				uint64_t gw = i < gen.words.size() ? gen.words[i] : 0ull;
+				words[i] = (words[i] & ~kw) | gw;
+			}
+		}
+	};
+	struct ImageHazardSlot
+	{
+		enum class SlotKind : uint8_t
+		{
+			Unresolved = 0,
+			ScalarVar,
+			ArrayWildcard,
+			ArrayConstElem,
+			FuncParam
+		};
+		SlotKind kind = SlotKind::Unresolved;
+		uint32_t var_id = 0;
+		uint32_t func_id = 0;
+		uint32_t param_index = 0;
+		SmallVector<uint64_t, 4> const_indices;
+		SetBindingPair sb = {};
+		bool has_sb = false;
+		bool is_aliased = false;
+		bool is_restrict = false;
+		bool is_rt_writable_storage = false;
+		bool rt_format_atomic_capable = false;
+		bool is_must_slot = false;
+		bool has_unresolved_prov = false;
+		bool has_concrete_key = false;
+		uint32_t concrete_var_id = 0;
+		uint32_t concrete_global_slot = ~0u;
+		SmallVector<uint64_t, 4> concrete_indices;
+	};
+	struct FuncImageHazardSummary
+	{
+		ImageHazardVec must_kill;
+		ImageHazardVec may_gen;
+		bool has_any_return = false;
+		bool is_recursive = false;
+	};
+	struct DynamicSSAFenceKey
+	{
+		uint32_t var_id = 0;
+		SmallVector<uint32_t, 4> index_ssa_ids;
+
+		bool operator==(const DynamicSSAFenceKey &other) const
+		{
+			if (var_id != other.var_id || index_ssa_ids.size() != other.index_ssa_ids.size())
+				return false;
+			for (size_t i = 0; i < index_ssa_ids.size(); ++i)
+				if (index_ssa_ids[i] != other.index_ssa_ids[i])
+					return false;
+			return true;
+		}
+	};
+	struct DynamicSSAFenceKeyHasher
+	{
+		size_t operator()(const DynamicSSAFenceKey &k) const
+		{
+			size_t h = std::hash<uint32_t>{}(k.var_id);
+			for (uint32_t idx : k.index_ssa_ids)
+				h ^= std::hash<uint32_t>{}(idx) + 0x9e3779b9 + (h << 6) + (h >> 2);
+			return h;
+		}
+	};
+
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> image_provenance_defs;
+	std::unordered_map<uint32_t, ImageConstStep> image_const_steps;
+	std::unordered_map<uint32_t, ImageDynStep> image_dyn_steps;
+	std::unordered_map<uint32_t, uint32_t> texel_ptr_to_image;
+	std::unordered_map<uint32_t, uint32_t> image_copy_object_src;
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> image_local_global_defs;
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> image_local_param_deps;
+	std::unordered_set<uint32_t> image_expr_has_unresolved;
+	std::unordered_set<uint32_t> written_image_vars;
+	std::unordered_set<SetBindingPair, InternalHasher> written_image_bindings;
+	std::unordered_set<uint32_t> atomic_written_image_vars;
+	std::unordered_set<SetBindingPair, InternalHasher> atomic_written_image_bindings;
+	std::unordered_set<uint32_t> atomic_read_image_vars;
+	std::unordered_set<SetBindingPair, InternalHasher> atomic_read_image_bindings;
+	SmallVector<uint32_t, 8> image_var_ids;
+	SmallVector<uint32_t, 8> pending_image_dependee_vars;
+	struct FuncImageWriteSummary
+	{
+		SmallVector<uint32_t, 8> written_vars;
+		SmallVector<SetBindingPair, 4> written_bindings;
+		SmallVector<uint32_t, 4> written_param_indices;
+		bool write_has_aliased = false;
+		bool write_has_non_restrict = false;
+		bool writes_unresolved = false;
+	};
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 8>> func_read_image_vars;
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> func_read_image_param_indices;
+	std::unordered_map<uint32_t, FuncImageWriteSummary> func_image_write_summaries;
+	// Input SPIR-V DecorationNonWritable image variables captured once before fixup_image_load_store_access()
+	// speculatively adds NonWritable under enable_storage_image_qualifier_deduction = true.
+	std::unordered_set<uint32_t> spirv_orig_nonwritable_image_vars;
+	bool spirv_orig_nonwritable_captured = false;
+	std::vector<ImageHazardSlot> image_hazard_slots;
+	std::vector<SmallVector<uint32_t, 8>> slot_may_alias_ReadWrite;
+	std::vector<SmallVector<uint32_t, 8>> slot_may_alias_WAW;
+	std::unordered_map<uint32_t, uint32_t> image_scalar_var_slots;
+	std::unordered_map<uint32_t, uint32_t> image_array_wildcard_slots;
+	std::unordered_map<FencedImageKey, uint32_t, FencedImageKeyHasher> image_array_const_slots;
+	std::unordered_map<uint64_t, uint32_t> image_func_param_slots;
+	std::unordered_map<uint32_t, FuncImageHazardSummary> func_image_hazard_summaries;
+	std::unordered_map<uint32_t, ImageHazardVec> block_entry_image_hazards;
+	ImageHazardVec image_hazard_all_dirty_mask;
+	ImageHazardVec image_hazard_barrier_dirty_mask;
+	ImageHazardVec image_hazard_rt_dirty_mask;
+	ImageHazardVec current_image_hazard_state;
+	std::unordered_set<DynamicSSAFenceKey, DynamicSSAFenceKeyHasher> bb_fenced_ssa_clean;
+	std::unordered_set<DynamicSSAFenceKey, DynamicSSAFenceKeyHasher> bb_fenced_ssa_atomic_clean;
+	bool fold_next_rt_image_fence = false;
+	bool any_image_written_reachable = false;
+	bool any_unresolved_image_write = false;
+	bool any_aliased_image_written = false;
+	bool any_non_restrict_image_written = false;
+	bool any_atomic_image_written = false;
+	bool any_unresolved_atomic_image_write = false;
+	bool any_aliased_atomic_image_written = false;
+	bool any_non_restrict_atomic_image_written = false;
+	bool any_atomic_image_read_reachable = false;
+	bool any_unresolved_atomic_image_read = false;
+	bool any_aliased_atomic_image_read = false;
+	bool any_non_restrict_atomic_image_read = false;
+
+	void analyze_image_write_and_alias_usage();
+	uint32_t canonical_image_var_id(uint32_t var_id) const;
+	uint32_t unwrap_combined_image_id(uint32_t expr_id) const;
+	uint32_t unwrap_texel_ptr_image_id(uint32_t expr_id) const;
+	uint32_t unwrap_copy_object_id(uint32_t expr_id) const;
+	bool is_image_var_aliased(uint32_t var_id) const;
+	bool is_image_var_restrict(uint32_t var_id) const;
+	bool try_get_image_set_binding(uint32_t var_id, SetBindingPair &out) const;
+	bool type_has_image(const SPIRType &type, uint32_t depth = 0) const;
+	bool try_resolve_constant_image_key(uint32_t img_id, FencedImageKey &out_key) const;
+	bool try_resolve_dynamic_ssa_key(uint32_t img_id, DynamicSSAFenceKey &out_key) const;
+	bool barrier_omits_image_memory(uint32_t id_mem_sem) const;
+	void resolve_image_expr_slots(uint32_t func_id, uint32_t expr_id, SmallVector<uint32_t, 4> &out_slots) const;
+	void remap_callee_hazard_summary(uint32_t caller_func_id, uint32_t callee_id,
+	                                 const uint32_t *call_args, uint32_t num_args,
+	                                 ImageHazardVec &out_kill, ImageHazardVec &out_gen) const;
+	void invalidate_bb_ssa_fences_for_slots(const SmallVector<uint32_t, 4> &target_slots,
+	                                        bool clear_read_clean, bool clear_atomic_clean);
+	void invalidate_bb_ssa_fences_for_mask(const ImageHazardVec &gen_mask);
+	bool can_emit_image_fence(uint32_t img_id);
+	bool is_image_read_only(uint32_t img_id);
+	bool slot_is_read_only(uint32_t slot_idx) const;
+	bool slot_may_have_atomic_write(uint32_t slot_idx) const;
+	bool slot_may_have_atomic_access(uint32_t slot_idx) const;
+	void query_emit_image_read_t_fence(uint32_t img_id, bool &need_fence, bool &need_dev_fence,
+	                                   SmallVector<uint32_t, 4> &out_slots,
+	                                   DynamicSSAFenceKey &out_dyn_key, bool &out_has_dyn_key) const;
+	void apply_emit_image_read_t(const SmallVector<uint32_t, 4> &target_slots,
+	                             const DynamicSSAFenceKey &dyn_key, bool has_dyn_key,
+	                             bool did_fence, bool did_dev_fence);
+	void query_emit_image_write_t_fence(uint32_t img_id, bool &need_fence, bool &need_dev_fence,
+	                                    SmallVector<uint32_t, 4> &out_slots) const;
+	void apply_emit_image_write_t(const SmallVector<uint32_t, 4> &target_slots,
+	                              bool is_predicated, bool did_fence, bool did_dev_fence);
+	void query_emit_image_atomic_fence(uint32_t obj, bool is_atomic_load, bool &need_fence,
+	                                   SmallVector<uint32_t, 4> &out_slots,
+	                                   DynamicSSAFenceKey &out_dyn_key, bool &out_has_dyn_key) const;
+	void apply_emit_image_atomic(const SmallVector<uint32_t, 4> &target_slots,
+	                             const DynamicSSAFenceKey &dyn_key, bool has_dyn_key,
+	                             bool is_atomic_load, bool is_predicated, bool did_fence);
+	void apply_emit_image_barrier(uint32_t id_mem_sem);
+	void apply_emit_rt_cross_stage_dirty();
+	void apply_emit_image_func_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args);
+	void add_image_dependee(uint32_t raw_vid, uint32_t expr_id, SmallVector<uint32_t, 8> &seen_vids);
+	void flush_image_dependees_for_vars(const SmallVector<uint32_t, 8> &target_vars,
+	                                    const SmallVector<SetBindingPair, 4> &target_bindings,
+	                                    bool resolved_backing,
+	                                    bool write_has_aliased,
+	                                    bool write_has_non_restrict);
+	void flush_image_dependees_for_expr(uint32_t img_id);
+	void flush_image_dependees_for_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args);
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;

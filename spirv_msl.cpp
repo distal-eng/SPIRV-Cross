@@ -1969,6 +1969,22 @@ string CompilerMSL::compile()
 		backend.demote_literal = "discard_fragment()";
 	}
 
+	// Snapshot input SPIR-V DecorationNonWritable image variables once before fixup_image_load_store_access()
+	// speculatively adds NonWritable under enable_storage_image_qualifier_deduction = true.
+	if (!spirv_orig_nonwritable_captured)
+	{
+		spirv_orig_nonwritable_image_vars.clear();
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t self, const SPIRVariable &var) {
+			if (var.storage != StorageClassFunction && has_decoration(self, DecorationNonWritable))
+			{
+				if (const auto *vt = maybe_get<SPIRType>(var.basetype))
+					if (type_has_image(*vt))
+						spirv_orig_nonwritable_image_vars.insert(self);
+			}
+		});
+		spirv_orig_nonwritable_captured = true;
+	}
+
 	fixup_image_load_store_access();
 
 	set_enabled_interface_variables(get_active_interface_variables());
@@ -2044,6 +2060,9 @@ string CompilerMSL::compile()
 
 	// Analyze Sound Def-Before-Use for StorageClassFunction arrays after variable localization.
 	analyze_def_before_use();
+
+	// Analyze reachable image writes and (set, binding) aliases for spvImageFence elision.
+	analyze_image_write_and_alias_usage();
 	// If we are using argument buffers, we create argument buffer structures for them here.
 	// These buffers will be used in the entry point, not the individual resources.
 	if (msl_options.argument_buffers)
@@ -17192,6 +17211,17 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				CompilerGLSL::emit_instruction(instruction);
 			}
 		}
+		if (!image_var_ids.empty() && expression_type(ptr).storage == StorageClassImage &&
+		    expression_is_forwarded(id))
+		{
+			SmallVector<uint32_t, 8> seen_vids;
+			if (auto *bv = maybe_get_backing_variable(ptr))
+				add_image_dependee(bv->self, id, seen_vids);
+			auto pit = image_provenance_defs.find(ptr);
+			if (pit != image_provenance_defs.end())
+				for (uint32_t vid : pit->second)
+					add_image_dependee(vid, id, seen_vids);
+		}
 		break;
 	}
 
@@ -17531,12 +17561,28 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		}
 
 		// Metal requires explicit fences to break up RAW hazards, even within the same shader invocation
-		if (msl_options.readwrite_texture_fences && p_var && !has_decoration(p_var->self, DecorationNonWritable))
+		SmallVector<uint32_t, 4> read_hazard_slots;
+		DynamicSSAFenceKey read_dyn_key;
+		bool read_has_dyn_key = false;
+		bool did_read_fence = false;
+		bool did_read_dev_fence = false;
+		if (type.image.dim != DimSubpassData && !image_hazard_slots.empty())
 		{
-			add_spv_func_and_recompile(SPVFuncImplImageFence);
-			// Need to wrap this with a value type,
-			// since the Metal headers are broken and do not consider case when the image is a reference.
-			statement("spvImageFence(", to_expression(img_id), ");");
+			bool need_fence = false;
+			bool need_dev_fence = false;
+			query_emit_image_read_t_fence(img_id, need_fence, need_dev_fence, read_hazard_slots,
+			                              read_dyn_key, read_has_dyn_key);
+			if (msl_options.readwrite_texture_fences && need_fence && can_emit_image_fence(img_id))
+			{
+				add_spv_func_and_recompile(SPVFuncImplImageFence);
+				did_read_dev_fence = need_dev_fence && msl_options.supports_msl_version(3, 2);
+				if (did_read_dev_fence)
+					statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+					// Need to wrap this with a value type,
+					// since the Metal headers are broken and do not consider case when the image is a reference.
+					statement("spvImageFence(", to_expression(img_id), ");");
+				did_read_fence = true;
+			}
 		}
 
 		emit_texture_op(instruction, false);
@@ -17639,18 +17685,70 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		args.coord = coord_id;
 		args.lod = lod;
 
-		string expr;
+		string store_guard;
 		if (needs_frag_discard_checks())
-			expr = join("(", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), " ? ((void)0) : ");
-		expr += join(to_expression(img_id), ".write(",
-		             remap_swizzle(store_type, texel_type.vecsize, to_expression(texel_id)), ", ",
-		             CompilerMSL::to_function_args(args, &forward), ")");
-		if (needs_frag_discard_checks())
-			expr += ")";
-		statement(expr, ";");
+			store_guard = builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput);
+
+		// Flush forwarded reads matching the written image BEFORE evaluating texel_id/coord_id
+		// expressions, so an SSA-forwarded matching img.read(...) materializes before
+		// spvImageFence without flushing unrelated reads.
+		flush_image_dependees_for_expr(img_id);
+
+		SmallVector<uint32_t, 4> write_hazard_slots;
+		bool need_write_fence = false;
+		bool need_write_dev_fence = false;
+		if (!image_hazard_slots.empty())
+			query_emit_image_write_t_fence(img_id, need_write_fence, need_write_dev_fence, write_hazard_slots);
+		const bool emit_pre_write_fence =
+		    msl_options.readwrite_texture_fences && need_write_fence && can_emit_image_fence(img_id);
+		const bool emit_mem_dev_before_write_fence =
+		    emit_pre_write_fence && need_write_dev_fence && msl_options.supports_msl_version(3, 2);
+		if (emit_pre_write_fence)
+			add_spv_func_and_recompile(SPVFuncImplImageFence);
+
+		// Fold RT pre-write fence into spvFencedImage(expr).write(...) so the texture
+		// handle is loaded once instead of twice across @air.fence_texture_*.
+		const bool fold_rt_write_fence =
+		    emit_pre_write_fence &&
+		    (is_ray_tracing_stage() || is_intersection_function_stage());
+		const string img_expr = to_expression(img_id);
+		const string target_img_expr = fold_rt_write_fence ? join("spvFencedImage(", img_expr, ")") : img_expr;
+		const string write_expr = join(target_img_expr, ".write(",
+		                               remap_swizzle(store_type, texel_type.vecsize, to_expression(texel_id)), ", ",
+		                               CompilerMSL::to_function_args(args, &forward), ")");
+
+		if (store_guard.empty())
+		{
+			if (emit_mem_dev_before_write_fence)
+				statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+			if (emit_pre_write_fence && !fold_rt_write_fence)
+				statement("spvImageFence(", img_expr, ");");
+			statement(write_expr, ";");
+		}
+		else
+		{
+			if (emit_mem_dev_before_write_fence && !fold_rt_write_fence)
+				statement("(", store_guard,
+				          " ? ((void)0) : (atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device), spvImageFence(",
+				          img_expr, "), ", write_expr, "));");
+			else if (emit_mem_dev_before_write_fence)
+				statement("(", store_guard,
+				          " ? ((void)0) : (atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device), ",
+				          write_expr, "));");
+			else if (emit_pre_write_fence && !fold_rt_write_fence)
+				statement("(", store_guard, " ? ((void)0) : (spvImageFence(", img_expr, "), ", write_expr, "));");
+			else
+				statement("(", store_guard, " ? ((void)0) : ", write_expr, ");");
+		}
+
+		// MakeTexelAvailable -> a mem_texture fence AFTER the write.
 
 		if (p_var && variable_storage_is_aliased(*p_var))
 			flush_all_aliased_variables();
+		if (!image_hazard_slots.empty())
+			apply_emit_image_write_t(write_hazard_slots, !store_guard.empty(), emit_pre_write_fence,
+			                         emit_mem_dev_before_write_fence);
+		flush_image_dependees_for_expr(img_id);
 
 		break;
 	}
@@ -17861,10 +17959,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	// Compute barriers
 	case OpMemoryBarrier:
+		apply_emit_image_barrier(ops[1]);
 		emit_barrier(0, ops[0], ops[1]);
 		break;
 
 	case OpControlBarrier:
+		apply_emit_image_barrier(ops[2]);
 		// In GLSL a memory barrier is often followed by a control barrier.
 		// But in MSL, memory barriers are also control barriers (before MSL 3.2), so don't
 		// emit a simple control barrier if a memory barrier has just been emitted.
@@ -18130,9 +18230,19 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpBeginInvocationInterlockEXT:
+		if (!msl_options.supports_msl_version(2, 0))
+			SPIRV_CROSS_THROW("Raster order groups require MSL 2.0.");
+		// Overlapping fragments may have written/atomically-updated writable or aliased images
+		// prior to entering the raster-order-group critical section.
+		apply_emit_image_barrier(0);
+		flush_physical_storage_buffer_dependees();
+		break; // Nothing to do in the body
+
 	case OpEndInvocationInterlockEXT:
 		if (!msl_options.supports_msl_version(2, 0))
 			SPIRV_CROSS_THROW("Raster order groups require MSL 2.0.");
+		bb_fenced_ssa_clean.clear();
+		bb_fenced_ssa_atomic_clean.clear();
 		flush_physical_storage_buffer_dependees();
 		break; // Nothing to do in the body
 
@@ -18747,8 +18857,90 @@ void CompilerMSL::emit_texture_op(const Instruction &i, bool sparse)
 		}
 	}
 
+	// Non-OpImageRead texture reads (OpImageFetch, OpImageSample*, OpImageGather*)
+	// share the same AGX texel-cache RAW hazard and SSA-forwarding hazard against aliasing/mutable
+	// OpImageWrite or atomic writes as OpImageRead does.
+	const bool is_non_read_tex_op = (i.op != OpImageRead && i.op != OpImageSparseRead && i.length >= 3);
+	uint32_t raw_img_id = 0;
+	bool track_mutable_read = false;
+	SmallVector<uint32_t, 4> tex_hazard_slots;
+	DynamicSSAFenceKey tex_dyn_key;
+	bool tex_has_dyn_key = false;
+	bool did_tex_fence = false;
+	bool did_tex_dev_fence = false;
+	if (is_non_read_tex_op)
+	{
+		auto *ops = stream(i);
+		raw_img_id = unwrap_combined_image_id(ops[2]);
+		const auto &raw_type = expression_type(raw_img_id);
+		if (raw_type.image.dim != DimSubpassData && !is_image_read_only(raw_img_id))
+		{
+			track_mutable_read = true;
+			if (!image_hazard_slots.empty())
+			{
+				bool need_fence = false;
+				bool need_dev_fence = false;
+				query_emit_image_read_t_fence(raw_img_id, need_fence, need_dev_fence, tex_hazard_slots,
+				                              tex_dyn_key, tex_has_dyn_key);
+				if (msl_options.readwrite_texture_fences && need_fence && can_emit_image_fence(raw_img_id))
+				{
+					add_spv_func_and_recompile(SPVFuncImplImageFence);
+					did_tex_dev_fence = need_dev_fence && msl_options.supports_msl_version(3, 2);
+					if (did_tex_dev_fence)
+						statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+					statement("spvImageFence(", to_expression(raw_img_id), ");");
+					did_tex_fence = true;
+				}
+			}
+			// If neither backing variable nor provenance resolved, prevent SSA forwarding past later writes.
+			auto pit = image_provenance_defs.find(raw_img_id);
+			if (!maybe_get_backing_variable(raw_img_id) &&
+			    (pit == image_provenance_defs.end() || pit->second.empty()))
+				forced_temporaries.insert(ops[1]);
+		}
+	}
+
 	// Fallback to default implementation
 	CompilerGLSL::emit_texture_op(i, sparse);
+
+	if (track_mutable_read)
+	{
+		auto *ops = stream(i);
+		uint32_t read_id = ops[1];
+		inherit_expression_dependencies(read_id, raw_img_id);
+		auto *p_var = maybe_get_backing_variable(raw_img_id);
+		if (auto *read_expr = maybe_get<SPIRExpression>(read_id))
+		{
+			if (read_expr->loaded_from == 0)
+			{
+				if (p_var)
+				{
+					read_expr->loaded_from = p_var->self;
+				}
+				else
+				{
+					auto pit = image_provenance_defs.find(raw_img_id);
+					if (pit != image_provenance_defs.end() && !pit->second.empty())
+						read_expr->loaded_from = *pit->second.begin();
+				}
+			}
+		}
+		if (expression_is_forwarded(read_id))
+		{
+			SmallVector<uint32_t, 8> seen_vids;
+			if (p_var)
+				add_image_dependee(p_var->self, read_id, seen_vids);
+			auto pit = image_provenance_defs.find(raw_img_id);
+			if (pit != image_provenance_defs.end())
+				for (uint32_t vid : pit->second)
+					add_image_dependee(vid, read_id, seen_vids);
+			if (is_ray_tracing_stage() && expression_type(raw_img_id).image.sampled == 2 && seen_vids.empty())
+				rt_mutable_load_dependees.push_back(read_id);
+		}
+		if (!image_hazard_slots.empty())
+			apply_emit_image_read_t(tex_hazard_slots, tex_dyn_key, tex_has_dyn_key,
+			                        did_tex_fence, did_tex_dev_fence);
+	}
 }
 
 void CompilerMSL::emit_barrier(uint32_t id_exe_scope, uint32_t id_mem_scope, uint32_t id_mem_sem)
@@ -20491,6 +20683,14 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
                                       uint32_t mem_order_1, uint32_t mem_order_2, bool has_mem_order_2, uint32_t obj, uint32_t op1,
                                       bool op1_is_pointer, bool op1_is_literal, uint32_t op2)
 {
+	const bool is_image_atomic_obj =
+	    (expression_type(obj).storage == StorageClassImage || image_provenance_defs.count(obj) != 0);
+	if (opcode != OpAtomicLoad && is_image_atomic_obj)
+		flush_image_dependees_for_expr(obj);
+	SmallVector<uint32_t, 4> image_atomic_slots;
+	DynamicSSAFenceKey image_atomic_dyn_key;
+	bool image_atomic_has_dyn_key = false;
+	bool did_emit_pre_atomic_fence = false;
 	string exp;
 
 	auto &ptr_type = expression_type(obj);
@@ -20558,6 +20758,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		vec4_temporary_id = tmp_id;
 	}
 
+	bool wrapped_pre_atomic_fence_in_comma = false;
+
 	if (check_discard)
 	{
 		if (is_atomic_compare_exchange_strong)
@@ -20590,6 +20792,26 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		{
 			auto coord = obj_expression.substr(split_index + 1);
 			auto image_expr = obj_expression.substr(0, split_index);
+
+			uint32_t fence_img_id =
+			    backing_var ? uint32_t(backing_var->self) : (var ? uint32_t(var->self) : unwrap_texel_ptr_image_id(obj));
+			bool need_pre_atomic_fence = false;
+			if (!image_hazard_slots.empty())
+				query_emit_image_atomic_fence(obj, opcode == OpAtomicLoad, need_pre_atomic_fence,
+				                              image_atomic_slots, image_atomic_dyn_key, image_atomic_has_dyn_key);
+			if (msl_options.readwrite_texture_fences && need_pre_atomic_fence &&
+			    can_emit_image_fence(fence_img_id))
+			{
+				add_spv_func_and_recompile(SPVFuncImplImageFence);
+				if (!check_discard || is_atomic_compare_exchange_strong)
+					statement("spvImageFence(", image_expr, ");");
+				else
+				{
+					exp += join("(spvImageFence(", image_expr, "), ");
+					wrapped_pre_atomic_fence_in_comma = true;
+				}
+				did_emit_pre_atomic_fence = true;
+			}
 
 			// Handle problem cases with sign where we need signed min/max on a uint image for example.
 			// It seems to work to cast the texture type itself, even if it is probably wildly outside of spec,
@@ -20779,6 +21001,9 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		if (use_native_image_atomic && !native_store_emitted)
 			exp += ".x";
 
+		if (wrapped_pre_atomic_fence_in_comma)
+			exp += ")";
+
 		// Vulkan: (section 9.29: ...  and values returned by atomic instructions in helper invocations are undefined)
 		if (check_discard)
 		{
@@ -20798,6 +21023,19 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 			emit_op(result_type, result_id, exp, false);
 		else
 			statement(exp, ";");
+	}
+	if (is_image_atomic_obj)
+	{
+		if (!image_hazard_slots.empty())
+		{
+			if (image_atomic_slots.empty())
+				resolve_image_expr_slots(current_function ? uint32_t(current_function->self) : 0u, obj,
+				                         image_atomic_slots);
+			apply_emit_image_atomic(image_atomic_slots, image_atomic_dyn_key, image_atomic_has_dyn_key,
+			                        opcode == OpAtomicLoad, check_discard, did_emit_pre_atomic_fence);
+		}
+		if (opcode != OpAtomicLoad)
+			flush_image_dependees_for_expr(obj);
 	}
 
 	flush_all_atomic_capable_variables();
@@ -22848,6 +23086,3285 @@ bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
 	}
 }
 
+
+uint32_t CompilerMSL::canonical_image_var_id(uint32_t var_id) const
+{
+	uint32_t cur = var_id;
+	for (uint32_t depth = 0; depth < 16; depth++)
+	{
+		auto *v = maybe_get<SPIRVariable>(cur);
+		if (!v || !v->basevariable || v->basevariable == cur)
+			break;
+		cur = v->basevariable;
+	}
+	return cur;
+}
+
+bool CompilerMSL::is_image_var_aliased(uint32_t var_id) const
+{
+	if (var_id == 0)
+		return false;
+	uint32_t cid = canonical_image_var_id(var_id);
+	return has_decoration(var_id, DecorationAliased) || has_decoration(cid, DecorationAliased) ||
+	       has_decoration(var_id, DecorationAliasedPointer) || has_decoration(cid, DecorationAliasedPointer);
+}
+
+bool CompilerMSL::is_image_var_restrict(uint32_t var_id) const
+{
+	if (var_id == 0 || is_image_var_aliased(var_id))
+		return false;
+	uint32_t cid = canonical_image_var_id(var_id);
+	return has_decoration(var_id, DecorationRestrict) || has_decoration(cid, DecorationRestrict) ||
+	       has_decoration(var_id, DecorationRestrictPointer) || has_decoration(cid, DecorationRestrictPointer);
+}
+
+bool CompilerMSL::try_get_image_set_binding(uint32_t var_id, SetBindingPair &out) const
+{
+	uint32_t cid = canonical_image_var_id(var_id);
+	uint32_t check_id = 0;
+	if (has_decoration(var_id, DecorationBinding) || has_decoration(var_id, DecorationDescriptorSet))
+		check_id = var_id;
+	else if (has_decoration(cid, DecorationBinding) || has_decoration(cid, DecorationDescriptorSet))
+		check_id = cid;
+	else
+		return false;
+
+	out = SetBindingPair{ get_decoration(check_id, DecorationDescriptorSet),
+	                      get_decoration(check_id, DecorationBinding) };
+	return true;
+}
+
+bool CompilerMSL::type_has_image(const SPIRType &type, uint32_t depth) const
+{
+	if (depth > 8)
+		return false;
+	if (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage)
+		return true;
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t mbr_type_id : type.member_types)
+		{
+			if (auto *mbr_type = maybe_get<SPIRType>(mbr_type_id))
+				if (type_has_image(*mbr_type, depth + 1))
+					return true;
+		}
+	}
+	return false;
+}
+
+void CompilerMSL::analyze_image_write_and_alias_usage()
+{
+	image_provenance_defs.clear();
+	image_const_steps.clear();
+	image_dyn_steps.clear();
+	texel_ptr_to_image.clear();
+	image_copy_object_src.clear();
+	image_local_global_defs.clear();
+	image_local_param_deps.clear();
+	image_expr_has_unresolved.clear();
+	written_image_vars.clear();
+	written_image_bindings.clear();
+	atomic_written_image_vars.clear();
+	atomic_written_image_bindings.clear();
+	atomic_read_image_vars.clear();
+	atomic_read_image_bindings.clear();
+	image_var_ids.clear();
+	pending_image_dependee_vars.clear();
+	func_read_image_vars.clear();
+	func_read_image_param_indices.clear();
+	func_image_write_summaries.clear();
+	image_hazard_slots.clear();
+	slot_may_alias_ReadWrite.clear();
+	slot_may_alias_WAW.clear();
+	image_scalar_var_slots.clear();
+	image_array_wildcard_slots.clear();
+	image_array_const_slots.clear();
+	image_func_param_slots.clear();
+	func_image_hazard_summaries.clear();
+	block_entry_image_hazards.clear();
+	image_hazard_all_dirty_mask.clear();
+	image_hazard_barrier_dirty_mask.clear();
+	image_hazard_rt_dirty_mask.clear();
+	current_image_hazard_state.clear();
+	bb_fenced_ssa_clean.clear();
+	bb_fenced_ssa_atomic_clean.clear();
+	fold_next_rt_image_fence = false;
+	any_image_written_reachable = false;
+	any_unresolved_image_write = false;
+	any_aliased_image_written = false;
+	any_non_restrict_image_written = false;
+	any_atomic_image_written = false;
+	any_unresolved_atomic_image_write = false;
+	any_aliased_atomic_image_written = false;
+	any_non_restrict_atomic_image_written = false;
+	any_atomic_image_read_reachable = false;
+	any_unresolved_atomic_image_read = false;
+	any_aliased_atomic_image_read = false;
+	any_non_restrict_atomic_image_read = false;
+
+	auto is_subpass_only_image = [](const SPIRType &vt) -> bool {
+		return vt.basetype == SPIRType::Image && vt.image.dim == DimSubpassData;
+	};
+
+	// Collect all non-subpass image variables once and seed non-Function image globals.
+	auto &local_global_defs = image_local_global_defs;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, const SPIRVariable &var) {
+		auto *vt = maybe_get<SPIRType>(var.basetype);
+		if (!vt || !type_has_image(*vt) || is_subpass_only_image(*vt))
+			return;
+		image_var_ids.push_back(var.self);
+		if (var.storage != StorageClassFunction || var.basevariable != 0)
+		{
+			uint32_t cid = canonical_image_var_id(var.self);
+			image_provenance_defs[var.self].insert(cid);
+			local_global_defs[var.self].push_back(cid);
+		}
+	});
+	if (image_var_ids.empty())
+		return;
+
+	// Collect CFG-reachable blocks across the active entry point (and exported library functions)
+	// plus transitive OpFunctionCall callees (cycle-safe).
+	std::unordered_set<uint32_t> visited_funcs;
+	std::vector<uint32_t> func_worklist;
+	auto enqueue_func = [&](uint32_t fid) {
+		if (fid != 0 && ir.ids[fid].get_type() == TypeFunction && visited_funcs.insert(fid).second)
+			func_worklist.push_back(fid);
+	};
+	enqueue_func(ir.default_entry_point);
+	if (ir.is_library_module)
+		for (uint32_t export_id : ir.library_exported_functions)
+			enqueue_func(export_id);
+
+	struct ReachableBlock
+	{
+		uint32_t func_id;
+		uint32_t block_id;
+	};
+	std::vector<ReachableBlock> reachable_blocks;
+	std::unordered_map<uint32_t, uint32_t> id_result_types;
+
+	while (!func_worklist.empty())
+	{
+		uint32_t fid = func_worklist.back();
+		func_worklist.pop_back();
+		const auto &func = get<SPIRFunction>(fid);
+		auto cfg_itr = function_cfgs.find(fid);
+		const CFG *cfg = (cfg_itr != function_cfgs.end()) ? cfg_itr->second.get() : nullptr;
+
+		for (uint32_t block_id : func.blocks)
+		{
+			if (cfg && !cfg->is_reachable(block_id))
+				continue;
+			reachable_blocks.push_back({ fid, block_id });
+			const auto &block = get<SPIRBlock>(block_id);
+			for (const auto &inst : block.ops)
+			{
+				auto ops = stream(inst);
+				auto op = static_cast<Op>(inst.op);
+				if (op == OpFunctionCall && inst.length >= 3)
+					enqueue_func(ops[2]);
+			}
+		}
+	}
+
+	auto is_image_or_texel_type = [&](uint32_t tid) -> bool {
+		if (tid == 0)
+			return false;
+		auto *t = maybe_get<SPIRType>(tid);
+		return t && (type_has_image(*t) || t->storage == StorageClassImage);
+	};
+
+	std::unordered_map<uint32_t, uint32_t> sampled_image_to_image;
+	auto &local_param_deps = image_local_param_deps;
+	for (uint32_t fid : visited_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t k = 0; k < fn.arguments.size(); k++)
+		{
+			if (fn.arguments[k].alias_global_variable)
+				continue;
+			if (is_image_or_texel_type(fn.arguments[k].type))
+			{
+				local_param_deps[fn.arguments[k].id].push_back(k);
+				id_result_types[fn.arguments[k].id] = fn.arguments[k].type;
+			}
+		}
+	}
+
+	auto union_small_u32 = [](std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> &m,
+	                          uint32_t dst_id, uint32_t src_id) -> bool {
+		if (dst_id == 0 || src_id == 0 || dst_id == src_id)
+			return false;
+		auto sit = m.find(src_id);
+		if (sit == m.end() || sit->second.empty())
+			return false;
+		SmallVector<uint32_t, 4> to_add = sit->second;
+		auto &dst = m[dst_id];
+		bool added = false;
+		for (uint32_t val : to_add)
+		{
+			if (std::find(dst.begin(), dst.end(), val) == dst.end())
+			{
+				dst.push_back(val);
+				added = true;
+			}
+		}
+		return added;
+	};
+
+	auto union_roots = [&](uint32_t dst_id, uint32_t src_id) -> bool {
+		if (dst_id == 0 || src_id == 0 || dst_id == src_id)
+			return false;
+		bool any_chg = false;
+		if (union_small_u32(local_global_defs, dst_id, src_id))
+			any_chg = true;
+		if (union_small_u32(local_param_deps, dst_id, src_id))
+			any_chg = true;
+		auto sit = image_provenance_defs.find(src_id);
+		if (sit != image_provenance_defs.end() && !sit->second.empty())
+		{
+			auto &dst_set = image_provenance_defs[dst_id];
+			size_t before = dst_set.size();
+			dst_set.insert(sit->second.begin(), sit->second.end());
+			if (dst_set.size() != before)
+				any_chg = true;
+		}
+		return any_chg;
+	};
+
+	// First pass: capture OpCopyObject chains (including index SSA IDs), image/texel result types,
+	// constant-index steps, and dynamic-index SSA steps.
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &inst : block.ops)
+		{
+			auto ops = stream(inst);
+			if (static_cast<Op>(inst.op) == OpCopyObject && inst.length >= 3)
+				image_copy_object_src[ops[1]] = ops[2];
+		}
+	}
+
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &phi : block.phi_variables)
+			if (phi.function_variable != 0)
+				if (auto *pv = maybe_get<SPIRVariable>(phi.function_variable))
+					if (is_image_or_texel_type(pv->basetype))
+						id_result_types[phi.function_variable] = pv->basetype;
+
+		for (const auto &inst : block.ops)
+		{
+			auto ops = stream(inst);
+			auto op = static_cast<Op>(inst.op);
+			uint32_t res_type = 0;
+			uint32_t res_id = 0;
+			if (!instruction_to_result_type(res_type, res_id, op, ops, inst.length) ||
+			    !is_image_or_texel_type(res_type))
+				continue;
+			id_result_types[res_id] = res_type;
+
+			switch (op)
+			{
+			case OpLoad:
+			case OpCopyObject:
+			case OpImage:
+			case OpSampledImage:
+			case OpImageTexelPointer:
+				if (inst.length >= 3)
+				{
+					image_const_steps[ops[1]] = ImageConstStep{ ops[2], {} };
+					image_dyn_steps[ops[1]] = ImageDynStep{ ops[2], {} };
+					if (op == OpImageTexelPointer)
+						texel_ptr_to_image[ops[1]] = ops[2];
+					else
+						sampled_image_to_image[ops[1]] = ops[2];
+				}
+				break;
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+				if (inst.length >= 3)
+				{
+					bool all_const = true;
+					std::vector<uint64_t> indices;
+					indices.reserve(inst.length - 3);
+					SmallVector<uint32_t, 4> dyn_indices;
+					for (uint32_t k = 3; k < inst.length; k++)
+					{
+						dyn_indices.push_back(unwrap_copy_object_id(ops[k]));
+						if (!all_const)
+							continue;
+						auto *c = maybe_get<SPIRConstant>(ops[k]);
+						if (!c || c->specialization || c->columns() != 1 || c->vector_size() != 1)
+						{
+							all_const = false;
+							continue;
+						}
+						const auto &ct = get<SPIRType>(c->constant_type);
+						uint64_t uv = (ct.width == 64) ? c->scalar_u64() :
+						              (ct.width == 16) ? uint64_t(c->scalar_u16()) :
+						              (ct.width == 8)  ? uint64_t(c->scalar_u8())  : uint64_t(c->scalar());
+						indices.push_back(uv);
+					}
+					if (all_const)
+						image_const_steps[ops[1]] = ImageConstStep{ ops[2], std::move(indices) };
+					image_dyn_steps[ops[1]] = ImageDynStep{ ops[2], std::move(dyn_indices) };
+				}
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	// Fixed-point provenance propagation across values, phis, stores, and helper calls/returns.
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> func_return_roots;
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> func_ret_globals;
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> func_ret_params;
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (const auto &rb : reachable_blocks)
+		{
+			auto cfg_itr = function_cfgs.find(rb.func_id);
+			const CFG *cfg = (cfg_itr != function_cfgs.end()) ? cfg_itr->second.get() : nullptr;
+			const auto &block = get<SPIRBlock>(rb.block_id);
+
+			for (const auto &phi : block.phi_variables)
+			{
+				if (cfg && phi.parent != 0 && !cfg->is_reachable(phi.parent))
+					continue;
+				if (phi.function_variable != 0 && phi.local_variable != 0)
+					if (union_roots(phi.function_variable, phi.local_variable))
+						changed = true;
+			}
+
+			for (const auto &inst : block.ops)
+			{
+				auto ops = stream(inst);
+				auto op = static_cast<Op>(inst.op);
+				switch (op)
+				{
+				case OpLoad:
+				case OpCopyObject:
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpImage:
+				case OpSampledImage:
+				case OpImageTexelPointer:
+				case OpCompositeExtract:
+					if (inst.length >= 3 && union_roots(ops[1], ops[2]))
+						changed = true;
+					break;
+				case OpCompositeConstruct:
+					for (uint32_t k = 2; k < inst.length; k++)
+						if (union_roots(ops[1], ops[k]))
+							changed = true;
+					break;
+				case OpCompositeInsert:
+					if (inst.length >= 4)
+					{
+						if (union_roots(ops[1], ops[2]))
+							changed = true;
+						if (union_roots(ops[1], ops[3]))
+							changed = true;
+					}
+					break;
+				case OpSelect:
+					if (inst.length >= 5)
+					{
+						if (union_roots(ops[1], ops[3]))
+							changed = true;
+						if (union_roots(ops[1], ops[4]))
+							changed = true;
+					}
+					break;
+				case OpPhi:
+					for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					{
+						if (cfg && !cfg->is_reachable(ops[k + 1]))
+							continue;
+						if (union_roots(ops[1], ops[k]))
+							changed = true;
+					}
+					break;
+				case OpStore:
+					if (inst.length >= 2)
+					{
+						if (union_roots(ops[0], ops[1]))
+							changed = true;
+						if (auto *bv = maybe_get_backing_variable(ops[0]))
+							if (bv->storage == StorageClassFunction && union_roots(bv->self, ops[1]))
+								changed = true;
+					}
+					break;
+				case OpFunctionCall:
+					if (inst.length >= 3 && ir.ids[ops[2]].get_type() == TypeFunction)
+					{
+						const auto &callee = get<SPIRFunction>(ops[2]);
+						uint32_t num_args = inst.length - 3;
+						for (uint32_t k = 0; k < num_args && k < callee.arguments.size(); k++)
+						{
+							if (callee.arguments[k].alias_global_variable)
+								continue;
+							auto sit = image_provenance_defs.find(ops[3 + k]);
+							if (sit != image_provenance_defs.end() && !sit->second.empty())
+							{
+								auto &dst_set = image_provenance_defs[callee.arguments[k].id];
+								size_t before = dst_set.size();
+								dst_set.insert(sit->second.begin(), sit->second.end());
+								if (dst_set.size() != before)
+									changed = true;
+							}
+						}
+						auto rit = func_return_roots.find(ops[2]);
+						if (rit != func_return_roots.end() && !rit->second.empty())
+						{
+							auto &dst_set = image_provenance_defs[ops[1]];
+							size_t before = dst_set.size();
+							dst_set.insert(rit->second.begin(), rit->second.end());
+							if (dst_set.size() != before)
+								changed = true;
+						}
+						auto rgit = func_ret_globals.find(ops[2]);
+						if (rgit != func_ret_globals.end())
+						{
+							SmallVector<uint32_t, 4> tmp = rgit->second;
+							auto &dst = local_global_defs[ops[1]];
+							for (uint32_t v : tmp)
+								if (std::find(dst.begin(), dst.end(), v) == dst.end())
+								{
+									dst.push_back(v);
+									changed = true;
+								}
+						}
+						auto rpit = func_ret_params.find(ops[2]);
+						if (rpit != func_ret_params.end())
+						{
+							SmallVector<uint32_t, 4> ptmp = rpit->second;
+							for (uint32_t pidx : ptmp)
+							{
+								if (pidx < num_args)
+								{
+									if (union_small_u32(local_global_defs, ops[1], ops[3 + pidx]))
+										changed = true;
+									if (union_small_u32(local_param_deps, ops[1], ops[3 + pidx]))
+										changed = true;
+								}
+							}
+						}
+					}
+					break;
+				default:
+					break;
+				}
+			}
+
+			if (block.terminator == SPIRBlock::Return && block.return_value != 0)
+			{
+				auto rit = image_provenance_defs.find(block.return_value);
+				if (rit != image_provenance_defs.end() && !rit->second.empty())
+				{
+					auto &ret_set = func_return_roots[rb.func_id];
+					size_t before = ret_set.size();
+					ret_set.insert(rit->second.begin(), rit->second.end());
+					if (ret_set.size() != before)
+						changed = true;
+				}
+				auto lgit = local_global_defs.find(block.return_value);
+				if (lgit != local_global_defs.end())
+				{
+					SmallVector<uint32_t, 4> tmp = lgit->second;
+					auto &dst = func_ret_globals[rb.func_id];
+					for (uint32_t v : tmp)
+						if (std::find(dst.begin(), dst.end(), v) == dst.end())
+						{
+							dst.push_back(v);
+							changed = true;
+						}
+				}
+				auto lpit = local_param_deps.find(block.return_value);
+				if (lpit != local_param_deps.end())
+				{
+					SmallVector<uint32_t, 4> tmp = lpit->second;
+					auto &dst = func_ret_params[rb.func_id];
+					for (uint32_t v : tmp)
+						if (std::find(dst.begin(), dst.end(), v) == dst.end())
+						{
+							dst.push_back(v);
+							changed = true;
+						}
+				}
+			}
+		}
+	}
+
+	// Track partial-unresolved provenance (e.g. OpPhi/OpSelect with an OpUndef arm).
+	auto operand_is_resolved_image = [&](uint32_t id) -> bool {
+		if (id == 0 || image_expr_has_unresolved.count(id))
+			return false;
+		auto lgit = local_global_defs.find(id);
+		if (lgit != local_global_defs.end() && !lgit->second.empty())
+			return true;
+		auto lpit = local_param_deps.find(id);
+		if (lpit != local_param_deps.end() && !lpit->second.empty())
+			return true;
+		return false;
+	};
+	std::unordered_set<uint32_t> func_ret_has_unresolved;
+	bool unres_changed = true;
+	while (unres_changed)
+	{
+		unres_changed = false;
+		for (const auto &rb : reachable_blocks)
+		{
+			auto cfg_itr = function_cfgs.find(rb.func_id);
+			const CFG *cfg = (cfg_itr != function_cfgs.end()) ? cfg_itr->second.get() : nullptr;
+			const auto &block = get<SPIRBlock>(rb.block_id);
+			for (const auto &phi : block.phi_variables)
+			{
+				if (cfg && phi.parent != 0 && !cfg->is_reachable(phi.parent))
+					continue;
+				if (phi.function_variable != 0 && id_result_types.count(phi.function_variable) &&
+				    !operand_is_resolved_image(phi.local_variable))
+				{
+					if (image_expr_has_unresolved.insert(phi.function_variable).second)
+						unres_changed = true;
+				}
+			}
+			for (const auto &inst : block.ops)
+			{
+				auto ops = stream(inst);
+				auto op = static_cast<Op>(inst.op);
+				if (inst.length < 3 || !id_result_types.count(ops[1]))
+					continue;
+				switch (op)
+				{
+				case OpLoad:
+				case OpCopyObject:
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpImage:
+				case OpSampledImage:
+				case OpImageTexelPointer:
+				case OpCompositeExtract:
+					if (!operand_is_resolved_image(ops[2]) && image_expr_has_unresolved.insert(ops[1]).second)
+						unres_changed = true;
+					break;
+				case OpSelect:
+					if (inst.length >= 5 &&
+					    (!operand_is_resolved_image(ops[3]) || !operand_is_resolved_image(ops[4])) &&
+					    image_expr_has_unresolved.insert(ops[1]).second)
+						unres_changed = true;
+					break;
+				case OpPhi:
+					for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					{
+						if (cfg && !cfg->is_reachable(ops[k + 1]))
+							continue;
+						if (!operand_is_resolved_image(ops[k]) && image_expr_has_unresolved.insert(ops[1]).second)
+							unres_changed = true;
+					}
+					break;
+				case OpFunctionCall:
+					if (func_ret_has_unresolved.count(ops[2]) && image_expr_has_unresolved.insert(ops[1]).second)
+						unres_changed = true;
+					else
+					{
+						auto rpit = func_ret_params.find(ops[2]);
+						if (rpit != func_ret_params.end())
+						{
+							uint32_t num_args = inst.length - 3u;
+							for (uint32_t pidx : rpit->second)
+							{
+								if ((pidx >= num_args || !operand_is_resolved_image(ops[3u + pidx])) &&
+								    image_expr_has_unresolved.insert(ops[1]).second)
+									unres_changed = true;
+							}
+						}
+					}
+					break;
+				default:
+					break;
+				}
+			}
+			if (block.terminator == SPIRBlock::Return && block.return_value != 0 &&
+			    id_result_types.count(block.return_value) && !operand_is_resolved_image(block.return_value))
+			{
+				if (func_ret_has_unresolved.insert(rb.func_id).second)
+					unres_changed = true;
+			}
+		}
+	}
+
+	auto add_unique_u32_v8 = [](SmallVector<uint32_t, 8> &vec, uint32_t v) -> bool {
+		if (v == 0 || std::find(vec.begin(), vec.end(), v) != vec.end())
+			return false;
+		vec.push_back(v);
+		return true;
+	};
+	auto add_unique_u32_v4 = [](SmallVector<uint32_t, 4> &vec, uint32_t v) -> bool {
+		if (std::find(vec.begin(), vec.end(), v) != vec.end())
+			return false;
+		vec.push_back(v);
+		return true;
+	};
+	auto add_unique_sb_v4 = [](SmallVector<SetBindingPair, 4> &vec, const SetBindingPair &sb) -> bool {
+		for (const auto &e : vec)
+			if (e == sb)
+				return false;
+		vec.push_back(sb);
+		return true;
+	};
+
+	auto is_subpass_expr = [&](uint32_t expr_id) -> bool {
+		uint32_t cur = expr_id;
+		for (uint32_t depth = 0; depth < 32 && cur != 0; ++depth)
+		{
+			auto tit = id_result_types.find(cur);
+			if (tit != id_result_types.end())
+			{
+				if (auto *t = maybe_get<SPIRType>(tit->second))
+					if (is_subpass_only_image(*t))
+						return true;
+			}
+			if (auto *v = maybe_get<SPIRVariable>(cur))
+			{
+				if (auto *vt = maybe_get<SPIRType>(v->basetype))
+					if (is_subpass_only_image(*vt))
+						return true;
+			}
+			auto sit = sampled_image_to_image.find(cur);
+			if (sit == sampled_image_to_image.end() || sit->second == cur)
+				break;
+			cur = sit->second;
+		}
+		return false;
+	};
+
+	auto mark_atomic_read = [&](uint32_t expr_id) {
+		if (is_subpass_expr(expr_id))
+			return;
+		any_atomic_image_read_reachable = true;
+		bool resolved_any = false;
+		auto record_read_var = [&](uint32_t var_id) {
+			uint32_t cid = canonical_image_var_id(var_id);
+			atomic_read_image_vars.insert(var_id);
+			atomic_read_image_vars.insert(cid);
+			const bool is_aliased = is_image_var_aliased(var_id) || is_image_var_aliased(cid);
+			const bool is_non_restrict = !is_image_var_restrict(var_id) && !is_image_var_restrict(cid);
+			if (is_aliased)
+				any_aliased_atomic_image_read = true;
+			if (is_non_restrict)
+				any_non_restrict_atomic_image_read = true;
+			SetBindingPair sb{};
+			if (try_get_image_set_binding(cid, sb) || try_get_image_set_binding(var_id, sb))
+				atomic_read_image_bindings.insert(sb);
+			resolved_any = true;
+		};
+		auto lgit = local_global_defs.find(expr_id);
+		if (lgit != local_global_defs.end())
+			for (uint32_t var_id : lgit->second)
+				record_read_var(var_id);
+		auto pit = image_provenance_defs.find(expr_id);
+		if (pit != image_provenance_defs.end())
+			for (uint32_t var_id : pit->second)
+				record_read_var(var_id);
+		if (auto *bv = maybe_get_backing_variable(expr_id))
+		{
+			if (bv->storage != StorageClassFunction || bv->basevariable != 0)
+				record_read_var(bv->self);
+			else if (is_image_var_aliased(bv->self))
+			{
+				any_aliased_atomic_image_read = true;
+				any_non_restrict_atomic_image_read = true;
+			}
+		}
+		if (!resolved_any || image_expr_has_unresolved.count(expr_id))
+		{
+			any_unresolved_atomic_image_read = true;
+			any_aliased_atomic_image_read = true;
+			any_non_restrict_atomic_image_read = true;
+		}
+	};
+
+	auto record_read_in_func = [&](uint32_t fid, uint32_t img_expr) {
+		if (is_subpass_expr(img_expr))
+			return;
+		auto &rg = func_read_image_vars[fid];
+		auto lgit = local_global_defs.find(img_expr);
+		if (lgit != local_global_defs.end())
+		{
+			for (uint32_t raw_vid : lgit->second)
+			{
+				add_unique_u32_v8(rg, raw_vid);
+				add_unique_u32_v8(rg, canonical_image_var_id(raw_vid));
+			}
+		}
+		if (auto *bv = maybe_get_backing_variable(img_expr))
+		{
+			if (bv->storage != StorageClassFunction || bv->basevariable != 0)
+			{
+				add_unique_u32_v8(rg, bv->self);
+				add_unique_u32_v8(rg, canonical_image_var_id(bv->self));
+			}
+		}
+		auto lpit = local_param_deps.find(img_expr);
+		if (lpit != local_param_deps.end())
+		{
+			auto &rp = func_read_image_param_indices[fid];
+			for (uint32_t pidx : lpit->second)
+				add_unique_u32_v4(rp, pidx);
+		}
+	};
+
+	enum class ImageWriteKind
+	{
+		NonWritableClearOnly,
+		NonAtomicWrite,
+		AtomicWrite
+	};
+
+	auto mark_image_written = [&](uint32_t fid, uint32_t expr_id, ImageWriteKind write_kind) {
+		any_image_written_reachable = true;
+		if (write_kind == ImageWriteKind::AtomicWrite)
+			any_atomic_image_written = true;
+
+		auto &ws = func_image_write_summaries[fid];
+		bool resolved_any = false;
+		bool resolved_backing = false;
+		auto record_atomic_var = [&](uint32_t raw_var_id, uint32_t cid, bool is_aliased, bool is_non_restrict,
+		                             bool has_sb, const SetBindingPair &sb) {
+			if (write_kind == ImageWriteKind::AtomicWrite)
+			{
+				atomic_written_image_vars.insert(raw_var_id);
+				atomic_written_image_vars.insert(cid);
+				if (is_aliased)
+					any_aliased_atomic_image_written = true;
+				if (is_non_restrict)
+					any_non_restrict_atomic_image_written = true;
+				if (has_sb)
+					atomic_written_image_bindings.insert(sb);
+			}
+		};
+		auto record_global_write = [&](uint32_t raw_var_id) {
+			uint32_t cid = canonical_image_var_id(raw_var_id);
+			written_image_vars.insert(raw_var_id);
+			written_image_vars.insert(cid);
+			if (write_kind != ImageWriteKind::NonWritableClearOnly)
+			{
+				add_unique_u32_v8(ws.written_vars, raw_var_id);
+				add_unique_u32_v8(ws.written_vars, cid);
+			}
+			const bool is_aliased = is_image_var_aliased(raw_var_id) || is_image_var_aliased(cid);
+			const bool is_non_restrict = !is_image_var_restrict(raw_var_id) && !is_image_var_restrict(cid);
+			if (is_aliased)
+			{
+				any_aliased_image_written = true;
+				if (write_kind != ImageWriteKind::NonWritableClearOnly)
+					ws.write_has_aliased = true;
+			}
+			if (is_non_restrict)
+			{
+				any_non_restrict_image_written = true;
+				if (write_kind != ImageWriteKind::NonWritableClearOnly)
+					ws.write_has_non_restrict = true;
+			}
+			SetBindingPair sb{};
+			const bool has_sb = try_get_image_set_binding(cid, sb) || try_get_image_set_binding(raw_var_id, sb);
+			if (has_sb)
+			{
+				written_image_bindings.insert(sb);
+				if (write_kind != ImageWriteKind::NonWritableClearOnly)
+					add_unique_sb_v4(ws.written_bindings, sb);
+			}
+			record_atomic_var(raw_var_id, cid, is_aliased, is_non_restrict, has_sb, sb);
+			resolved_any = true;
+			resolved_backing = true;
+		};
+		auto lgit = local_global_defs.find(expr_id);
+		if (lgit != local_global_defs.end())
+		{
+			for (uint32_t var_id : lgit->second)
+				record_global_write(var_id);
+		}
+		auto lpit = local_param_deps.find(expr_id);
+		if (lpit != local_param_deps.end() && !lpit->second.empty())
+		{
+			const auto &fn = get<SPIRFunction>(fid);
+			for (uint32_t pidx : lpit->second)
+			{
+				if (write_kind != ImageWriteKind::NonWritableClearOnly)
+					add_unique_u32_v4(ws.written_param_indices, pidx);
+				if (pidx < fn.arguments.size() && is_image_var_aliased(fn.arguments[pidx].id))
+				{
+					any_aliased_image_written = true;
+					any_non_restrict_image_written = true;
+					if (write_kind != ImageWriteKind::NonWritableClearOnly)
+					{
+						ws.write_has_aliased = true;
+						ws.write_has_non_restrict = true;
+					}
+				}
+			}
+			resolved_any = true;
+		}
+		auto pit = image_provenance_defs.find(expr_id);
+		if (pit != image_provenance_defs.end())
+		{
+			for (uint32_t var_id : pit->second)
+			{
+				auto *pv = maybe_get<SPIRVariable>(var_id);
+				if (pv && (pv->storage != StorageClassFunction || pv->basevariable != 0))
+				{
+					record_global_write(var_id);
+					continue;
+				}
+				uint32_t cid = canonical_image_var_id(var_id);
+				written_image_vars.insert(var_id);
+				written_image_vars.insert(cid);
+				const bool is_aliased = is_image_var_aliased(var_id) || is_image_var_aliased(cid);
+				const bool is_non_restrict = !is_image_var_restrict(var_id) && !is_image_var_restrict(cid);
+				if (is_aliased)
+				{
+					any_aliased_image_written = true;
+					if (write_kind != ImageWriteKind::NonWritableClearOnly)
+						ws.write_has_aliased = true;
+				}
+				if (is_non_restrict)
+				{
+					any_non_restrict_image_written = true;
+					if (write_kind != ImageWriteKind::NonWritableClearOnly)
+						ws.write_has_non_restrict = true;
+				}
+				SetBindingPair sb{};
+				const bool has_sb = try_get_image_set_binding(cid, sb) || try_get_image_set_binding(var_id, sb);
+				if (has_sb)
+				{
+					written_image_bindings.insert(sb);
+					if (write_kind != ImageWriteKind::NonWritableClearOnly)
+						add_unique_sb_v4(ws.written_bindings, sb);
+				}
+				record_atomic_var(var_id, cid, is_aliased, is_non_restrict, has_sb, sb);
+				if (pv)
+					resolved_backing = true;
+				resolved_any = true;
+			}
+		}
+		if (auto *bv = maybe_get_backing_variable(expr_id))
+		{
+			if (bv->storage != StorageClassFunction || bv->basevariable != 0)
+				record_global_write(bv->self);
+			else if (is_image_var_aliased(bv->self))
+			{
+				any_aliased_image_written = true;
+				any_non_restrict_image_written = true;
+				if (write_kind != ImageWriteKind::NonWritableClearOnly)
+				{
+					ws.write_has_aliased = true;
+					ws.write_has_non_restrict = true;
+				}
+			}
+		}
+		if (!resolved_any || image_expr_has_unresolved.count(expr_id))
+		{
+			any_unresolved_image_write = true;
+			any_aliased_image_written = true;
+			any_non_restrict_image_written = true;
+			if (write_kind != ImageWriteKind::NonWritableClearOnly)
+			{
+				ws.writes_unresolved = true;
+				ws.write_has_aliased = true;
+				ws.write_has_non_restrict = true;
+			}
+		}
+		if ((!resolved_any || !resolved_backing || image_expr_has_unresolved.count(expr_id)) &&
+		    write_kind == ImageWriteKind::AtomicWrite)
+		{
+			any_unresolved_atomic_image_write = true;
+			any_aliased_atomic_image_written = true;
+			any_non_restrict_atomic_image_written = true;
+		}
+	};
+
+	auto is_image_texel_ptr = [&](uint32_t ptr_id) -> bool {
+		auto pit = image_provenance_defs.find(ptr_id);
+		if (pit != image_provenance_defs.end() && !pit->second.empty())
+			return true;
+		if (auto *bv = maybe_get_backing_variable(ptr_id))
+			if (bv->storage == StorageClassImage)
+				return true;
+		auto tit = id_result_types.find(ptr_id);
+		if (tit != id_result_types.end())
+		{
+			if (auto *t = maybe_get<SPIRType>(tit->second))
+				if (t->storage == StorageClassImage)
+					return true;
+		}
+		return false;
+	};
+
+	// Shared predicate for Vulkan Memory Model atomics acquiring ImageMemory (fail-closed on non-constant/spec).
+	auto atomic_acquires_image_memory = [&](uint32_t id_sem1, uint32_t id_sem2) -> bool {
+		const uint32_t acq_order = MemorySemanticsAcquireMask | MemorySemanticsAcquireReleaseMask |
+		                           MemorySemanticsSequentiallyConsistentMask;
+		auto sem_may_acq_img = [&](uint32_t sid) -> bool {
+			if (sid == 0)
+				return false;
+			const auto *c = maybe_get<SPIRConstant>(sid);
+			if (!c || c->specialization)
+				return true;
+			const uint32_t v = c->scalar();
+			return (v & acq_order) != 0u && (v & MemorySemanticsImageMemoryMask) != 0u;
+		};
+		return sem_may_acq_img(id_sem1) || sem_may_acq_img(id_sem2);
+	};
+
+	bool any_atomic_image_acquire = false;
+	bool any_image_barrier_or_interlock = false;
+	// Scan all reachable instructions for direct image reads/samples/fetches, image writes, and atomics.
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &inst : block.ops)
+		{
+			auto ops = stream(inst);
+			auto op = static_cast<Op>(inst.op);
+			switch (op)
+			{
+			case OpImageRead:
+			case OpImageSparseRead:
+			case OpImageFetch:
+			case OpImageSparseFetch:
+			case OpImageSampleImplicitLod:
+			case OpImageSampleExplicitLod:
+			case OpImageSampleDrefImplicitLod:
+			case OpImageSampleDrefExplicitLod:
+			case OpImageSampleProjImplicitLod:
+			case OpImageSampleProjExplicitLod:
+			case OpImageSampleProjDrefImplicitLod:
+			case OpImageSampleProjDrefExplicitLod:
+			case OpImageGather:
+			case OpImageDrefGather:
+			case OpImageSparseSampleImplicitLod:
+			case OpImageSparseSampleExplicitLod:
+			case OpImageSparseSampleDrefImplicitLod:
+			case OpImageSparseSampleDrefExplicitLod:
+			case OpImageSparseSampleProjImplicitLod:
+			case OpImageSparseSampleProjExplicitLod:
+			case OpImageSparseSampleProjDrefImplicitLod:
+			case OpImageSparseSampleProjDrefExplicitLod:
+			case OpImageSparseGather:
+			case OpImageSparseDrefGather:
+				if (inst.length >= 3)
+					record_read_in_func(rb.func_id, ops[2]);
+				break;
+			case OpImageWrite:
+				if (inst.length >= 1)
+					mark_image_written(rb.func_id, ops[0], ImageWriteKind::NonAtomicWrite);
+				break;
+			case OpImageTexelPointer:
+				if (inst.length >= 3)
+					mark_image_written(rb.func_id, ops[2], ImageWriteKind::NonWritableClearOnly);
+				break;
+			case OpAtomicStore:
+			case OpAtomicFlagClear:
+				if (inst.length >= 1 && is_image_texel_ptr(ops[0]))
+					mark_image_written(rb.func_id, ops[0], ImageWriteKind::AtomicWrite);
+				if (inst.length >= 3 && atomic_acquires_image_memory(ops[2], 0u))
+					any_atomic_image_acquire = true;
+				break;
+			case OpAtomicLoad:
+				if (inst.length >= 3 && is_image_texel_ptr(ops[2]))
+				{
+					record_read_in_func(rb.func_id, ops[2]);
+					mark_atomic_read(ops[2]);
+					mark_image_written(rb.func_id, ops[2], ImageWriteKind::NonWritableClearOnly);
+				}
+				if (inst.length >= 5 && atomic_acquires_image_memory(ops[4], 0u))
+					any_atomic_image_acquire = true;
+				break;
+			case OpAtomicCompareExchange:
+			case OpAtomicCompareExchangeWeak:
+				if (inst.length >= 3 && is_image_texel_ptr(ops[2]))
+				{
+					record_read_in_func(rb.func_id, ops[2]);
+					mark_atomic_read(ops[2]);
+					mark_image_written(rb.func_id, ops[2], ImageWriteKind::AtomicWrite);
+				}
+				if (atomic_acquires_image_memory(inst.length >= 5 ? ops[4] : 0u, inst.length >= 6 ? ops[5] : 0u))
+					any_atomic_image_acquire = true;
+				break;
+			case OpAtomicExchange:
+			case OpAtomicIIncrement:
+			case OpAtomicIDecrement:
+			case OpAtomicIAdd:
+			case OpAtomicFAddEXT:
+			case OpAtomicISub:
+			case OpAtomicSMin:
+			case OpAtomicUMin:
+			case OpAtomicSMax:
+			case OpAtomicUMax:
+			case OpAtomicAnd:
+			case OpAtomicOr:
+			case OpAtomicXor:
+			case OpAtomicFMinEXT:
+			case OpAtomicFMaxEXT:
+			case OpAtomicFlagTestAndSet:
+				if (inst.length >= 3 && is_image_texel_ptr(ops[2]))
+				{
+					record_read_in_func(rb.func_id, ops[2]);
+					mark_atomic_read(ops[2]);
+					mark_image_written(rb.func_id, ops[2], ImageWriteKind::AtomicWrite);
+				}
+				if (inst.length >= 5 && atomic_acquires_image_memory(ops[4], 0u))
+					any_atomic_image_acquire = true;
+				break;
+			case OpMemoryBarrier:
+				if (inst.length >= 2 && !barrier_omits_image_memory(ops[1]))
+					any_image_barrier_or_interlock = true;
+				break;
+			case OpControlBarrier:
+				if (inst.length >= 3 && !barrier_omits_image_memory(ops[2]))
+					any_image_barrier_or_interlock = true;
+				break;
+			case OpBeginInvocationInterlockEXT:
+				any_image_barrier_or_interlock = true;
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	// Propagate per-function image read/write summaries bottom-up across OpFunctionCall edges
+	// (drives pending_image_dependee_vars flushing on OpFunctionCall).
+	bool summary_changed = true;
+	while (summary_changed)
+	{
+		summary_changed = false;
+		for (const auto &rb : reachable_blocks)
+		{
+			const auto &block = get<SPIRBlock>(rb.block_id);
+			for (const auto &inst : block.ops)
+			{
+				if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+					continue;
+				auto ops = stream(inst);
+				uint32_t callee_id = ops[2];
+				if (ir.ids[callee_id].get_type() != TypeFunction)
+					continue;
+				uint32_t num_args = inst.length - 3;
+
+				auto rgit = func_read_image_vars.find(callee_id);
+				if (rgit != func_read_image_vars.end() && !rgit->second.empty())
+				{
+					SmallVector<uint32_t, 8> rtmp = rgit->second;
+					auto &dst = func_read_image_vars[rb.func_id];
+					for (uint32_t vid : rtmp)
+						if (add_unique_u32_v8(dst, vid))
+							summary_changed = true;
+				}
+				auto rpit = func_read_image_param_indices.find(callee_id);
+				if (rpit != func_read_image_param_indices.end() && !rpit->second.empty())
+				{
+					SmallVector<uint32_t, 4> ptmp = rpit->second;
+					for (uint32_t pidx : ptmp)
+					{
+						if (pidx >= num_args)
+							continue;
+						uint32_t arg_id = ops[3 + pidx];
+						auto lgit = local_global_defs.find(arg_id);
+						if (lgit != local_global_defs.end())
+						{
+							auto &dst = func_read_image_vars[rb.func_id];
+							for (uint32_t vid : lgit->second)
+							{
+								if (add_unique_u32_v8(dst, vid))
+									summary_changed = true;
+								if (add_unique_u32_v8(dst, canonical_image_var_id(vid)))
+									summary_changed = true;
+							}
+						}
+						auto lpit = local_param_deps.find(arg_id);
+						if (lpit != local_param_deps.end())
+						{
+							auto &dstp = func_read_image_param_indices[rb.func_id];
+							for (uint32_t cpidx : lpit->second)
+								if (add_unique_u32_v4(dstp, cpidx))
+									summary_changed = true;
+						}
+					}
+				}
+
+				auto wit = func_image_write_summaries.find(callee_id);
+				if (wit != func_image_write_summaries.end())
+				{
+					FuncImageWriteSummary csum = wit->second;
+					auto &dst = func_image_write_summaries[rb.func_id];
+					for (uint32_t vid : csum.written_vars)
+						if (add_unique_u32_v8(dst.written_vars, vid))
+							summary_changed = true;
+					for (const auto &sb : csum.written_bindings)
+						if (add_unique_sb_v4(dst.written_bindings, sb))
+							summary_changed = true;
+					if (csum.write_has_aliased && !dst.write_has_aliased)
+					{
+						dst.write_has_aliased = true;
+						summary_changed = true;
+					}
+					if (csum.write_has_non_restrict && !dst.write_has_non_restrict)
+					{
+						dst.write_has_non_restrict = true;
+						summary_changed = true;
+					}
+					if (csum.writes_unresolved && !dst.writes_unresolved)
+					{
+						dst.writes_unresolved = true;
+						summary_changed = true;
+					}
+					for (uint32_t pidx : csum.written_param_indices)
+					{
+						bool arg_resolved = false;
+						if (pidx < num_args)
+						{
+							uint32_t arg_id = ops[3 + pidx];
+							auto lgit = local_global_defs.find(arg_id);
+							if (lgit != local_global_defs.end() && !lgit->second.empty())
+							{
+								arg_resolved = true;
+								for (uint32_t raw_vid : lgit->second)
+								{
+									uint32_t cid = canonical_image_var_id(raw_vid);
+									if (add_unique_u32_v8(dst.written_vars, raw_vid))
+										summary_changed = true;
+									if (add_unique_u32_v8(dst.written_vars, cid))
+										summary_changed = true;
+									if ((is_image_var_aliased(raw_vid) || is_image_var_aliased(cid)) && !dst.write_has_aliased)
+									{
+										dst.write_has_aliased = true;
+										summary_changed = true;
+									}
+									if (!is_image_var_restrict(raw_vid) && !is_image_var_restrict(cid) &&
+									    !dst.write_has_non_restrict)
+									{
+										dst.write_has_non_restrict = true;
+										summary_changed = true;
+									}
+									SetBindingPair sb{};
+									if (try_get_image_set_binding(cid, sb) || try_get_image_set_binding(raw_vid, sb))
+										if (add_unique_sb_v4(dst.written_bindings, sb))
+											summary_changed = true;
+								}
+							}
+							auto lpit = local_param_deps.find(arg_id);
+							if (lpit != local_param_deps.end() && !lpit->second.empty())
+							{
+								arg_resolved = true;
+								for (uint32_t cpidx : lpit->second)
+									if (add_unique_u32_v4(dst.written_param_indices, cpidx))
+										summary_changed = true;
+							}
+						}
+						if (!arg_resolved)
+						{
+							if (!dst.writes_unresolved)
+							{
+								dst.writes_unresolved = true;
+								summary_changed = true;
+							}
+							if (!dst.write_has_aliased)
+							{
+								dst.write_has_aliased = true;
+								summary_changed = true;
+							}
+							if (!dst.write_has_non_restrict)
+							{
+								dst.write_has_non_restrict = true;
+								summary_changed = true;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Propagate written/atomic (DescriptorSet, Binding) pairs across pre-collected image variables.
+	if (!written_image_bindings.empty() || !atomic_written_image_bindings.empty() ||
+	    !atomic_read_image_bindings.empty())
+	{
+		for (uint32_t vid : image_var_ids)
+		{
+			SetBindingPair sb{};
+			if (!try_get_image_set_binding(vid, sb))
+				continue;
+			if (written_image_bindings.count(sb))
+			{
+				written_image_vars.insert(vid);
+				written_image_vars.insert(canonical_image_var_id(vid));
+			}
+			if (atomic_written_image_bindings.count(sb))
+			{
+				atomic_written_image_vars.insert(vid);
+				atomic_written_image_vars.insert(canonical_image_var_id(vid));
+			}
+			if (atomic_read_image_bindings.count(sb))
+			{
+				atomic_read_image_vars.insert(vid);
+				atomic_read_image_vars.insert(canonical_image_var_id(vid));
+			}
+		}
+	}
+
+	// Fast-path early-out for read-only non-RT modules without VMM image-acquire atomics or image barriers/interlock.
+	const bool rt_stage = is_ray_tracing_stage();
+	if (!rt_stage && !any_image_written_reachable && !any_unresolved_image_write &&
+	    !any_atomic_image_acquire && !any_image_barrier_or_interlock)
+		return;
+
+	// ---- Two-Phase Interprocedural + Intra-Function CFG Reaching-Hazard Analysis ----
+	auto unwrap_elem_image_type = [&](uint32_t tid) -> const SPIRType * {
+		const SPIRType *t = maybe_get<SPIRType>(tid);
+		for (uint32_t depth = 0; depth < 16 && t; ++depth)
+		{
+			if (t->pointer || !t->array.empty())
+			{
+				if (t->parent_type == 0 || t->parent_type == t->self)
+					break;
+				t = maybe_get<SPIRType>(t->parent_type);
+				continue;
+			}
+			if (t->basetype == SPIRType::SampledImage && t->image.type != 0)
+				return t;
+			return t;
+		}
+		return t;
+	};
+
+	auto is_rt_format_atomic_capable = [](ImageFormat fmt) -> bool {
+		return fmt == ImageFormatUnknown || fmt == ImageFormatR32i || fmt == ImageFormatR32ui ||
+		       fmt == ImageFormatR64i || fmt == ImageFormatR64ui || fmt == ImageFormatR32f;
+	};
+
+	// Slot 0: Unresolved catch-all May-slot.
+	{
+		ImageHazardSlot unres;
+		unres.kind = ImageHazardSlot::SlotKind::Unresolved;
+		unres.is_aliased = true;
+		unres.is_restrict = false;
+		unres.is_must_slot = false;
+		unres.has_concrete_key = false;
+		image_hazard_slots.push_back(std::move(unres));
+	}
+
+	// Create ScalarVar and ArrayWildcard slots for canonical global image variables.
+	for (uint32_t vid : image_var_ids)
+	{
+		const auto *var = maybe_get<SPIRVariable>(vid);
+		if (!var || var->storage == StorageClassFunction)
+			continue;
+		uint32_t cid = canonical_image_var_id(vid);
+		if (image_scalar_var_slots.count(cid) || image_array_wildcard_slots.count(cid))
+			continue;
+		const auto *cvar = maybe_get<SPIRVariable>(cid);
+		const auto *vt = maybe_get<SPIRType>(cvar ? cvar->basetype : var->basetype);
+		if (!vt)
+			continue;
+		const SPIRType *pointee = vt->pointer && vt->parent_type ? maybe_get<SPIRType>(vt->parent_type) : vt;
+		if (!pointee)
+			pointee = vt;
+		const bool is_arr_or_struct = !pointee->array.empty() || pointee->basetype == SPIRType::Struct;
+		const SPIRType *elem_t = unwrap_elem_image_type(cvar ? cvar->basetype : var->basetype);
+
+		ImageHazardSlot slot;
+		slot.kind = is_arr_or_struct ? ImageHazardSlot::SlotKind::ArrayWildcard
+		                             : ImageHazardSlot::SlotKind::ScalarVar;
+		slot.var_id = cid;
+		slot.has_sb = try_get_image_set_binding(cid, slot.sb) || try_get_image_set_binding(vid, slot.sb);
+		slot.is_aliased = is_image_var_aliased(cid) || is_image_var_aliased(vid);
+		slot.is_restrict = is_image_var_restrict(cid) || is_image_var_restrict(vid);
+		if (elem_t && elem_t->basetype == SPIRType::Image && elem_t->image.sampled == 2)
+		{
+			const bool non_w = (spirv_orig_nonwritable_image_vars.count(cid) != 0u) && !written_image_vars.count(cid);
+			slot.is_rt_writable_storage = !non_w;
+			slot.rt_format_atomic_capable = is_rt_format_atomic_capable(elem_t->image.format);
+		}
+		if (!is_arr_or_struct)
+		{
+			slot.is_must_slot = true;
+			slot.has_concrete_key = true;
+			slot.concrete_var_id = cid;
+			slot.concrete_global_slot = uint32_t(image_hazard_slots.size());
+			image_scalar_var_slots[cid] = uint32_t(image_hazard_slots.size());
+		}
+		else
+		{
+			slot.is_must_slot = false;
+			slot.has_concrete_key = false;
+			image_array_wildcard_slots[cid] = uint32_t(image_hazard_slots.size());
+		}
+		image_hazard_slots.push_back(std::move(slot));
+	}
+
+	// Discover up to 64 distinct constant-indexed ArrayConstElem slots per arrayed image variable.
+	static const uint32_t kMaxConstElemsPerArray = 64u;
+	std::unordered_map<uint32_t, uint32_t> array_const_elem_counts;
+	auto maybe_register_const_elem = [&](uint32_t expr_id) {
+		uint32_t raw_id = unwrap_combined_image_id(expr_id);
+		uint32_t tid = 0;
+		auto tit = id_result_types.find(raw_id);
+		if (tit != id_result_types.end())
+			tid = tit->second;
+		else if (const auto *v = maybe_get<SPIRVariable>(raw_id))
+			tid = v->basetype;
+		const SPIRType *t = maybe_get<SPIRType>(tid);
+		const SPIRType *pointee = (t && t->pointer && t->parent_type) ? maybe_get<SPIRType>(t->parent_type) : t;
+		if (!pointee || !pointee->array.empty() || pointee->basetype == SPIRType::Struct)
+			return;
+		FencedImageKey fkey;
+		if (!try_resolve_constant_image_key(raw_id, fkey) || fkey.const_indices.empty())
+			return;
+		auto wit = image_array_wildcard_slots.find(fkey.var_id);
+		if (wit == image_array_wildcard_slots.end())
+			return;
+		if (image_array_const_slots.count(fkey))
+			return;
+		uint32_t &cnt = array_const_elem_counts[fkey.var_id];
+		if (cnt >= kMaxConstElemsPerArray)
+			return;
+		cnt++;
+		ImageHazardSlot slot = image_hazard_slots[wit->second];
+		slot.kind = ImageHazardSlot::SlotKind::ArrayConstElem;
+		slot.const_indices.clear();
+		for (uint64_t idx : fkey.const_indices)
+			slot.const_indices.push_back(idx);
+		slot.is_must_slot = true;
+		slot.has_concrete_key = true;
+		slot.concrete_var_id = fkey.var_id;
+		slot.concrete_indices = slot.const_indices;
+		slot.concrete_global_slot = uint32_t(image_hazard_slots.size());
+		image_array_const_slots[fkey] = uint32_t(image_hazard_slots.size());
+		image_hazard_slots.push_back(std::move(slot));
+	};
+
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &inst : block.ops)
+		{
+			auto ops = stream(inst);
+			auto op = static_cast<Op>(inst.op);
+			switch (op)
+			{
+			case OpImageRead:
+			case OpImageSparseRead:
+			case OpImageFetch:
+			case OpImageSparseFetch:
+			case OpImageSampleImplicitLod:
+			case OpImageSampleExplicitLod:
+			case OpImageSampleDrefImplicitLod:
+			case OpImageSampleDrefExplicitLod:
+			case OpImageSampleProjImplicitLod:
+			case OpImageSampleProjExplicitLod:
+			case OpImageSampleProjDrefImplicitLod:
+			case OpImageSampleProjDrefExplicitLod:
+			case OpImageGather:
+			case OpImageDrefGather:
+			case OpImageSparseSampleImplicitLod:
+			case OpImageSparseSampleExplicitLod:
+			case OpImageSparseSampleDrefImplicitLod:
+			case OpImageSparseSampleDrefExplicitLod:
+			case OpImageSparseSampleProjImplicitLod:
+			case OpImageSparseSampleProjExplicitLod:
+			case OpImageSparseSampleProjDrefImplicitLod:
+			case OpImageSparseSampleProjDrefExplicitLod:
+			case OpImageSparseGather:
+			case OpImageSparseDrefGather:
+				if (inst.length >= 3)
+					maybe_register_const_elem(ops[2]);
+				break;
+			case OpImageWrite:
+				if (inst.length >= 1)
+					maybe_register_const_elem(ops[0]);
+				break;
+			case OpAtomicStore:
+			case OpAtomicFlagClear:
+				if (inst.length >= 1 && is_image_texel_ptr(ops[0]))
+					maybe_register_const_elem(ops[0]);
+				break;
+			case OpAtomicLoad:
+			case OpAtomicExchange:
+			case OpAtomicCompareExchange:
+			case OpAtomicCompareExchangeWeak:
+			case OpAtomicIIncrement:
+			case OpAtomicIDecrement:
+			case OpAtomicIAdd:
+			case OpAtomicFAddEXT:
+			case OpAtomicISub:
+			case OpAtomicSMin:
+			case OpAtomicUMin:
+			case OpAtomicSMax:
+			case OpAtomicUMax:
+			case OpAtomicAnd:
+			case OpAtomicOr:
+			case OpAtomicXor:
+			case OpAtomicFMinEXT:
+			case OpAtomicFMaxEXT:
+			case OpAtomicFlagTestAndSet:
+				if (inst.length >= 3 && is_image_texel_ptr(ops[2]))
+					maybe_register_const_elem(ops[2]);
+				break;
+			case OpFunctionCall:
+				for (uint32_t k = 3; k < inst.length; ++k)
+					if (id_result_types.count(ops[k]) || maybe_get<SPIRVariable>(ops[k]))
+						maybe_register_const_elem(ops[k]);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	const uint32_t num_global_slots = uint32_t(image_hazard_slots.size());
+
+	// Create FuncParam slots for image-bearing parameters of visited functions.
+	std::vector<uint32_t> visited_func_list(visited_funcs.begin(), visited_funcs.end());
+	std::sort(visited_func_list.begin(), visited_func_list.end());
+	for (uint32_t fid : visited_func_list)
+	{
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t k = 0; k < fn.arguments.size(); ++k)
+		{
+			if (fn.arguments[k].alias_global_variable || !is_image_or_texel_type(fn.arguments[k].type))
+				continue;
+			const auto *at = maybe_get<SPIRType>(fn.arguments[k].type);
+			const SPIRType *pointee = (at && at->pointer && at->parent_type) ? maybe_get<SPIRType>(at->parent_type) : at;
+			const bool is_arr_or_struct = !pointee || !pointee->array.empty() || pointee->basetype == SPIRType::Struct;
+
+			ImageHazardSlot slot;
+			slot.kind = ImageHazardSlot::SlotKind::FuncParam;
+			slot.var_id = fn.arguments[k].id;
+			slot.func_id = fid;
+			slot.param_index = k;
+			slot.is_aliased = is_image_var_aliased(fn.arguments[k].id);
+			slot.is_restrict = is_image_var_restrict(fn.arguments[k].id);
+			slot.is_must_slot = !is_arr_or_struct;
+			uint64_t pkey = (uint64_t(fid) << 32u) | uint64_t(k);
+			image_func_param_slots[pkey] = uint32_t(image_hazard_slots.size());
+			image_hazard_slots.push_back(std::move(slot));
+		}
+	}
+
+	const uint32_t num_slots = uint32_t(image_hazard_slots.size());
+
+	// Resolve global-slot provenance of every FuncParam slot across reachable call sites.
+	std::vector<SmallVector<uint32_t, 4>> param_global_slots(num_slots);
+	std::unordered_set<uint32_t> exported_or_root_funcs;
+	exported_or_root_funcs.insert(ir.default_entry_point);
+	if (ir.is_library_module)
+		for (uint32_t export_id : ir.library_exported_functions)
+			exported_or_root_funcs.insert(export_id);
+
+	std::unordered_set<uint32_t> called_funcs;
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &inst : block.ops)
+			if (static_cast<Op>(inst.op) == OpFunctionCall && inst.length >= 3)
+				called_funcs.insert(stream(inst)[2]);
+	}
+
+	auto add_unique_slot = [](SmallVector<uint32_t, 4> &vec, uint32_t s) -> bool {
+		if (std::find(vec.begin(), vec.end(), s) != vec.end())
+			return false;
+		vec.push_back(s);
+		return true;
+	};
+
+	for (uint32_t s = num_global_slots; s < num_slots; ++s)
+	{
+		uint32_t fid = image_hazard_slots[s].func_id;
+		if (exported_or_root_funcs.count(fid) || !called_funcs.count(fid))
+			add_unique_slot(param_global_slots[s], 0u);
+	}
+
+	bool param_prov_changed = true;
+	while (param_prov_changed)
+	{
+		param_prov_changed = false;
+		for (const auto &rb : reachable_blocks)
+		{
+			const auto &block = get<SPIRBlock>(rb.block_id);
+			for (const auto &inst : block.ops)
+			{
+				if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+					continue;
+				auto ops = stream(inst);
+				uint32_t callee_id = ops[2];
+				if (ir.ids[callee_id].get_type() != TypeFunction)
+					continue;
+				const auto &callee = get<SPIRFunction>(callee_id);
+				uint32_t num_args = inst.length - 3u;
+				for (uint32_t k = 0; k < callee.arguments.size(); ++k)
+				{
+					if (callee.arguments[k].alias_global_variable)
+						continue;
+					uint64_t pkey = (uint64_t(callee_id) << 32u) | uint64_t(k);
+					auto pit = image_func_param_slots.find(pkey);
+					if (pit == image_func_param_slots.end())
+						continue;
+					uint32_t pslot = pit->second;
+					if (k >= num_args)
+					{
+						if (add_unique_slot(param_global_slots[pslot], 0u))
+							param_prov_changed = true;
+						continue;
+					}
+					SmallVector<uint32_t, 4> arg_slots;
+					resolve_image_expr_slots(rb.func_id, ops[3u + k], arg_slots);
+					for (uint32_t as : arg_slots)
+					{
+						if (as < num_global_slots)
+						{
+							if (add_unique_slot(param_global_slots[pslot], as))
+								param_prov_changed = true;
+						}
+						else
+						{
+							SmallVector<uint32_t, 4> tmp = param_global_slots[as];
+							for (uint32_t gs : tmp)
+								if (add_unique_slot(param_global_slots[pslot], gs))
+									param_prov_changed = true;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Finalize concrete descriptor keys and RT writable metadata on FuncParam slots.
+	for (uint32_t s = num_global_slots; s < num_slots; ++s)
+	{
+		auto &slot = image_hazard_slots[s];
+		auto &gset = param_global_slots[s];
+		if (gset.empty())
+			gset.push_back(0u);
+		if (slot.is_must_slot && !slot.is_aliased && gset.size() == 1u)
+		{
+			uint32_t g = gset[0];
+			if (g != 0u && g < num_global_slots && image_hazard_slots[g].has_concrete_key &&
+			    !image_hazard_slots[g].is_aliased)
+			{
+				slot.has_concrete_key = true;
+				slot.concrete_var_id = image_hazard_slots[g].concrete_var_id;
+				slot.concrete_indices = image_hazard_slots[g].concrete_indices;
+				slot.concrete_global_slot = g;
+			}
+		}
+		for (uint32_t g : gset)
+		{
+			if (g == 0u)
+				slot.has_unresolved_prov = true;
+			if (g == 0u || image_hazard_slots[g].is_rt_writable_storage)
+			{
+				slot.is_rt_writable_storage = true;
+				if (g == 0u || image_hazard_slots[g].rt_format_atomic_capable)
+					slot.rt_format_atomic_capable = true;
+			}
+		}
+	}
+
+	// Build separated slot_may_alias_ReadWrite[s] and slot_may_alias_WAW[s] matrices.
+	auto vec_u64_eq = [](const SmallVector<uint64_t, 4> &a, const SmallVector<uint64_t, 4> &b) -> bool {
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+			if (a[i] != b[i])
+				return false;
+		return true;
+	};
+
+	auto global_rw_alias = [&](uint32_t a, uint32_t b) -> bool {
+		if (a == 0u || b == 0u || a == b)
+			return true;
+		const auto &sa = image_hazard_slots[a];
+		const auto &sb = image_hazard_slots[b];
+		if (sa.var_id == sb.var_id)
+			return true;
+		if (sa.has_sb && sb.has_sb && sa.sb == sb.sb)
+			return true;
+		if ((sa.is_aliased && !sb.is_restrict) || (sb.is_aliased && !sa.is_restrict))
+			return true;
+		return false;
+	};
+
+	auto slots_rw_alias = [&](uint32_t s, uint32_t u) -> bool {
+		if (s == u)
+			return true;
+		if (s < num_global_slots && u < num_global_slots)
+			return global_rw_alias(s, u);
+		SmallVector<uint32_t, 4> gs_s, gs_u;
+		if (s < num_global_slots)
+			gs_s.push_back(s);
+		else
+			gs_s = param_global_slots[s];
+		if (u < num_global_slots)
+			gs_u.push_back(u);
+		else
+			gs_u = param_global_slots[u];
+		for (uint32_t a : gs_s)
+			for (uint32_t b : gs_u)
+				if (global_rw_alias(a, b))
+					return true;
+		return false;
+	};
+
+	auto slots_same_concrete = [&](uint32_t s, uint32_t u) -> bool {
+		const auto &ss = image_hazard_slots[s];
+		const auto &su = image_hazard_slots[u];
+		return ss.has_concrete_key && su.has_concrete_key && ss.concrete_var_id == su.concrete_var_id &&
+		       vec_u64_eq(ss.concrete_indices, su.concrete_indices);
+	};
+
+	slot_may_alias_ReadWrite.assign(num_slots, SmallVector<uint32_t, 8>{});
+	slot_may_alias_WAW.assign(num_slots, SmallVector<uint32_t, 8>{});
+	for (uint32_t s = 0; s < num_slots; ++s)
+	{
+		for (uint32_t u = 0; u < num_slots; ++u)
+		{
+			if (!slots_rw_alias(s, u))
+				continue;
+			slot_may_alias_ReadWrite[s].push_back(u);
+			if (!slots_same_concrete(s, u))
+				slot_may_alias_WAW[s].push_back(u);
+		}
+	}
+
+	// Precompute fail-closed, barrier, and RT cross-stage dirty masks.
+	image_hazard_all_dirty_mask.reset_slots(num_slots);
+	image_hazard_barrier_dirty_mask.reset_slots(num_slots);
+	image_hazard_rt_dirty_mask.reset_slots(num_slots);
+	bool any_rt_writable = false;
+	for (uint32_t s = 0; s < num_slots; ++s)
+	{
+		const bool external_img_barrier_consumer =
+		    (any_atomic_image_acquire || any_image_barrier_or_interlock) &&
+		    image_hazard_slots[s].is_rt_writable_storage;
+		if (!slot_is_read_only(s) || external_img_barrier_consumer)
+		{
+			uint8_t b = kImgHazFenceBeforeReadT | kImgHazFenceBeforeWriteT |
+			            kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD;
+			if (slot_may_have_atomic_write(s))
+				b |= kImgHazDevFenceBeforeReadT;
+			if (slot_may_have_atomic_access(s))
+				b |= kImgHazDevFenceBeforeWriteT;
+			if (external_img_barrier_consumer)
+			{
+				for (uint32_t u : slot_may_alias_ReadWrite[s])
+				{
+					image_hazard_all_dirty_mask.or_slot(u, kImgHazAllBits);
+					image_hazard_barrier_dirty_mask.or_slot(u, b);
+				}
+			}
+			else
+			{
+				image_hazard_all_dirty_mask.or_slot(s, kImgHazAllBits);
+				image_hazard_barrier_dirty_mask.or_slot(s, b);
+			}
+		}
+		if (image_hazard_slots[s].is_rt_writable_storage)
+		{
+			any_rt_writable = true;
+			uint8_t rb = kImgHazFenceBeforeReadT | kImgHazFenceBeforeWriteT |
+			             kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD;
+			if (image_hazard_slots[s].rt_format_atomic_capable)
+				rb |= kImgHazDevFenceBeforeReadT | kImgHazDevFenceBeforeWriteT;
+			for (uint32_t u : slot_may_alias_ReadWrite[s])
+				image_hazard_rt_dirty_mask.or_slot(u, rb);
+		}
+	}
+	if (any_rt_writable)
+		image_hazard_rt_dirty_mask.or_slot(0u, kImgHazAllBits);
+
+	// Pre-emission fenceability predicate (never calls expression_type() on un-emitted SPIRExpressions).
+	auto can_emit_fence_pre_emit = [&](uint32_t expr_id, bool is_atomic) -> bool {
+		if (!msl_options.readwrite_texture_fences)
+			return false;
+		if (is_atomic && !msl_options.supports_msl_version(3, 1))
+			return false;
+		if (!((msl_options.is_macos() && msl_options.supports_msl_version(1, 2)) ||
+		      (msl_options.is_ios() && msl_options.supports_msl_version(2, 0))))
+			return false;
+
+		uint32_t raw_id = expr_id;
+		if (is_atomic)
+			raw_id = unwrap_texel_ptr_image_id(raw_id);
+		for (uint32_t depth = 0; depth < 16 && raw_id != 0; ++depth)
+		{
+			auto sit = sampled_image_to_image.find(raw_id);
+			if (sit == sampled_image_to_image.end() || sit->second == raw_id)
+				break;
+			// Only unwrap OpSampledImage -> underlying image; keep OpLoad/OpCopyObject for type check.
+			auto tit = id_result_types.find(raw_id);
+			if (tit != id_result_types.end())
+			{
+				if (const auto *t = maybe_get<SPIRType>(tit->second))
+					if (t->basetype == SPIRType::Image)
+						break;
+			}
+			raw_id = sit->second;
+		}
+		if (raw_id == 0)
+			return false;
+
+		uint32_t tid = 0;
+		auto tit = id_result_types.find(raw_id);
+		if (tit != id_result_types.end())
+			tid = tit->second;
+		else if (const auto *v = maybe_get<SPIRVariable>(raw_id))
+			tid = v->basetype;
+		const SPIRType *t = unwrap_elem_image_type(tid);
+		if (!t || (t->basetype != SPIRType::Image && t->basetype != SPIRType::SampledImage))
+			return false;
+		if (t->image.dim == DimSubpassData || t->image.ms || is_depth_image(*t, raw_id))
+			return false;
+		if (t->image.dim == DimBuffer && msl_options.texture_buffer_native &&
+		    !msl_options.supports_msl_version(2, 1))
+			return false;
+
+		auto has_dyn_sampler = [&](uint32_t id) -> bool {
+			return id != 0 && has_extended_decoration(id, SPIRVCrossDecorationDynamicImageSampler);
+		};
+		if (has_dyn_sampler(expr_id) || has_dyn_sampler(raw_id))
+			return false;
+		if (needs_chroma_reconstruction(find_constexpr_sampler(expr_id)) ||
+		    needs_chroma_reconstruction(find_constexpr_sampler(raw_id)))
+			return false;
+
+		auto check_backing_id = [&](uint32_t vid) -> bool {
+			uint32_t cid = canonical_image_var_id(vid);
+			if (has_dyn_sampler(vid) || has_dyn_sampler(cid))
+				return false;
+			if (needs_chroma_reconstruction(find_constexpr_sampler(vid)) ||
+			    needs_chroma_reconstruction(find_constexpr_sampler(cid)))
+				return false;
+			if (is_atomic && (atomic_image_vars_emulated.count(vid) || atomic_image_vars_emulated.count(cid)))
+				return false;
+			return true;
+		};
+		auto pit = image_provenance_defs.find(raw_id);
+		if (pit != image_provenance_defs.end())
+			for (uint32_t vid : pit->second)
+				if (!check_backing_id(vid))
+					return false;
+		auto pit_orig = image_provenance_defs.find(expr_id);
+		if (pit_orig != image_provenance_defs.end())
+			for (uint32_t vid : pit_orig->second)
+				if (!check_backing_id(vid))
+					return false;
+		return true;
+	};
+
+	// Build call-graph DAG topological order (callers before callees via Kahn's algorithm).
+	std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> call_callees;
+	std::unordered_map<uint32_t, uint32_t> call_indegree;
+	for (uint32_t fid : visited_func_list)
+		call_indegree[fid] = 0u;
+	for (const auto &rb : reachable_blocks)
+	{
+		const auto &block = get<SPIRBlock>(rb.block_id);
+		for (const auto &inst : block.ops)
+		{
+			if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+				continue;
+			uint32_t callee_id = stream(inst)[2];
+			if (!visited_funcs.count(callee_id))
+				continue;
+			auto &ce = call_callees[rb.func_id];
+			if (std::find(ce.begin(), ce.end(), callee_id) == ce.end())
+			{
+				ce.push_back(callee_id);
+				call_indegree[callee_id]++;
+			}
+		}
+	}
+
+	std::vector<uint32_t> topo_order;
+	topo_order.reserve(visited_func_list.size());
+	std::vector<uint32_t> kahn_q;
+	for (uint32_t fid : visited_func_list)
+		if (call_indegree[fid] == 0u)
+			kahn_q.push_back(fid);
+	for (size_t qi = 0; qi < kahn_q.size(); ++qi)
+	{
+		uint32_t u = kahn_q[qi];
+		topo_order.push_back(u);
+		auto cit = call_callees.find(u);
+		if (cit == call_callees.end())
+			continue;
+		for (uint32_t v : cit->second)
+		{
+			if (--call_indegree[v] == 0u)
+				kahn_q.push_back(v);
+		}
+	}
+
+	std::unordered_set<uint32_t> topo_set(topo_order.begin(), topo_order.end());
+	std::vector<uint32_t> recursive_funcs;
+	for (uint32_t fid : visited_func_list)
+	{
+		if (!topo_set.count(fid))
+		{
+			recursive_funcs.push_back(fid);
+			auto &sum = func_image_hazard_summaries[fid];
+			sum.must_kill.reset_slots(num_slots);
+			sum.may_gen = image_hazard_all_dirty_mask;
+			sum.has_any_return = true;
+			sum.is_recursive = true;
+		}
+	}
+
+	// Shared monotone instruction step over a (must_kill, may_gen) pair or a live state vector.
+	const bool frag_stores_predicated = needs_frag_discard_checks();
+	auto apply_inst_kg = [&](uint32_t fid, const Instruction &inst,
+	                         ImageHazardVec *kill_acc, ImageHazardVec &gen_or_state) {
+		auto ops = stream(inst);
+		auto op = static_cast<Op>(inst.op);
+
+		auto apply_slot_kill = [&](uint32_t s, uint8_t kmask) {
+			if (kill_acc)
+				kill_acc->or_slot(s, kmask);
+			gen_or_state.clear_slot_mask(s, kmask);
+			const auto &sl = image_hazard_slots[s];
+			if (sl.kind == ImageHazardSlot::SlotKind::FuncParam && sl.concrete_global_slot != ~0u)
+			{
+				if (kill_acc)
+					kill_acc->or_slot(sl.concrete_global_slot, kmask);
+				gen_or_state.clear_slot_mask(sl.concrete_global_slot, kmask);
+			}
+		};
+
+		switch (op)
+		{
+		case OpImageRead:
+		case OpImageSparseRead:
+		case OpImageFetch:
+		case OpImageSparseFetch:
+		case OpImageSampleImplicitLod:
+		case OpImageSampleExplicitLod:
+		case OpImageSampleDrefImplicitLod:
+		case OpImageSampleDrefExplicitLod:
+		case OpImageSampleProjImplicitLod:
+		case OpImageSampleProjExplicitLod:
+		case OpImageSampleProjDrefImplicitLod:
+		case OpImageSampleProjDrefExplicitLod:
+		case OpImageGather:
+		case OpImageDrefGather:
+		case OpImageSparseSampleImplicitLod:
+		case OpImageSparseSampleExplicitLod:
+		case OpImageSparseSampleDrefImplicitLod:
+		case OpImageSparseSampleDrefExplicitLod:
+		case OpImageSparseSampleProjImplicitLod:
+		case OpImageSparseSampleProjExplicitLod:
+		case OpImageSparseSampleProjDrefImplicitLod:
+		case OpImageSparseSampleProjDrefExplicitLod:
+		case OpImageSparseGather:
+		case OpImageSparseDrefGather:
+		{
+			if (inst.length < 3 || is_subpass_expr(ops[2]))
+				break;
+			SmallVector<uint32_t, 4> tslots;
+			resolve_image_expr_slots(fid, ops[2], tslots);
+			// Phase 2: an unpredicated mem_device fence emitted on a
+			// texture read orders all prior device-memory image atomics of this invocation
+			// across every slot, clearing DevFenceBefore* globally while keeping per-texture
+			// FenceBefore* intact. Guarded on op != OpImageSparseRead because OpImageSparseRead
+			// falls through to CompilerGLSL without emitting a mem_device fence. Checked before
+			// apply_slot_kill so scalar is_must_slot reads also propagate the global DevFence clear.
+			if (!kill_acc && op != OpImageSparseRead &&
+			    msl_options.supports_msl_version(3, 2) &&
+			    can_emit_fence_pre_emit(ops[2], false))
+			{
+				bool need_f = false, need_d = false;
+				for (uint32_t s : tslots)
+				{
+					uint8_t b = gen_or_state.get(s);
+					if ((b & kImgHazFenceBeforeReadT) != 0u)
+						need_f = true;
+					if ((b & kImgHazDevFenceBeforeReadT) != 0u)
+						need_d = true;
+				}
+				if (need_f && need_d)
+					gen_or_state.clear_all_slots_mask(kImgHazDevFenceBeforeReadT | kImgHazDevFenceBeforeWriteT);
+			}
+			if (can_emit_fence_pre_emit(ops[2], false) && tslots.size() == 1u &&
+			    image_hazard_slots[tslots[0]].is_must_slot)
+			{
+				apply_slot_kill(tslots[0],
+				                kImgHazFenceBeforeReadT | kImgHazDevFenceBeforeReadT | kImgHazFenceBeforeReadD);
+			}
+			for (uint32_t s : tslots)
+				for (uint32_t u : slot_may_alias_ReadWrite[s])
+					gen_or_state.or_slot(u, kImgHazFenceBeforeWriteT | kImgHazFenceBeforeWriteD);
+			break;
+		}
+		case OpImageWrite:
+		{
+			if (inst.length < 1)
+				break;
+			SmallVector<uint32_t, 4> tslots;
+			resolve_image_expr_slots(fid, ops[0], tslots);
+			// Phase 2: unpredicated image write emitting mem_device clears
+			// DevFenceBefore* globally across all slots while preserving per-texture FenceBefore*.
+			if (!kill_acc && !frag_stores_predicated && msl_options.supports_msl_version(3, 2) &&
+			    can_emit_fence_pre_emit(ops[0], false))
+			{
+				bool need_f = false, need_d = false;
+				for (uint32_t s : tslots)
+				{
+					uint8_t b = gen_or_state.get(s);
+					if ((b & kImgHazFenceBeforeWriteT) != 0u)
+						need_f = true;
+					if ((b & kImgHazDevFenceBeforeWriteT) != 0u)
+						need_d = true;
+				}
+				if (need_f && need_d)
+					gen_or_state.clear_all_slots_mask(kImgHazDevFenceBeforeReadT | kImgHazDevFenceBeforeWriteT);
+			}
+			if (!frag_stores_predicated && can_emit_fence_pre_emit(ops[0], false) && tslots.size() == 1u &&
+			    image_hazard_slots[tslots[0]].is_must_slot)
+			{
+				apply_slot_kill(tslots[0],
+				                kImgHazFenceBeforeWriteT | kImgHazDevFenceBeforeWriteT | kImgHazDevFenceBeforeReadT);
+			}
+			for (uint32_t s : tslots)
+			{
+				for (uint32_t u : slot_may_alias_ReadWrite[s])
+					gen_or_state.or_slot(u, kImgHazFenceBeforeReadT | kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD);
+				for (uint32_t u : slot_may_alias_WAW[s])
+					gen_or_state.or_slot(u, kImgHazFenceBeforeWriteT);
+			}
+			break;
+		}
+		case OpAtomicLoad:
+		{
+			if (inst.length >= 3 && is_image_texel_ptr(ops[2]))
+			{
+				SmallVector<uint32_t, 4> tslots;
+				resolve_image_expr_slots(fid, ops[2], tslots);
+				if (can_emit_fence_pre_emit(ops[2], true) && tslots.size() == 1u &&
+				    image_hazard_slots[tslots[0]].is_must_slot)
+				{
+					apply_slot_kill(tslots[0], kImgHazFenceBeforeReadD);
+				}
+				for (uint32_t s : tslots)
+					for (uint32_t u : slot_may_alias_ReadWrite[s])
+						gen_or_state.or_slot(u, kImgHazFenceBeforeWriteT | kImgHazDevFenceBeforeWriteT);
+			}
+			if (inst.length >= 5 && atomic_acquires_image_memory(ops[4], 0u))
+				gen_or_state.join_from(image_hazard_barrier_dirty_mask);
+			break;
+		}
+		case OpAtomicStore:
+		case OpAtomicFlagClear:
+		case OpAtomicExchange:
+		case OpAtomicCompareExchange:
+		case OpAtomicCompareExchangeWeak:
+		case OpAtomicIIncrement:
+		case OpAtomicIDecrement:
+		case OpAtomicIAdd:
+		case OpAtomicFAddEXT:
+		case OpAtomicISub:
+		case OpAtomicSMin:
+		case OpAtomicUMin:
+		case OpAtomicSMax:
+		case OpAtomicUMax:
+		case OpAtomicAnd:
+		case OpAtomicOr:
+		case OpAtomicXor:
+		case OpAtomicFMinEXT:
+		case OpAtomicFMaxEXT:
+		case OpAtomicFlagTestAndSet:
+		{
+			uint32_t ptr_op = (op == OpAtomicStore || op == OpAtomicFlagClear) ? 0u : 2u;
+			if (inst.length > ptr_op && is_image_texel_ptr(ops[ptr_op]))
+			{
+				SmallVector<uint32_t, 4> tslots;
+				resolve_image_expr_slots(fid, ops[ptr_op], tslots);
+				if (!frag_stores_predicated && can_emit_fence_pre_emit(ops[ptr_op], true) && tslots.size() == 1u &&
+				    image_hazard_slots[tslots[0]].is_must_slot)
+				{
+					apply_slot_kill(tslots[0], kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD);
+				}
+				for (uint32_t s : tslots)
+					for (uint32_t u : slot_may_alias_ReadWrite[s])
+						gen_or_state.or_slot(u, kImgHazFenceBeforeReadT | kImgHazDevFenceBeforeReadT |
+						                        kImgHazFenceBeforeWriteT | kImgHazDevFenceBeforeWriteT);
+			}
+			uint32_t sem1 = 0u, sem2 = 0u;
+			if (op == OpAtomicStore || op == OpAtomicFlagClear)
+			{
+				if (inst.length >= 3)
+					sem1 = ops[2];
+			}
+			else if (op == OpAtomicCompareExchange || op == OpAtomicCompareExchangeWeak)
+			{
+				if (inst.length >= 5)
+					sem1 = ops[4];
+				if (inst.length >= 6)
+					sem2 = ops[5];
+			}
+			else if (inst.length >= 5)
+			{
+				sem1 = ops[4];
+			}
+			if (atomic_acquires_image_memory(sem1, sem2))
+				gen_or_state.join_from(image_hazard_barrier_dirty_mask);
+			break;
+		}
+		case OpMemoryBarrier:
+			if (inst.length >= 2 && !barrier_omits_image_memory(ops[1]))
+				gen_or_state.join_from(image_hazard_barrier_dirty_mask);
+			break;
+		case OpControlBarrier:
+			if (inst.length >= 3 && !barrier_omits_image_memory(ops[2]))
+				gen_or_state.join_from(image_hazard_barrier_dirty_mask);
+			break;
+		case OpBeginInvocationInterlockEXT:
+			// Overlapping fragments may have written or atomically updated writable/aliased images
+			// before this invocation enters the critical section.
+			gen_or_state.join_from(image_hazard_barrier_dirty_mask);
+			break;
+		case OpEndInvocationInterlockEXT:
+			break;
+		case OpTraceRayKHR:
+		case OpExecuteCallableKHR:
+		case OpReportIntersectionKHR:
+			gen_or_state.join_from(image_hazard_rt_dirty_mask);
+			break;
+		case OpFunctionCall:
+		{
+			if (inst.length < 3 || !visited_funcs.count(ops[2]))
+				break;
+			ImageHazardVec ck, cg;
+			remap_callee_hazard_summary(fid, ops[2], inst.length > 3 ? &ops[3] : nullptr,
+			                            inst.length > 3 ? inst.length - 3u : 0u, ck, cg);
+			if (kill_acc)
+				kill_acc->join_from(ck);
+			gen_or_state.apply_kill_gen(ck, cg);
+			break;
+		}
+		default:
+			break;
+		}
+	};
+
+	auto collect_block_succs = [&](const SPIRBlock &blk, const std::unordered_set<uint32_t> &rset,
+	                               SmallVector<uint32_t, 4> &out_succs) {
+		auto add_s = [&](uint32_t sb) {
+			if (sb != 0 && rset.count(sb) &&
+			    std::find(out_succs.begin(), out_succs.end(), sb) == out_succs.end())
+				out_succs.push_back(sb);
+		};
+		switch (blk.terminator)
+		{
+		case SPIRBlock::Direct:
+			add_s(blk.next_block);
+			break;
+		case SPIRBlock::Select:
+			add_s(blk.true_block);
+			add_s(blk.false_block);
+			break;
+		case SPIRBlock::MultiSelect:
+			add_s(blk.default_block);
+			for (const auto &c : blk.cases_32bit)
+				add_s(c.block);
+			for (const auto &c : blk.cases_64bit)
+				add_s(c.block);
+			break;
+		default:
+			break;
+		}
+	};
+
+	// Phase 1: Bottom-up distributive (must_kill, may_gen) summary computation on the call DAG.
+	for (size_t ti = topo_order.size(); ti > 0; --ti)
+	{
+		uint32_t fid = topo_order[ti - 1];
+		const auto &func = get<SPIRFunction>(fid);
+		auto &summary = func_image_hazard_summaries[fid];
+		summary.must_kill.reset_slots(num_slots);
+		summary.may_gen.reset_slots(num_slots);
+		summary.has_any_return = false;
+		summary.is_recursive = false;
+		if (func.blocks.empty())
+			continue;
+
+		auto cfg_itr = function_cfgs.find(fid);
+		const CFG *cfg = (cfg_itr != function_cfgs.end()) ? cfg_itr->second.get() : nullptr;
+		std::unordered_set<uint32_t> rset;
+		for (uint32_t bid : func.blocks)
+			if (!cfg || cfg->is_reachable(bid))
+				rset.insert(bid);
+		uint32_t entry_bid = func.blocks[0];
+		if (!rset.count(entry_bid))
+			continue;
+
+		std::unordered_map<uint32_t, ImageHazardVec> in_k, in_g;
+		std::unordered_set<uint32_t> bvisited;
+		std::vector<uint32_t> wl;
+		in_k[entry_bid].reset_slots(num_slots);
+		in_g[entry_bid].reset_slots(num_slots);
+		bvisited.insert(entry_bid);
+		wl.push_back(entry_bid);
+
+		for (size_t wi = 0; wi < wl.size(); ++wi)
+		{
+			uint32_t bid = wl[wi];
+			const auto &blk = get<SPIRBlock>(bid);
+			ImageHazardVec cur_k = in_k[bid];
+			ImageHazardVec cur_g = in_g[bid];
+			for (const auto &inst : blk.ops)
+				apply_inst_kg(fid, inst, &cur_k, cur_g);
+
+			SmallVector<uint32_t, 4> succs;
+			collect_block_succs(blk, rset, succs);
+			for (uint32_t sb : succs)
+			{
+				if (bvisited.insert(sb).second)
+				{
+					in_k[sb] = cur_k;
+					in_g[sb] = cur_g;
+					wl.push_back(sb);
+				}
+				else
+				{
+					bool ck = in_k[sb].intersect_from(cur_k);
+					bool cg = in_g[sb].join_from(cur_g);
+					if (ck || cg)
+						wl.push_back(sb);
+				}
+			}
+		}
+
+		for (uint32_t bid : func.blocks)
+		{
+			if (!bvisited.count(bid))
+				continue;
+			const auto &blk = get<SPIRBlock>(bid);
+			if (blk.terminator != SPIRBlock::Return)
+				continue;
+			ImageHazardVec cur_k = in_k[bid];
+			ImageHazardVec cur_g = in_g[bid];
+			for (const auto &inst : blk.ops)
+				apply_inst_kg(fid, inst, &cur_k, cur_g);
+			if (!summary.has_any_return)
+			{
+				summary.must_kill = std::move(cur_k);
+				summary.may_gen = std::move(cur_g);
+				summary.has_any_return = true;
+			}
+			else
+			{
+				summary.must_kill.intersect_from(cur_k);
+				summary.may_gen.join_from(cur_g);
+			}
+		}
+	}
+
+	// Phase 2: Top-down caller->callee entry propagation + intra-function forward CFG fixed-point.
+	std::unordered_map<uint32_t, ImageHazardVec> func_entry_hazards;
+	for (uint32_t fid : visited_func_list)
+		func_entry_hazards[fid].reset_slots(num_slots);
+
+	{
+		ExecutionModel em = get_execution_model();
+		bool is_subordinate_rt = (em == ExecutionModelIntersectionKHR || em == ExecutionModelAnyHitKHR ||
+		                          em == ExecutionModelClosestHitKHR || em == ExecutionModelMissKHR ||
+		                          em == ExecutionModelCallableKHR);
+		if (is_subordinate_rt)
+			func_entry_hazards[ir.default_entry_point] = image_hazard_rt_dirty_mask;
+		// ExecutionModelRayGenerationKHR and all non-RT stages start Clean (0x00).
+	}
+	if (ir.is_library_module)
+		for (uint32_t export_id : ir.library_exported_functions)
+			if (func_entry_hazards.count(export_id))
+				func_entry_hazards[export_id] = image_hazard_all_dirty_mask;
+	for (uint32_t rfid : recursive_funcs)
+		func_entry_hazards[rfid] = image_hazard_all_dirty_mask;
+
+	std::vector<uint32_t> phase2_order = topo_order;
+	for (uint32_t rfid : recursive_funcs)
+		phase2_order.push_back(rfid);
+
+	for (uint32_t fid : phase2_order)
+	{
+		const auto &func = get<SPIRFunction>(fid);
+		if (func.blocks.empty())
+			continue;
+		auto cfg_itr = function_cfgs.find(fid);
+		const CFG *cfg = (cfg_itr != function_cfgs.end()) ? cfg_itr->second.get() : nullptr;
+		std::unordered_set<uint32_t> rset;
+		for (uint32_t bid : func.blocks)
+			if (!cfg || cfg->is_reachable(bid))
+				rset.insert(bid);
+		uint32_t entry_bid = func.blocks[0];
+		if (!rset.count(entry_bid))
+			continue;
+
+		std::unordered_set<uint32_t> bvisited;
+		std::vector<uint32_t> wl;
+		block_entry_image_hazards[entry_bid] = func_entry_hazards[fid];
+		bvisited.insert(entry_bid);
+		wl.push_back(entry_bid);
+
+		for (size_t wi = 0; wi < wl.size(); ++wi)
+		{
+			uint32_t bid = wl[wi];
+			const auto &blk = get<SPIRBlock>(bid);
+			ImageHazardVec cur = block_entry_image_hazards[bid];
+			for (const auto &inst : blk.ops)
+			{
+				if (static_cast<Op>(inst.op) == OpFunctionCall && inst.length >= 3)
+				{
+					auto ops = stream(inst);
+					uint32_t callee_id = ops[2];
+					auto feit = func_entry_hazards.find(callee_id);
+					if (feit != func_entry_hazards.end())
+					{
+						// Push global slot hazards + mapped actual-argument hazards into callee entry.
+						for (uint32_t gs = 0; gs < num_global_slots; ++gs)
+						{
+							uint8_t b = cur.get(gs);
+							if (b != 0u)
+								feit->second.or_slot(gs, b);
+						}
+						const auto &callee = get<SPIRFunction>(callee_id);
+						uint32_t num_args = inst.length - 3u;
+						for (uint32_t k = 0; k < callee.arguments.size(); ++k)
+						{
+							if (callee.arguments[k].alias_global_variable)
+								continue;
+							uint64_t pkey = (uint64_t(callee_id) << 32u) | uint64_t(k);
+							auto pit = image_func_param_slots.find(pkey);
+							if (pit == image_func_param_slots.end())
+								continue;
+							if (k >= num_args)
+							{
+								feit->second.or_slot(pit->second, cur.get(0u));
+								continue;
+							}
+							SmallVector<uint32_t, 4> arg_slots;
+							resolve_image_expr_slots(fid, ops[3u + k], arg_slots);
+							for (uint32_t as : arg_slots)
+							{
+								uint8_t b = cur.get(as);
+								if (b != 0u)
+									feit->second.or_slot(pit->second, b);
+							}
+						}
+					}
+				}
+				apply_inst_kg(fid, inst, nullptr, cur);
+			}
+
+			SmallVector<uint32_t, 4> succs;
+			collect_block_succs(blk, rset, succs);
+			for (uint32_t sb : succs)
+			{
+				if (bvisited.insert(sb).second)
+				{
+					block_entry_image_hazards[sb] = cur;
+					wl.push_back(sb);
+				}
+				else if (block_entry_image_hazards[sb].join_from(cur))
+				{
+					wl.push_back(sb);
+				}
+			}
+		}
+	}
+}
+
+uint32_t CompilerMSL::unwrap_combined_image_id(uint32_t expr_id) const
+{
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(expr_id))
+		return combined->image;
+	return expr_id;
+}
+
+uint32_t CompilerMSL::unwrap_texel_ptr_image_id(uint32_t expr_id) const
+{
+	uint32_t cur = expr_id;
+	for (uint32_t depth = 0; depth < 16 && cur != 0; ++depth)
+	{
+		auto tit = texel_ptr_to_image.find(cur);
+		if (tit != texel_ptr_to_image.end())
+			return tit->second;
+		auto cit = image_copy_object_src.find(cur);
+		if (cit == image_copy_object_src.end() || cit->second == cur)
+			break;
+		cur = cit->second;
+	}
+	return expr_id;
+}
+
+uint32_t CompilerMSL::unwrap_copy_object_id(uint32_t expr_id) const
+{
+	uint32_t cur = expr_id;
+	for (uint32_t depth = 0; depth < 16 && cur != 0; ++depth)
+	{
+		auto cit = image_copy_object_src.find(cur);
+		if (cit == image_copy_object_src.end() || cit->second == cur)
+			break;
+		cur = cit->second;
+	}
+	return cur;
+}
+
+bool CompilerMSL::try_resolve_constant_image_key(uint32_t img_id, FencedImageKey &out_key) const
+{
+	SmallVector<const ImageConstStep *> steps;
+	uint32_t cur = img_id;
+	for (uint32_t depth = 0; depth < 32; depth++)
+	{
+		if (auto *v = maybe_get<SPIRVariable>(cur))
+		{
+			if (v->storage == StorageClassFunction && v->basevariable == 0)
+				return false;
+			out_key.var_id = canonical_image_var_id(cur);
+			out_key.has_sb = try_get_image_set_binding(out_key.var_id, out_key.sb);
+			out_key.const_indices.clear();
+			for (size_t i = steps.size(); i > 0; --i)
+			{
+				const auto &idxs = steps[i - 1]->const_indices;
+				out_key.const_indices.insert(out_key.const_indices.end(), idxs.begin(), idxs.end());
+			}
+			return true;
+		}
+		auto sit = image_const_steps.find(cur);
+		if (sit == image_const_steps.end())
+			return false;
+		if (!sit->second.const_indices.empty())
+			steps.push_back(&sit->second);
+		cur = sit->second.src_id;
+	}
+	return false;
+}
+
+bool CompilerMSL::try_resolve_dynamic_ssa_key(uint32_t img_id, DynamicSSAFenceKey &out_key) const
+{
+	SmallVector<const ImageDynStep *, 4> steps;
+	uint32_t cur = unwrap_combined_image_id(img_id);
+	for (uint32_t depth = 0; depth < 32; ++depth)
+	{
+		if (auto *v = maybe_get<SPIRVariable>(cur))
+		{
+			if (v->storage == StorageClassFunction && v->basevariable == 0)
+				return false;
+			out_key.var_id = canonical_image_var_id(cur);
+			out_key.index_ssa_ids.clear();
+			for (size_t i = steps.size(); i > 0; --i)
+				for (uint32_t idx_id : steps[i - 1]->index_ssa_ids)
+					out_key.index_ssa_ids.push_back(idx_id);
+			return !out_key.index_ssa_ids.empty();
+		}
+		auto sit = image_dyn_steps.find(cur);
+		if (sit == image_dyn_steps.end())
+			return false;
+		if (!sit->second.index_ssa_ids.empty())
+			steps.push_back(&sit->second);
+		cur = sit->second.src_id;
+	}
+	return false;
+}
+
+bool CompilerMSL::barrier_omits_image_memory(uint32_t id_mem_sem) const
+{
+	if (id_mem_sem == 0)
+		return false;
+	const auto *c = maybe_get<SPIRConstant>(id_mem_sem);
+	if (!c || c->specialization)
+		return false;
+	return (c->scalar() & MemorySemanticsImageMemoryMask) == 0u;
+}
+
+void CompilerMSL::resolve_image_expr_slots(uint32_t func_id, uint32_t expr_id,
+                                           SmallVector<uint32_t, 4> &out_slots) const
+{
+	out_slots.clear();
+	if (image_hazard_slots.empty())
+		return;
+	uint32_t raw_id = unwrap_combined_image_id(expr_id);
+	auto push_u = [&](uint32_t s) {
+		if (std::find(out_slots.begin(), out_slots.end(), s) == out_slots.end())
+			out_slots.push_back(s);
+	};
+
+	// Exact scalar or constant-indexed array element.
+	FencedImageKey fkey;
+	if (try_resolve_constant_image_key(raw_id, fkey))
+	{
+		auto sit = image_scalar_var_slots.find(fkey.var_id);
+		if (sit != image_scalar_var_slots.end())
+		{
+			push_u(sit->second);
+			return;
+		}
+		if (!fkey.const_indices.empty())
+		{
+			auto cit = image_array_const_slots.find(fkey);
+			if (cit != image_array_const_slots.end())
+			{
+				push_u(cit->second);
+				return;
+			}
+		}
+		auto wit = image_array_wildcard_slots.find(fkey.var_id);
+		if (wit != image_array_wildcard_slots.end())
+		{
+			push_u(wit->second);
+			return;
+		}
+		push_u(0u);
+		return;
+	}
+
+	// Direct dynamic-indexed access chain on a single global array variable -> ArrayWildcard.
+	DynamicSSAFenceKey dkey;
+	if (try_resolve_dynamic_ssa_key(raw_id, dkey))
+	{
+		auto wit = image_array_wildcard_slots.find(dkey.var_id);
+		if (wit != image_array_wildcard_slots.end())
+		{
+			push_u(wit->second);
+			return;
+		}
+		auto sit = image_scalar_var_slots.find(dkey.var_id);
+		if (sit != image_scalar_var_slots.end())
+		{
+			push_u(sit->second);
+			return;
+		}
+	}
+
+	// Local globals, FuncParams, OpPhi, OpSelect, or helper return provenance.
+	auto add_global_var = [&](uint32_t vid) {
+		uint32_t cid = canonical_image_var_id(vid);
+		auto sit = image_scalar_var_slots.find(cid);
+		if (sit != image_scalar_var_slots.end())
+		{
+			push_u(sit->second);
+			return;
+		}
+		auto wit = image_array_wildcard_slots.find(cid);
+		if (wit != image_array_wildcard_slots.end())
+		{
+			push_u(wit->second);
+			return;
+		}
+		push_u(0u);
+	};
+
+	auto lgit = image_local_global_defs.find(raw_id);
+	if (lgit != image_local_global_defs.end())
+		for (uint32_t vid : lgit->second)
+			add_global_var(vid);
+
+	if (func_id != 0)
+	{
+		auto lpit = image_local_param_deps.find(raw_id);
+		if (lpit != image_local_param_deps.end())
+		{
+			for (uint32_t pidx : lpit->second)
+			{
+				uint64_t pkey = (uint64_t(func_id) << 32u) | uint64_t(pidx);
+				auto psit = image_func_param_slots.find(pkey);
+				if (psit != image_func_param_slots.end())
+					push_u(psit->second);
+				else
+					push_u(0u);
+			}
+		}
+	}
+
+	if (out_slots.empty())
+	{
+		auto pit = image_provenance_defs.find(raw_id);
+		if (pit != image_provenance_defs.end())
+			for (uint32_t vid : pit->second)
+				add_global_var(vid);
+	}
+
+	if (image_expr_has_unresolved.count(raw_id) || image_expr_has_unresolved.count(expr_id) || out_slots.empty())
+		push_u(0u);
+}
+
+void CompilerMSL::remap_callee_hazard_summary(uint32_t caller_func_id, uint32_t callee_id,
+                                              const uint32_t *call_args, uint32_t num_args,
+                                              ImageHazardVec &out_kill, ImageHazardVec &out_gen) const
+{
+	const uint32_t num_slots = uint32_t(image_hazard_slots.size());
+	out_kill.reset_slots(num_slots);
+	out_gen.reset_slots(num_slots);
+	auto sit = func_image_hazard_summaries.find(callee_id);
+	if (sit == func_image_hazard_summaries.end())
+		return;
+	const auto &sum = sit->second;
+	if (!sum.has_any_return)
+		return;
+	if (sum.is_recursive)
+	{
+		out_gen = image_hazard_all_dirty_mask;
+		return;
+	}
+
+	// Copy non-FuncParam (global) must_kill / may_gen directly and propagate global may_gen
+	// hazards onto aliasing caller FuncParam slots so helpers reading a parameter after a callee
+	// mutates/atomics/barriers an aliasing global image never elide required fences.
+	for (uint32_t s = 0; s < num_slots; ++s)
+	{
+		if (image_hazard_slots[s].kind == ImageHazardSlot::SlotKind::FuncParam)
+			continue;
+		if (image_hazard_slots[s].is_must_slot)
+		{
+			uint8_t kb = sum.must_kill.get(s);
+			if (kb != 0u)
+				out_kill.or_slot(s, kb);
+		}
+		uint8_t gb = sum.may_gen.get(s);
+		if (gb != 0u)
+		{
+			out_gen.or_slot(s, gb);
+			if (s != 0u)
+			{
+				if (s < slot_may_alias_ReadWrite.size())
+					for (uint32_t u : slot_may_alias_ReadWrite[s])
+						if (image_hazard_slots[u].kind == ImageHazardSlot::SlotKind::FuncParam &&
+						    image_hazard_slots[u].func_id == caller_func_id)
+							out_gen.or_slot(u, gb);
+				if ((gb & kImgHazFenceBeforeReadT) != 0u && s < slot_may_alias_WAW.size())
+					for (uint32_t u : slot_may_alias_WAW[s])
+						if (image_hazard_slots[u].kind == ImageHazardSlot::SlotKind::FuncParam &&
+						    image_hazard_slots[u].func_id == caller_func_id)
+							out_gen.or_slot(u, kImgHazFenceBeforeWriteT);
+			}
+			else
+			{
+				for (uint32_t u = 0; u < num_slots; ++u)
+					if (image_hazard_slots[u].kind == ImageHazardSlot::SlotKind::FuncParam &&
+					    image_hazard_slots[u].func_id == caller_func_id &&
+					    image_hazard_slots[u].has_unresolved_prov)
+						out_gen.or_slot(u, gb);
+			}
+		}
+	}
+
+	// Map callee FuncParam slots onto actual call-site argument slots (and their aliases).
+	const auto &callee = get<SPIRFunction>(callee_id);
+	for (uint32_t k = 0; k < callee.arguments.size(); ++k)
+	{
+		if (callee.arguments[k].alias_global_variable)
+			continue;
+		uint64_t pkey = (uint64_t(callee_id) << 32u) | uint64_t(k);
+		auto pit = image_func_param_slots.find(pkey);
+		if (pit == image_func_param_slots.end())
+			continue;
+		uint32_t pslot = pit->second;
+		uint8_t pk = sum.must_kill.get(pslot);
+		uint8_t pg = sum.may_gen.get(pslot);
+		if (pk == 0u && pg == 0u)
+			continue;
+
+		SmallVector<uint32_t, 4> arg_slots;
+		if (call_args && k < num_args)
+			resolve_image_expr_slots(caller_func_id, call_args[k], arg_slots);
+		else
+			arg_slots.push_back(0u);
+
+		// Only transfer must_kill if both formal param and actual arg are concrete Must-slots.
+		if (pk != 0u && image_hazard_slots[pslot].is_must_slot && arg_slots.size() == 1u &&
+		    image_hazard_slots[arg_slots[0]].is_must_slot)
+		{
+			out_kill.or_slot(arg_slots[0], pk);
+			if (image_hazard_slots[arg_slots[0]].kind == ImageHazardSlot::SlotKind::FuncParam &&
+			    image_hazard_slots[arg_slots[0]].concrete_global_slot != ~0u)
+				out_kill.or_slot(image_hazard_slots[arg_slots[0]].concrete_global_slot, pk);
+		}
+
+		if (pg != 0u)
+		{
+			for (uint32_t a : arg_slots)
+			{
+				for (uint32_t u : slot_may_alias_ReadWrite[a])
+					out_gen.or_slot(u, pg);
+				if ((pg & kImgHazFenceBeforeReadT) != 0u)
+					for (uint32_t u : slot_may_alias_WAW[a])
+						out_gen.or_slot(u, kImgHazFenceBeforeWriteT);
+			}
+		}
+	}
+}
+
+bool CompilerMSL::can_emit_image_fence(uint32_t img_id)
+{
+	if (!((msl_options.is_macos() && msl_options.supports_msl_version(1, 2)) ||
+	      (msl_options.is_ios() && msl_options.supports_msl_version(2, 0))))
+		return false;
+
+	uint32_t raw_id = unwrap_combined_image_id(img_id);
+	if (raw_id == 0)
+		return false;
+
+	const auto &type = expression_type(raw_id);
+	if (type.basetype != SPIRType::Image && type.basetype != SPIRType::SampledImage)
+		return false;
+	if (type.image.dim == DimSubpassData || type.image.ms || is_depth_image(type, raw_id))
+		return false;
+	if (type.image.dim == DimBuffer && msl_options.texture_buffer_native &&
+	    !msl_options.supports_msl_version(2, 1))
+		return false;
+
+	auto has_dyn_sampler = [&](uint32_t id) -> bool {
+		return id != 0 && has_extended_decoration(id, SPIRVCrossDecorationDynamicImageSampler);
+	};
+	if (has_dyn_sampler(img_id) || has_dyn_sampler(raw_id))
+		return false;
+
+	if (needs_chroma_reconstruction(find_constexpr_sampler(img_id)) ||
+	    needs_chroma_reconstruction(find_constexpr_sampler(raw_id)))
+		return false;
+
+	if (auto *p_var = maybe_get_backing_variable(raw_id))
+	{
+		uint32_t cid = p_var->basevariable ? uint32_t(p_var->basevariable) : canonical_image_var_id(p_var->self);
+		if (has_dyn_sampler(p_var->self) || has_dyn_sampler(cid))
+			return false;
+		if (needs_chroma_reconstruction(find_constexpr_sampler(cid)) ||
+		    needs_chroma_reconstruction(find_constexpr_sampler(p_var->self)))
+			return false;
+	}
+
+	auto pit = image_provenance_defs.find(raw_id);
+	if (pit != image_provenance_defs.end())
+	{
+		for (uint32_t vid : pit->second)
+		{
+			uint32_t cid = canonical_image_var_id(vid);
+			if (has_dyn_sampler(vid) || has_dyn_sampler(cid))
+				return false;
+			if (needs_chroma_reconstruction(find_constexpr_sampler(vid)) ||
+			    needs_chroma_reconstruction(find_constexpr_sampler(cid)))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+bool CompilerMSL::is_image_read_only(uint32_t img_id)
+{
+	img_id = unwrap_combined_image_id(img_id);
+	const auto &type = expression_type(img_id);
+	if (type.image.dim == DimSubpassData)
+		return true;
+
+	const bool rt_stage = is_ray_tracing_stage();
+	if (!image_hazard_slots.empty())
+	{
+		SmallVector<uint32_t, 4> slots;
+		resolve_image_expr_slots(current_function ? uint32_t(current_function->self) : 0u, img_id, slots);
+		for (uint32_t s : slots)
+		{
+			if (image_hazard_all_dirty_mask.get(s) != 0u ||
+			    (rt_stage && image_hazard_rt_dirty_mask.get(s) != 0u))
+				return false;
+		}
+	}
+	if (!rt_stage && !any_image_written_reachable && !any_unresolved_image_write)
+		return true;
+
+	if (any_unresolved_image_write)
+		return false;
+
+	bool any_root = false;
+	auto check_var_written = [&](uint32_t var_id) -> bool {
+		any_root = true;
+		uint32_t cid = canonical_image_var_id(var_id);
+		// Cross-stage RT invocations share descriptor bindings across separate shader modules
+		// (rgen/chit/miss/ahit/isect/call); a writable storage image (sampled == 2) lacking
+		// NonWritable in input SPIR-V may be written by another RT stage even when this single
+		// module only reads it (and fixup_image_load_store_access() speculatively adds NonWritable).
+		if (rt_stage && type.image.sampled == 2 &&
+		    !spirv_orig_nonwritable_image_vars.count(var_id) &&
+		    !spirv_orig_nonwritable_image_vars.count(cid))
+			return true;
+		if (written_image_vars.count(var_id) || written_image_vars.count(cid))
+			return true;
+		if (any_aliased_image_written && !is_image_var_restrict(var_id))
+			return true;
+		if (any_non_restrict_image_written && is_image_var_aliased(var_id))
+			return true;
+		SetBindingPair sb{};
+		if ((try_get_image_set_binding(cid, sb) || try_get_image_set_binding(var_id, sb)) &&
+		    written_image_bindings.count(sb))
+			return true;
+		return false;
+	};
+
+	auto pit = image_provenance_defs.find(img_id);
+	if (pit != image_provenance_defs.end())
+	{
+		for (uint32_t var_id : pit->second)
+			if (check_var_written(var_id))
+				return false;
+	}
+	if (auto *bv = maybe_get_backing_variable(img_id))
+	{
+		if (bv->storage != StorageClassFunction || bv->basevariable != 0)
+		{
+			if (check_var_written(bv->self))
+				return false;
+		}
+	}
+
+	return any_root;
+}
+
+bool CompilerMSL::slot_is_read_only(uint32_t slot_idx) const
+{
+	if (slot_idx == 0u || slot_idx >= image_hazard_slots.size())
+		return false;
+	const auto &sl = image_hazard_slots[slot_idx];
+	if (is_ray_tracing_stage() && sl.is_rt_writable_storage)
+		return false;
+	if (any_unresolved_image_write)
+		return false;
+	if (sl.kind == ImageHazardSlot::SlotKind::FuncParam)
+		return false;
+	if (written_image_vars.count(sl.var_id))
+		return false;
+	if (sl.has_sb && written_image_bindings.count(sl.sb))
+		return false;
+	if (any_aliased_image_written && !sl.is_restrict)
+		return false;
+	if (any_non_restrict_image_written && sl.is_aliased)
+		return false;
+	return true;
+}
+
+bool CompilerMSL::slot_may_have_atomic_write(uint32_t slot_idx) const
+{
+	if (!any_atomic_image_written && !any_unresolved_atomic_image_write)
+		return false;
+	if (any_unresolved_atomic_image_write || slot_idx == 0u || slot_idx >= image_hazard_slots.size())
+		return true;
+	const auto &sl = image_hazard_slots[slot_idx];
+	if (sl.kind == ImageHazardSlot::SlotKind::FuncParam)
+		return true;
+	if (atomic_written_image_vars.count(sl.var_id))
+		return true;
+	if (sl.has_sb && atomic_written_image_bindings.count(sl.sb))
+		return true;
+	if (any_aliased_atomic_image_written && !sl.is_restrict)
+		return true;
+	if (any_non_restrict_atomic_image_written && sl.is_aliased)
+		return true;
+	return false;
+}
+
+bool CompilerMSL::slot_may_have_atomic_access(uint32_t slot_idx) const
+{
+	if (slot_may_have_atomic_write(slot_idx))
+		return true;
+	if (!any_atomic_image_read_reachable && !any_unresolved_atomic_image_read)
+		return false;
+	if (any_unresolved_atomic_image_read || slot_idx == 0u || slot_idx >= image_hazard_slots.size())
+		return true;
+	const auto &sl = image_hazard_slots[slot_idx];
+	if (sl.kind == ImageHazardSlot::SlotKind::FuncParam)
+		return true;
+	if (atomic_read_image_vars.count(sl.var_id))
+		return true;
+	if (sl.has_sb && atomic_read_image_bindings.count(sl.sb))
+		return true;
+	if (any_aliased_atomic_image_read && !sl.is_restrict)
+		return true;
+	if (any_non_restrict_atomic_image_read && sl.is_aliased)
+		return true;
+	return false;
+}
+
+void CompilerMSL::invalidate_bb_ssa_fences_for_slots(const SmallVector<uint32_t, 4> &target_slots,
+                                                     bool clear_read_clean, bool clear_atomic_clean)
+{
+	if ((!clear_read_clean || bb_fenced_ssa_clean.empty()) &&
+	    (!clear_atomic_clean || bb_fenced_ssa_atomic_clean.empty()))
+		return;
+
+	auto erase_matching = [&](std::unordered_set<DynamicSSAFenceKey, DynamicSSAFenceKeyHasher> &cache) {
+		if (cache.empty())
+			return;
+		for (auto it = cache.begin(); it != cache.end();)
+		{
+			auto wit = image_array_wildcard_slots.find(it->var_id);
+			uint32_t key_slot = (wit != image_array_wildcard_slots.end()) ? wit->second : 0u;
+			bool hit = (key_slot == 0u);
+			for (uint32_t ts : target_slots)
+			{
+				if (hit)
+					break;
+				const auto &aliases = slot_may_alias_ReadWrite[ts];
+				if (std::find(aliases.begin(), aliases.end(), key_slot) != aliases.end())
+					hit = true;
+			}
+			if (hit)
+				it = cache.erase(it);
+			else
+				++it;
+		}
+	};
+
+	if (clear_read_clean)
+		erase_matching(bb_fenced_ssa_clean);
+	if (clear_atomic_clean)
+		erase_matching(bb_fenced_ssa_atomic_clean);
+}
+
+void CompilerMSL::invalidate_bb_ssa_fences_for_mask(const ImageHazardVec &gen_mask)
+{
+	if (bb_fenced_ssa_clean.empty() && bb_fenced_ssa_atomic_clean.empty())
+		return;
+	auto erase_by_bits = [&](std::unordered_set<DynamicSSAFenceKey, DynamicSSAFenceKeyHasher> &cache, uint8_t bits) {
+		for (auto it = cache.begin(); it != cache.end();)
+		{
+			auto wit = image_array_wildcard_slots.find(it->var_id);
+			uint32_t key_slot = (wit != image_array_wildcard_slots.end()) ? wit->second : 0u;
+			if ((gen_mask.get(key_slot) & bits) != 0u || (gen_mask.get(0u) & bits) != 0u)
+				it = cache.erase(it);
+			else
+				++it;
+		}
+	};
+	erase_by_bits(bb_fenced_ssa_clean, kImgHazFenceBeforeReadT | kImgHazDevFenceBeforeReadT);
+	erase_by_bits(bb_fenced_ssa_atomic_clean, kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD);
+}
+
+void CompilerMSL::query_emit_image_read_t_fence(uint32_t img_id, bool &need_fence, bool &need_dev_fence,
+                                                SmallVector<uint32_t, 4> &out_slots,
+                                                DynamicSSAFenceKey &out_dyn_key, bool &out_has_dyn_key) const
+{
+	need_fence = false;
+	need_dev_fence = false;
+	out_has_dyn_key = false;
+	uint32_t fid = current_function ? uint32_t(current_function->self) : 0u;
+	resolve_image_expr_slots(fid, img_id, out_slots);
+	for (uint32_t s : out_slots)
+	{
+		uint8_t b = current_image_hazard_state.get(s);
+		if ((b & kImgHazFenceBeforeReadT) != 0u)
+			need_fence = true;
+		if ((b & kImgHazDevFenceBeforeReadT) != 0u)
+			need_dev_fence = true;
+	}
+	if (out_slots.size() == 1u &&
+	    image_hazard_slots[out_slots[0]].kind == ImageHazardSlot::SlotKind::ArrayWildcard &&
+	    try_resolve_dynamic_ssa_key(img_id, out_dyn_key))
+	{
+		out_has_dyn_key = true;
+		if (bb_fenced_ssa_clean.count(out_dyn_key))
+		{
+			need_fence = false;
+			need_dev_fence = false;
+		}
+	}
+}
+
+void CompilerMSL::apply_emit_image_read_t(const SmallVector<uint32_t, 4> &target_slots,
+                                          const DynamicSSAFenceKey &dyn_key, bool has_dyn_key,
+                                          bool did_fence, bool did_dev_fence)
+{
+	if (did_fence && target_slots.size() == 1u)
+	{
+		uint32_t s = target_slots[0];
+		const auto &sl = image_hazard_slots[s];
+		if (sl.is_must_slot)
+		{
+			uint8_t kmask = kImgHazFenceBeforeReadT | kImgHazDevFenceBeforeReadT | kImgHazFenceBeforeReadD;
+			if (did_dev_fence || !msl_options.supports_msl_version(3, 2))
+				kmask = kImgHazAllBits;
+			current_image_hazard_state.clear_slot_mask(s, kmask);
+			if (sl.kind == ImageHazardSlot::SlotKind::FuncParam && sl.concrete_global_slot != ~0u)
+				current_image_hazard_state.clear_slot_mask(sl.concrete_global_slot, kmask);
+		}
+		else if (sl.kind == ImageHazardSlot::SlotKind::ArrayWildcard && has_dyn_key)
+		{
+			// CRITICAL SOUNDNESS: NEVER strong-kill ArrayWildcard in current_image_hazard_state;
+			// only intra-BB identical-SSA-index chains coalesce consecutive dynamic reads.
+			bb_fenced_ssa_clean.insert(dyn_key);
+		}
+	}
+	for (uint32_t s : target_slots)
+		for (uint32_t u : slot_may_alias_ReadWrite[s])
+			current_image_hazard_state.or_slot(u, kImgHazFenceBeforeWriteT | kImgHazFenceBeforeWriteD);
+	invalidate_bb_ssa_fences_for_slots(target_slots, false, true);
+}
+
+void CompilerMSL::query_emit_image_write_t_fence(uint32_t img_id, bool &need_fence, bool &need_dev_fence,
+                                                 SmallVector<uint32_t, 4> &out_slots) const
+{
+	need_fence = false;
+	need_dev_fence = false;
+	uint32_t fid = current_function ? uint32_t(current_function->self) : 0u;
+	resolve_image_expr_slots(fid, img_id, out_slots);
+	for (uint32_t s : out_slots)
+	{
+		uint8_t b = current_image_hazard_state.get(s);
+		if ((b & kImgHazFenceBeforeWriteT) != 0u)
+			need_fence = true;
+		if ((b & kImgHazDevFenceBeforeWriteT) != 0u)
+			need_dev_fence = true;
+	}
+}
+
+void CompilerMSL::apply_emit_image_write_t(const SmallVector<uint32_t, 4> &target_slots,
+                                           bool is_predicated, bool did_fence, bool did_dev_fence)
+{
+	if (did_fence && !is_predicated && target_slots.size() == 1u)
+	{
+		uint32_t s = target_slots[0];
+		const auto &sl = image_hazard_slots[s];
+		if (sl.is_must_slot)
+		{
+			uint8_t kmask = kImgHazFenceBeforeWriteT | kImgHazDevFenceBeforeWriteT | kImgHazDevFenceBeforeReadT;
+			if (did_dev_fence || !msl_options.supports_msl_version(3, 2))
+				kmask = kImgHazAllBits;
+			current_image_hazard_state.clear_slot_mask(s, kmask);
+			if (sl.kind == ImageHazardSlot::SlotKind::FuncParam && sl.concrete_global_slot != ~0u)
+				current_image_hazard_state.clear_slot_mask(sl.concrete_global_slot, kmask);
+		}
+	}
+	for (uint32_t s : target_slots)
+	{
+		for (uint32_t u : slot_may_alias_ReadWrite[s])
+			current_image_hazard_state.or_slot(u, kImgHazFenceBeforeReadT | kImgHazFenceBeforeReadD |
+			                                      kImgHazFenceBeforeWriteD);
+		for (uint32_t u : slot_may_alias_WAW[s])
+			current_image_hazard_state.or_slot(u, kImgHazFenceBeforeWriteT);
+	}
+	invalidate_bb_ssa_fences_for_slots(target_slots, true, true);
+}
+
+void CompilerMSL::query_emit_image_atomic_fence(uint32_t obj, bool is_atomic_load, bool &need_fence,
+                                                SmallVector<uint32_t, 4> &out_slots,
+                                                DynamicSSAFenceKey &out_dyn_key, bool &out_has_dyn_key) const
+{
+	need_fence = false;
+	out_has_dyn_key = false;
+	uint32_t fid = current_function ? uint32_t(current_function->self) : 0u;
+	resolve_image_expr_slots(fid, obj, out_slots);
+	const uint8_t check_mask =
+	    is_atomic_load ? uint8_t(kImgHazFenceBeforeReadD) : uint8_t(kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD);
+	for (uint32_t s : out_slots)
+		if ((current_image_hazard_state.get(s) & check_mask) != 0u)
+			need_fence = true;
+	if (out_slots.size() == 1u &&
+	    image_hazard_slots[out_slots[0]].kind == ImageHazardSlot::SlotKind::ArrayWildcard &&
+	    try_resolve_dynamic_ssa_key(obj, out_dyn_key))
+	{
+		out_has_dyn_key = true;
+		if (bb_fenced_ssa_atomic_clean.count(out_dyn_key))
+			need_fence = false;
+	}
+}
+
+void CompilerMSL::apply_emit_image_atomic(const SmallVector<uint32_t, 4> &target_slots,
+                                          const DynamicSSAFenceKey &dyn_key, bool has_dyn_key,
+                                          bool is_atomic_load, bool is_predicated, bool did_fence)
+{
+	if (did_fence && !is_predicated && target_slots.size() == 1u)
+	{
+		uint32_t s = target_slots[0];
+		const auto &sl = image_hazard_slots[s];
+		if (sl.is_must_slot)
+		{
+			// Pre-atomic spvImageFence has no mem_device fence; never clear DevFenceBefore* on MSL >= 3.2.
+			uint8_t cur = current_image_hazard_state.get(s);
+			uint8_t kmask = kImgHazFenceBeforeReadD | kImgHazFenceBeforeWriteD;
+			if (!msl_options.supports_msl_version(3, 2))
+				kmask = kImgHazAllBits;
+			else
+			{
+				if ((cur & kImgHazDevFenceBeforeReadT) == 0u)
+					kmask |= kImgHazFenceBeforeReadT;
+				if ((cur & kImgHazDevFenceBeforeWriteT) == 0u)
+					kmask |= kImgHazFenceBeforeWriteT;
+			}
+			current_image_hazard_state.clear_slot_mask(s, kmask);
+			if (sl.kind == ImageHazardSlot::SlotKind::FuncParam && sl.concrete_global_slot != ~0u)
+				current_image_hazard_state.clear_slot_mask(sl.concrete_global_slot, kmask);
+		}
+		else if (sl.kind == ImageHazardSlot::SlotKind::ArrayWildcard && has_dyn_key)
+		{
+			bb_fenced_ssa_atomic_clean.insert(dyn_key);
+		}
+	}
+	const uint8_t gen_bits =
+	    is_atomic_load
+	        ? uint8_t(kImgHazFenceBeforeWriteT | kImgHazDevFenceBeforeWriteT)
+	        : uint8_t(kImgHazFenceBeforeReadT | kImgHazDevFenceBeforeReadT | kImgHazFenceBeforeWriteT |
+	                  kImgHazDevFenceBeforeWriteT);
+	for (uint32_t s : target_slots)
+		for (uint32_t u : slot_may_alias_ReadWrite[s])
+			current_image_hazard_state.or_slot(u, gen_bits);
+	if (!is_atomic_load)
+		invalidate_bb_ssa_fences_for_slots(target_slots, true, false);
+}
+
+void CompilerMSL::apply_emit_image_barrier(uint32_t id_mem_sem)
+{
+	if (image_hazard_slots.empty() || barrier_omits_image_memory(id_mem_sem))
+		return;
+	current_image_hazard_state.join_from(image_hazard_barrier_dirty_mask);
+	bb_fenced_ssa_clean.clear();
+	bb_fenced_ssa_atomic_clean.clear();
+}
+
+void CompilerMSL::apply_emit_rt_cross_stage_dirty()
+{
+	if (image_hazard_slots.empty())
+		return;
+	current_image_hazard_state.join_from(image_hazard_rt_dirty_mask);
+	bb_fenced_ssa_clean.clear();
+	bb_fenced_ssa_atomic_clean.clear();
+}
+
+void CompilerMSL::apply_emit_image_func_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args)
+{
+	if (image_hazard_slots.empty())
+		return;
+	uint32_t caller_fid = current_function ? uint32_t(current_function->self) : 0u;
+	ImageHazardVec ck, cg;
+	remap_callee_hazard_summary(caller_fid, callee_id, call_args, num_args, ck, cg);
+	current_image_hazard_state.apply_kill_gen(ck, cg);
+	invalidate_bb_ssa_fences_for_mask(cg);
+}
+
+void CompilerMSL::add_image_dependee(uint32_t raw_vid, uint32_t expr_id, SmallVector<uint32_t, 8> &seen_vids)
+{
+	if (raw_vid == 0)
+		return;
+	auto push_one = [&](uint32_t vid) {
+		if (vid == 0 || std::find(seen_vids.begin(), seen_vids.end(), vid) != seen_vids.end())
+			return;
+		seen_vids.push_back(vid);
+		if (auto *v = maybe_get<SPIRVariable>(vid))
+		{
+			v->dependees.push_back(expr_id);
+			if (std::find(pending_image_dependee_vars.begin(), pending_image_dependee_vars.end(), vid) ==
+			    pending_image_dependee_vars.end())
+				pending_image_dependee_vars.push_back(vid);
+		}
+	};
+	push_one(raw_vid);
+	push_one(canonical_image_var_id(raw_vid));
+}
+
+void CompilerMSL::flush_image_dependees_for_vars(const SmallVector<uint32_t, 8> &target_vars,
+                                                 const SmallVector<SetBindingPair, 4> &target_bindings,
+                                                 bool resolved_backing,
+                                                 bool write_has_aliased,
+                                                 bool write_has_non_restrict)
+{
+	if (pending_image_dependee_vars.empty())
+		return;
+
+	auto contains_u32 = [](const SmallVector<uint32_t, 8> &vec, uint32_t v) -> bool {
+		return std::find(vec.begin(), vec.end(), v) != vec.end();
+	};
+	auto contains_sb = [](const SmallVector<SetBindingPair, 4> &vec, const SetBindingPair &sb) -> bool {
+		for (const auto &e : vec)
+			if (e == sb)
+				return true;
+		return false;
+	};
+
+	auto matches_var = [&](uint32_t vid) -> bool {
+		if (!resolved_backing)
+			return true;
+		uint32_t cid = canonical_image_var_id(vid);
+		if (contains_u32(target_vars, vid) || contains_u32(target_vars, cid))
+			return true;
+		SetBindingPair sb{};
+		if ((try_get_image_set_binding(cid, sb) || try_get_image_set_binding(vid, sb)) &&
+		    contains_sb(target_bindings, sb))
+			return true;
+		if (write_has_aliased && !is_image_var_restrict(vid))
+			return true;
+		if (write_has_non_restrict && is_image_var_aliased(vid))
+			return true;
+		return false;
+	};
+
+	SmallVector<uint32_t, 8> remaining;
+	for (uint32_t vid : pending_image_dependee_vars)
+	{
+		auto *v = maybe_get<SPIRVariable>(vid);
+		if (!v || v->dependees.empty())
+			continue;
+		if (matches_var(vid))
+			flush_dependees(*v);
+		else
+			remaining.push_back(vid);
+	}
+	pending_image_dependee_vars = std::move(remaining);
+}
+
+void CompilerMSL::flush_image_dependees_for_expr(uint32_t img_id)
+{
+	if (pending_image_dependee_vars.empty())
+		return;
+
+	SmallVector<uint32_t, 8> target_vars;
+	SmallVector<SetBindingPair, 4> target_bindings;
+	bool write_has_aliased = false;
+	bool write_has_non_restrict = false;
+	bool resolved_backing = false;
+	auto add_unique_tv = [&](uint32_t v) {
+		if (v != 0 && std::find(target_vars.begin(), target_vars.end(), v) == target_vars.end())
+			target_vars.push_back(v);
+	};
+	auto add_unique_tb = [&](const SetBindingPair &sb) {
+		for (const auto &e : target_bindings)
+			if (e == sb)
+				return;
+		target_bindings.push_back(sb);
+	};
+	auto add_var = [&](uint32_t raw_var_id, bool count_alias_flags) {
+		uint32_t cid = canonical_image_var_id(raw_var_id);
+		add_unique_tv(raw_var_id);
+		add_unique_tv(cid);
+		if (count_alias_flags)
+		{
+			resolved_backing = true;
+			if (is_image_var_aliased(raw_var_id) || is_image_var_aliased(cid))
+				write_has_aliased = true;
+			if (!is_image_var_restrict(raw_var_id) && !is_image_var_restrict(cid))
+				write_has_non_restrict = true;
+		}
+		SetBindingPair sb{};
+		if (try_get_image_set_binding(cid, sb) || try_get_image_set_binding(raw_var_id, sb))
+			add_unique_tb(sb);
+	};
+
+	auto pit = image_provenance_defs.find(img_id);
+	if (pit != image_provenance_defs.end())
+		for (uint32_t var_id : pit->second)
+			add_var(var_id, true);
+	if (auto *bv = maybe_get_backing_variable(img_id))
+	{
+		bool is_real_var = (bv->storage != StorageClassFunction || bv->basevariable != 0);
+		add_var(bv->self, is_real_var);
+		if (!is_real_var && is_image_var_aliased(bv->self))
+		{
+			write_has_aliased = true;
+			write_has_non_restrict = true;
+		}
+	}
+
+	if (!resolved_backing)
+	{
+		write_has_aliased = true;
+		write_has_non_restrict = true;
+	}
+
+	flush_image_dependees_for_vars(target_vars, target_bindings, resolved_backing,
+	                               write_has_aliased, write_has_non_restrict);
+}
+
+void CompilerMSL::flush_image_dependees_for_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args)
+{
+	if (pending_image_dependee_vars.empty())
+		return;
+	auto wit = func_image_write_summaries.find(callee_id);
+	if (wit == func_image_write_summaries.end())
+		return;
+	const auto &ws = wit->second;
+	if (!ws.writes_unresolved && ws.written_vars.empty() && ws.written_param_indices.empty())
+		return;
+
+	SmallVector<uint32_t, 8> target_vars = ws.written_vars;
+	SmallVector<SetBindingPair, 4> target_bindings = ws.written_bindings;
+	bool write_has_aliased = ws.write_has_aliased;
+	bool write_has_non_restrict = ws.write_has_non_restrict;
+	bool resolved_backing = !ws.writes_unresolved &&
+	                        (!target_vars.empty() || !ws.written_param_indices.empty());
+
+	auto add_unique_tv = [&](uint32_t v) {
+		if (v != 0 && std::find(target_vars.begin(), target_vars.end(), v) == target_vars.end())
+			target_vars.push_back(v);
+	};
+	auto add_unique_tb = [&](const SetBindingPair &sb) {
+		for (const auto &e : target_bindings)
+			if (e == sb)
+				return;
+		target_bindings.push_back(sb);
+	};
+	for (uint32_t p_idx : ws.written_param_indices)
+	{
+		bool param_resolved = false;
+		if (call_args && p_idx < num_args)
+		{
+			uint32_t arg_id = call_args[p_idx];
+			auto add_param_var = [&](uint32_t raw_var_id, bool count_alias_flags) {
+				uint32_t cid = canonical_image_var_id(raw_var_id);
+				add_unique_tv(raw_var_id);
+				add_unique_tv(cid);
+				if (count_alias_flags)
+				{
+					param_resolved = true;
+					if (is_image_var_aliased(raw_var_id) || is_image_var_aliased(cid))
+						write_has_aliased = true;
+					if (!is_image_var_restrict(raw_var_id) && !is_image_var_restrict(cid))
+						write_has_non_restrict = true;
+				}
+				SetBindingPair sb{};
+				if (try_get_image_set_binding(cid, sb) || try_get_image_set_binding(raw_var_id, sb))
+					add_unique_tb(sb);
+			};
+			auto pit = image_provenance_defs.find(arg_id);
+			if (pit != image_provenance_defs.end())
+				for (uint32_t var_id : pit->second)
+					add_param_var(var_id, true);
+			if (auto *bv = maybe_get_backing_variable(arg_id))
+			{
+				bool is_real_var = (bv->storage != StorageClassFunction || bv->basevariable != 0);
+				add_param_var(bv->self, is_real_var);
+				if (!is_real_var && is_image_var_aliased(bv->self))
+				{
+					write_has_aliased = true;
+					write_has_non_restrict = true;
+				}
+			}
+		}
+		if (!param_resolved)
+		{
+			resolved_backing = false;
+			write_has_aliased = true;
+			write_has_non_restrict = true;
+		}
+	}
+	flush_image_dependees_for_vars(target_vars, target_bindings, resolved_backing,
+	                               write_has_aliased, write_has_non_restrict);
+}
 
 void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
 {
