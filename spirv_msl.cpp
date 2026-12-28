@@ -12960,8 +12960,10 @@ void CompilerMSL::emit_custom_functions()
 			}
 			statement("template<typename T, typename Tex>");
 			statement("static inline vec<T, 4> spvSampleReduceCore(Tex t, sampler smp, uint2 rec, float3 p, int3 off,");
-			statement("    uint layer, int dims, float baseLod, float shaderBias, bool explicitLod = false)");
+			statement("    uint layer, int dims, float baseLod, float shaderBias, bool explicitLod = false,");
+			statement("    uint componentMask = 15u)");
 			statement("{");
+			statement("    (void)componentMask;");
 			statement("    uint y = rec.y;");
 			statement("    uint mn = rec.x & 0xFFFFu;");
 			statement("    if (baseLod <= 0.0 && shaderBias == 0.0 && ((mn | (y >> 16)) == 0u))");
@@ -12984,6 +12986,162 @@ void CompilerMSL::emit_custom_functions()
 			statement("    return r;");
 			statement("}");
 			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceGather))
+			{
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduce4(vec<T, 4> g, bool isMin)");
+				statement("{");
+				statement("    vec<T, 2> r2 = isMin ? min(g.xy, g.zw) : max(g.xy, g.zw);");
+				statement("    return isMin ? min(r2.x, r2.y) : max(r2.x, r2.y);");
+				statement("}");
+				statement("");
+				statement("template<typename T, typename Tex>");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(Tex, sampler, float2, uint,");
+				statement("    bool, uint, thread vec<T, 4>&)");
+				statement("{");
+				statement("    return false;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(texture2d<float> t, sampler s,");
+				statement("    float2 uv, uint, bool isMin, uint mask, thread float4& out)");
+				statement("{");
+				statement("    float4 r = float4(0.0);");
+				statement("    if ((mask & 1u) != 0u)");
+				statement("        r.x = spvSampleReduce4(t.gather(s, uv, int2(0), component::x), isMin);");
+				statement("    if ((mask & 2u) != 0u)");
+				statement("        r.y = spvSampleReduce4(t.gather(s, uv, int2(0), component::y), isMin);");
+				statement("    if ((mask & 4u) != 0u)");
+				statement("        r.z = spvSampleReduce4(t.gather(s, uv, int2(0), component::z), isMin);");
+				statement("    if ((mask & 8u) != 0u)");
+				statement("        r.w = spvSampleReduce4(t.gather(s, uv, int2(0), component::w), isMin);");
+				statement("    out = r;");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(texture2d<half> t, sampler s,");
+				statement("    float2 uv, uint, bool isMin, uint mask, thread half4& out)");
+				statement("{");
+				statement("    half4 r = half4(0.0h);");
+				statement("    if ((mask & 1u) != 0u)");
+				statement("        r.x = spvSampleReduce4(t.gather(s, uv, int2(0), component::x), isMin);");
+				statement("    if ((mask & 2u) != 0u)");
+				statement("        r.y = spvSampleReduce4(t.gather(s, uv, int2(0), component::y), isMin);");
+				statement("    if ((mask & 4u) != 0u)");
+				statement("        r.z = spvSampleReduce4(t.gather(s, uv, int2(0), component::z), isMin);");
+				statement("    if ((mask & 8u) != 0u)");
+				statement("        r.w = spvSampleReduce4(t.gather(s, uv, int2(0), component::w), isMin);");
+				statement("    out = r;");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(texture2d_array<float> t, sampler s,");
+				statement("    float2 uv, uint layer, bool isMin, uint mask, thread float4& out)");
+				statement("{");
+				statement("    float4 r = float4(0.0);");
+				statement("    if ((mask & 1u) != 0u)");
+				statement("        r.x = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::x), isMin);");
+				statement("    if ((mask & 2u) != 0u)");
+				statement("        r.y = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::y), isMin);");
+				statement("    if ((mask & 4u) != 0u)");
+				statement("        r.z = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::z), isMin);");
+				statement("    if ((mask & 8u) != 0u)");
+				statement("        r.w = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::w), isMin);");
+				statement("    out = r;");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(texture2d_array<half> t, sampler s,");
+				statement("    float2 uv, uint layer, bool isMin, uint mask, thread half4& out)");
+				statement("{");
+				statement("    half4 r = half4(0.0h);");
+				statement("    if ((mask & 1u) != 0u)");
+				statement("        r.x = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::x), isMin);");
+				statement("    if ((mask & 2u) != 0u)");
+				statement("        r.y = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::y), isMin);");
+				statement("    if ((mask & 4u) != 0u)");
+				statement("        r.z = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::z), isMin);");
+				statement("    if ((mask & 8u) != 0u)");
+				statement("        r.w = spvSampleReduce4(t.gather(s, uv, layer, int2(0), component::w), isMin);");
+				statement("    out = r;");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(depth2d<float> t, sampler s,");
+				statement("    float2 uv, uint, bool isMin, uint, thread float4& out)");
+				statement("{");
+				statement("    float d = spvSampleReduce4(t.gather(s, uv, int2(0)), isMin);");
+				statement("    out = float4(d, 0.0, 0.0, 1.0);");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("inline __attribute__((always_inline)) bool spvSampleReduceGatherQuad(depth2d_array<float> t, sampler s,");
+				statement("    float2 uv, uint layer, bool isMin, uint, thread float4& out)");
+				statement("{");
+				statement("    float d = spvSampleReduce4(t.gather(s, uv, layer, int2(0)), isMin);");
+				statement("    out = float4(d, 0.0, 0.0, 1.0);");
+				statement("    return true;");
+				statement("}");
+				statement("");
+				statement("template<typename T, typename Tex>");
+				statement("static inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceCoreConst(Tex t, sampler smp,");
+				statement("    uint2 rec, float3 p, int3 off, uint layer, int dims, float baseLod, float shaderBias,");
+				statement("    bool explicitLod = false, uint componentMask = 15u)");
+				statement("{");
+				statement("    uint y = rec.y;");
+				statement("    uint mn = rec.x & 0xFFFFu;");
+				statement("    uint addrS = (y >> 6u) & 7u;");
+				statement("    uint addrT = (y >> 9u) & 7u;");
+				statement("    bool gatherEligible = (dims == 2) && all(off.xy == int2(0)) &&");
+				statement("        ((y & 32u) == 0u) && (addrS <= 2u) && (addrT <= 2u);");
+				statement("    if (gatherEligible)");
+				statement("    {");
+				statement("        bool isMip0 = false;");
+				statement("        bool lin = false;");
+				statement("        if (baseLod <= 0.0 && shaderBias == 0.0 && ((mn | (y >> 16)) == 0u))");
+				statement("        {");
+				statement("            isMip0 = true;");
+				statement("            lin = (y & 4u) != 0u;");
+				statement("        }");
+				statement("        else");
+				statement("        {");
+				statement("            float bias = clamp(");
+				statement("                float(as_type<int>(y) >> 16) * 0.00390625 + spvSampleReduceBiasStep(shaderBias),");
+				statement("                -15.999, 15.999);");
+				statement("            float lam = clamp(max(baseLod, -128.0) + bias, float(mn) * 0.00390625,");
+				statement("                float(max(rec.x >> 16, mn)) * 0.00390625);");
+				statement("            if (explicitLod)");
+				statement("                lam = spvSampleReduceLod(lam);");
+				statement("            lin = lam <= 0.0 ? (y & 4u) != 0u : (y & 8u) != 0u;");
+				statement("            uint2 lv = spvSampleReduceMipLevels(lam, t.get_num_mip_levels(), (y & 16u) != 0u);");
+				statement("            isMip0 = (lv.x == 0u && lv.y == 0u);");
+				statement("        }");
+				statement("        if (isMip0 && lin && all(isfinite(p.xy)))");
+				statement("        {");
+				statement("            int3 sz = spvSampleReduceSize(t, 0u);");
+				statement("            float3 s = spvSampleReduceScale(p, sz, sz, y);");
+				statement("            float2 fp = fract(s.xy - float2(0.5));");
+				statement("            if (min(fp.x, 1.0 - fp.x) > 0.00390625 && min(fp.y, 1.0 - fp.y) > 0.00390625)");
+				statement("            {");
+				statement("                float2 guv = p.xy;");
+				statement("                if (addrS == 0u)");
+				statement("                    guv.x = abs(guv.x) < 1.0 ? guv.x : (guv.x - floor(guv.x));");
+				statement("                else if (addrS == 1u)");
+				statement("                    guv.x = abs(guv.x) < 1.0 ? guv.x : (guv.x - 2.0 * floor(guv.x * 0.5));");
+				statement("                if (addrT == 0u)");
+				statement("                    guv.y = abs(guv.y) < 1.0 ? guv.y : (guv.y - floor(guv.y));");
+				statement("                else if (addrT == 1u)");
+				statement("                    guv.y = abs(guv.y) < 1.0 ? guv.y : (guv.y - 2.0 * floor(guv.y * 0.5));");
+				statement("                vec<T, 4> gr;");
+				statement("                if (spvSampleReduceGatherQuad(t, smp, guv, layer, (y & 3u) == 1u, componentMask, gr))");
+				statement("                    return gr;");
+				statement("            }");
+				statement("        }");
+				statement("    }");
+				statement("    return spvSampleReduceCore<T>(t, smp, rec, p, off, layer, dims, baseLod, shaderBias, explicitLod,");
+				statement("        componentMask);");
+				statement("}");
+				statement("");
+			}
 			statement("template<typename Tex>");
 			statement("inline float spvSampleReduceGradLod(Tex t, uint2 rec, float3 dx, float3 dy)");
 			statement("{");
@@ -13039,503 +13197,688 @@ void CompilerMSL::emit_custom_functions()
 			break;
 
 		case SPVFuncImplSampleReduceCube:
+		case SPVFuncImplSampleReduceGather:
+			break;
+
 		case SPVFuncImplSampleReduceLevel:
+		{
+			const bool emit_gather = spv_function_implementations.count(SPVFuncImplSampleReduceGather) != 0;
+			const char *gp = emit_gather ? ", bool allowGather" : "";
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, float lod, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, level(lod), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, lod, 0.0, true, componentMask);");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, lod, 0.0, true, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, float lod, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, lod, 0.0, true, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, uint layer, float lod, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, level(lod), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask);");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, uint layer, float lod, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture3d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float3 p, float lod, int3 off = int3(0))");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off, 0u, 3, lod, 0.0, true, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
 			statement("    float lod, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, level(lod), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, lod, 0.0, true, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, lod, 0.0, true);");
+			statement("        0u, 2, lod, 0.0, true, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, float p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
 			statement("    float lod, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), level(lod), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, lod, 0.0, true);");
+			statement("        0u, 1, lod, 0.0, true, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
 			statement("    uint layer, float lod, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, layer, level(lod), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true);");
+			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
 			statement("    uint layer, float lod, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), layer, level(lod), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture3d<T> t, sampler s, uint2 rec, float3 p,");
-			statement("    float lod, int3 off = int3(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, level(lod), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off, 0u, 3, lod, 0.0, true);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, float2 p, float lod,");
-			statement("    int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, level(lod), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, lod, 0.0, true).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, float p, float lod,");
-			statement("    int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), level(lod), int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, lod, 0.0, true).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
-			statement("    float lod, int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, layer, level(lod), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
-			statement("    float lod, int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), layer, level(lod), int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true).x;");
+			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true, componentMask).x;");
 			statement("}");
 			statement("");
 			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
 			{
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube<T> t, sampler s, uint2 rec, float3 p,");
-				statement("    float lod)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, float lod)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, level(lod));");
-				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true);");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
-				statement("    uint layer, float lod)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, uint layer, float lod)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer, level(lod));");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true);");
+				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube<T> t, sampler s, uint2 rec, float3 p, float lod)");
-				statement("{");
-				statement("    if ((rec.y & 3u) == 0u)");
-				statement("        return t.sample(s, p, level(lod));");
-				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true).x;");
-				statement("}");
-				statement("");
-				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p,");
 				statement("    float lod)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, level(lod));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true, componentMask).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, uint layer, float lod)");
+				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer, level(lod));");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true).x;");
+				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true, componentMask).x;");
 				statement("}");
 				statement("");
 			}
 			break;
+		}
 
 		case SPVFuncImplSampleReduceImplicit:
+		{
+			const bool emit_gather = spv_function_implementations.count(SPVFuncImplSampleReduceGather) != 0;
+			const char *gp = emit_gather ? ", bool allowGather" : "";
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, float2 p,");
-			statement("    int2 off = int2(0))");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, float p,");
-			statement("    int off = 0)");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0);");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
-			statement("    uint layer, int2 off = int2(0))");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec,");
+			statement("    uint componentMask", gp, ", float2 p, uint layer, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, layer, off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec, float p,");
-			statement("    uint layer, int off = 0)");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec,");
+			statement("    uint componentMask", gp, ", float p, uint layer, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), layer, int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0);");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture3d<T> t, sampler s, uint2 rec, float3 p,");
-			statement("    int3 off = int3(0))");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture3d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float3 p, int3 off = int3(0))");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, off);");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
-			statement("        0u, 3, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("        0u, 3, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
 			statement("    int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, float p, int off = 0)");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
+			statement("    int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0).x;");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, float2 p,");
-			statement("    uint layer, int2 off = int2(0))");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, uint layer, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, layer, off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, float p,");
-			statement("    uint layer, int off = 0)");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, uint layer, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), layer, int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
 			statement("        spvSampleReduceLayer(t, layer), 1,");
-			statement("        t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0).x;");
+			statement("        t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
 			{
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texturecube<T> t, sampler s, uint2 rec, float3 p)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texturecube<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p);");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0);");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
 				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texturecube_array<T> t, sampler s, uint2 rec,");
-				statement("    float3 p, uint layer)");
+				statement("    uint componentMask", gp, ", float3 p, uint layer)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer);");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0);");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube<T> t, sampler s, uint2 rec, float3 p)");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p);");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube_array<T> t, sampler s, uint2 rec, float3 p,");
-				statement("    uint layer)");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, uint layer)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer);");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0, false, componentMask).x;");
 				statement("}");
 				statement("");
 			}
 			break;
+		}
 
 		case SPVFuncImplSampleReduceBias:
+		{
+			const bool emit_gather = spv_function_implementations.count(SPVFuncImplSampleReduceGather) != 0;
+			const char *gp = emit_gather ? ", bool allowGather" : "";
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, float2 p, float b,");
-			statement("    int2 off = int2(0))");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, float b, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, bias(b), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b);");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, float p, float b,");
-			statement("    int off = 0)");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, float b, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), bias(b), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b);");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, uint layer, float b, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, bias(b), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, uint layer, float b, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture3d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float3 p, float b, int3 off = int3(0))");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
+			statement("        0u, 3, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
+			statement("    float b, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, bias(b), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
+			statement("    float b, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b, false, componentMask).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
 			statement("    uint layer, float b, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, layer, bias(b), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b);");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
 			statement("    uint layer, float b, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), layer, bias(b), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture3d<T> t, sampler s, uint2 rec, float3 p, float b,");
-			statement("    int3 off = int3(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, bias(b), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
-			statement("        0u, 3, t.calculate_unclamped_lod(s, p), b);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, float2 p, float b,");
-			statement("    int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, bias(b), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, float p, float b,");
-			statement("    int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), bias(b), int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
-			statement("    float b, int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, layer, bias(b), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
-			statement("    float b, int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), layer, bias(b), int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b).x;");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b, false, componentMask).x;");
 			statement("}");
 			statement("");
 			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
 			{
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube<T> t, sampler s, uint2 rec, float3 p, float b)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, float b)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, bias(b));");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b);");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
-				statement("    uint layer, float b)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, uint layer, float b)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer, bias(b));");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b);");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube<T> t, sampler s, uint2 rec, float3 p, float b)");
-				statement("{");
-				statement("    if ((rec.y & 3u) == 0u)");
-				statement("        return t.sample(s, p, bias(b));");
-				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b).x;");
-				statement("}");
-				statement("");
-				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p,");
 				statement("    float b)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, bias(b));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p,");
+				statement("    uint layer, float b)");
+				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer, bias(b));");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b).x;");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b, false, componentMask).x;");
 				statement("}");
 				statement("");
 			}
 			break;
+		}
 
 		case SPVFuncImplSampleReduceGrad:
+		{
+			const bool emit_gather = spv_function_implementations.count(SPVFuncImplSampleReduceGather) != 0;
+			const char *gp = emit_gather ? ", bool allowGather" : "";
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, float2 p,");
-			statement("    float2 dx, float2 dy, int2 off = int2(0))");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, float2 dx, float2 dy, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, gradient2d(dx, dy), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask);");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0);");
+			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, float p, float dx,");
-			statement("    float dy, int off = 0)");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, float dx, float dy, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), gradient2d(float2(dx), float2(dy)), int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
 			statement("        0u, 1,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0);");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0, false, componentMask);");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float2 p, uint layer, float2 dx, float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, gradient2d(dx, dy), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2,");
+				statement("            spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask);");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float p, uint layer, float dx, float dy, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, gradient2d(float2(dx), float2(dy)),");
+			statement("            int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture3d<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+			statement("    float3 p, float3 dx, float3 dy, int3 off = int3(0))");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, gradient3d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
+			statement("        0u, 3, spvSampleReduceGradLod(t, rec, dx, dy), 0.0, false, componentMask);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
+			statement("    float2 dx, float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, gradient2d(dx, dy), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask).x;");
+			}
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p, float dx,");
+			statement("    float dy, int off = 0)");
+			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), gradient2d(float2(dx), float2(dy)), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0, false, componentMask).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float2 p,");
 			statement("    uint layer, float2 dx, float2 dy, int2 off = int2(0))");
 			statement("{");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, p, layer, gradient2d(dx, dy), off);");
+			if (emit_gather)
+			{
+				statement("    if (allowGather)");
+				statement("        return spvSampleReduceCoreConst<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+				statement("            spvSampleReduceLayer(t, layer), 2,");
+				statement("            spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask).x;");
+			}
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
 			statement("        spvSampleReduceLayer(t, layer), 2,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0);");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float p,");
 			statement("    uint layer, float dx, float dy, int off = 0)");
 			statement("{");
+			if (emit_gather)
+				statement("    (void)allowGather;");
 			statement("    if ((rec.y & 3u) == 0u)");
 			statement("        return t.sample(s, float2(p, 0.5), layer, gradient2d(float2(dx), float2(dy)),");
 			statement("            int2(off, 0));");
 			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
 			statement("        spvSampleReduceLayer(t, layer), 1,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture3d<T> t, sampler s, uint2 rec, float3 p,");
-			statement("    float3 dx, float3 dy, int3 off = int3(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, gradient3d(dx, dy), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
-			statement("        0u, 3, spvSampleReduceGradLod(t, rec, dx, dy), 0.0);");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, float2 p, float2 dx,");
-			statement("    float2 dy, int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, gradient2d(dx, dy), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, float p, float dx, float dy,");
-			statement("    int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), gradient2d(float2(dx), float2(dy)), int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        0u, 1,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
-			statement("    float2 dx, float2 dy, int2 off = int2(0))");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, p, layer, gradient2d(dx, dy), off);");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 2,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0).x;");
-			statement("}");
-			statement("");
-			statement("template<typename T>");
-			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
-			statement("    float dx, float dy, int off = 0)");
-			statement("{");
-			statement("    if ((rec.y & 3u) == 0u)");
-			statement("        return t.sample(s, float2(p, 0.5), layer, gradient2d(float2(dx), float2(dy)),");
-			statement("            int2(off, 0));");
-			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
-			statement("        spvSampleReduceLayer(t, layer), 1,");
-			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0).x;");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0, false, componentMask).x;");
 			statement("}");
 			statement("");
 			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
@@ -13543,47 +13886,56 @@ void CompilerMSL::emit_custom_functions()
 				const char *cube_grad =
 				    msl_options.agx_manual_cube_grad_fixup ? "spvGradientCube(p, dx, dy)" : "gradientcube(dx, dy)";
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube<T> t, sampler s, uint2 rec, float3 p,");
-				statement("    float3 dx, float3 dy)");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, float3 dx, float3 dy)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, ", cube_grad, ");");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0);");
+				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0, false, componentMask);");
 				statement("}");
 				statement("");
 				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ",");
+				statement("    float3 p, uint layer, float3 dx, float3 dy)");
+				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0, false, componentMask);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p,");
+				statement("    float3 dx, float3 dy)");
+				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0, false, componentMask).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube_array<T> t, sampler s, uint2 rec, uint componentMask", gp, ", float3 p,");
 				statement("    uint layer, float3 dx, float3 dy)");
 				statement("{");
+				if (emit_gather)
+					statement("    (void)allowGather;");
 				statement("    if ((rec.y & 3u) == 0u)");
 				statement("        return t.sample(s, p, layer, ", cube_grad, ");");
 				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0);");
-				statement("}");
-				statement("");
-				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube<T> t, sampler s, uint2 rec, float3 p, float3 dx,");
-				statement("    float3 dy)");
-				statement("{");
-				statement("    if ((rec.y & 3u) == 0u)");
-				statement("        return t.sample(s, p, ", cube_grad, ");");
-				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0).x;");
-				statement("}");
-				statement("");
-				statement("template<typename T>");
-				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
-				statement("    float3 dx, float3 dy)");
-				statement("{");
-				statement("    if ((rec.y & 3u) == 0u)");
-				statement("        return t.sample(s, p, layer, ", cube_grad, ");");
-				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
-				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0).x;");
+				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0, false, componentMask).x;");
 				statement("}");
 				statement("");
 			}
 			break;
+		}
 
 		case SPVFuncImplSampleReduceRecMinLod:
 			statement("// Raises the minLod field of a record to a shader MinLod operand, rounded down to a multiple of 1/64.");
@@ -31660,7 +32012,9 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 				forward = forward && should_forward(args.min_lod);
 				record = join("spvSampleReduceRecMinLod(", record, ", ", to_unpacked_expression(args.min_lod), ")");
 			}
-			farg_str += ", " + record;
+			farg_str += ", " + record + ", " + convert_to_string(sampler_reduce_site.component_mask) + "u";
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceGather))
+				farg_str += ", " + sampler_reduce_site.allow_gather_expr;
 		}
 
 		if ((!constexpr_sampler || !constexpr_sampler->ycbcr_conversion_enable) &&
@@ -32438,6 +32792,250 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 	return expr;
 }
 
+uint32_t CompilerMSL::compute_sampler_reduce_component_mask(uint32_t result_type_id, uint32_t result_id, bool is_depth) const
+{
+	if (msl_options.swizzle_texture_samples || !current_function || result_id == 0u)
+		return 0xFu;
+
+	if (is_depth)
+		return 0x1u;
+
+	const auto *rt = maybe_get<SPIRType>(result_type_id);
+	if (!rt || rt->basetype == SPIRType::Struct)
+		return 0xFu;
+	if (rt->vecsize <= 1u)
+		return 0x1u;
+	const uint32_t result_vecsize = rt->vecsize;
+
+	auto get_id_vecsize = [this](uint32_t id) -> uint32_t
+	{
+		if (id >= ir.ids.size())
+			return 0u;
+		uint32_t tid = 0u;
+		switch (ir.ids[id].get_type())
+		{
+		case TypeVariable:
+			tid = get<SPIRVariable>(id).basetype;
+			break;
+		case TypeExpression:
+			tid = get<SPIRExpression>(id).expression_type;
+			break;
+		case TypeConstant:
+			tid = get<SPIRConstant>(id).constant_type;
+			break;
+		case TypeConstantOp:
+			tid = get<SPIRConstantOp>(id).basetype;
+			break;
+		case TypeUndef:
+			tid = get<SPIRUndef>(id).basetype;
+			break;
+		case TypeCombinedImageSampler:
+			tid = get<SPIRCombinedImageSampler>(id).combined_type;
+			break;
+		case TypeAccessChain:
+			tid = get<SPIRAccessChain>(id).basetype;
+			break;
+		default:
+			break;
+		}
+		if (tid != 0u)
+		{
+			const auto *t = maybe_get<SPIRType>(tid);
+			return (t && t->basetype != SPIRType::Struct) ? t->vecsize : 0u;
+		}
+		for (uint32_t bid : current_function->blocks)
+		{
+			const auto &block = get<SPIRBlock>(bid);
+			for (const auto &inst : block.ops)
+			{
+				if (inst.length >= 2u)
+				{
+					const uint32_t *dops = stream(inst);
+					if (dops[1] == id)
+					{
+						const auto *t = maybe_get<SPIRType>(dops[0]);
+						return (t && t->basetype != SPIRType::Struct) ? t->vecsize : 0u;
+					}
+				}
+			}
+		}
+		return 0u;
+	};
+
+	std::unordered_set<uint32_t> tracked;
+	tracked.insert(result_id);
+	bool converged = false;
+	for (uint32_t iter = 0u; iter < 32u; ++iter)
+	{
+		bool added = false;
+		for (uint32_t bid : current_function->blocks)
+		{
+			const auto &block = get<SPIRBlock>(bid);
+			for (const auto &inst : block.ops)
+			{
+				if (static_cast<Op>(inst.op) == OpCopyObject && inst.length >= 3u)
+				{
+					const uint32_t *ops = stream(inst);
+					if (tracked.count(ops[2]) != 0u && tracked.insert(ops[1]).second)
+						added = true;
+				}
+			}
+		}
+		if (!added)
+		{
+			converged = true;
+			break;
+		}
+	}
+	if (!converged)
+		return 0xFu;
+
+	uint32_t mask = 0u;
+	for (uint32_t bid : current_function->blocks)
+	{
+		const auto &block = get<SPIRBlock>(bid);
+		for (const auto &phi : block.phi_variables)
+			if (tracked.count(phi.local_variable) != 0u || tracked.count(phi.function_variable) != 0u)
+				return 0xFu;
+		if (tracked.count(block.return_value) != 0u || tracked.count(block.condition) != 0u)
+			return 0xFu;
+
+		for (const auto &inst : block.ops)
+		{
+			Op op = static_cast<Op>(inst.op);
+			if (op == OpNop || op == OpLine || op == OpNoLine || op == OpSelectionMerge ||
+			    op == OpLoopMerge || op == OpLifetimeStart || op == OpLifetimeStop)
+				continue;
+			const uint32_t *ops = stream(inst);
+			if (op == OpCopyObject && inst.length >= 3u &&
+			    tracked.count(ops[1]) != 0u && tracked.count(ops[2]) != 0u)
+				continue;
+			if ((op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod ||
+			     op == OpImageSampleProjImplicitLod || op == OpImageSampleProjExplicitLod) &&
+			    inst.length >= 2u && ops[1] == result_id)
+				continue;
+
+			if (op == OpCompositeExtract && inst.length == 4u && tracked.count(ops[2]) != 0u)
+			{
+				uint32_t comp = ops[3];
+				if (comp >= 4u)
+					return 0xFu;
+				mask |= (1u << comp);
+				continue;
+			}
+			if (op == OpVectorShuffle && inst.length >= 4u &&
+			    (tracked.count(ops[2]) != 0u || tracked.count(ops[3]) != 0u))
+			{
+				bool hit0 = tracked.count(ops[2]) != 0u;
+				bool hit1 = tracked.count(ops[3]) != 0u;
+				uint32_t n0 = hit0 ? result_vecsize : get_id_vecsize(ops[2]);
+				if (n0 == 0u)
+					return 0xFu;
+				uint32_t n1 = hit1 ? result_vecsize : 0u;
+				for (uint32_t k = 4u; k < inst.length; ++k)
+				{
+					uint32_t idx = ops[k];
+					if (idx == 0xFFFFFFFFu)
+						continue;
+					if (hit0 && idx < n0)
+					{
+						if (idx >= 4u)
+							return 0xFu;
+						mask |= (1u << idx);
+					}
+					else if (hit1 && idx >= n0 && idx < n0 + n1)
+					{
+						uint32_t c = idx - n0;
+						if (c >= 4u)
+							return 0xFu;
+						mask |= (1u << c);
+					}
+				}
+				continue;
+			}
+			// Any other instruction referencing a tracked ID lets the full vector escape.
+			for (uint32_t k = 0u; k < inst.length; ++k)
+			{
+				if (tracked.count(ops[k]) != 0u)
+					return 0xFu;
+			}
+		}
+	}
+
+	return (mask != 0u) ? (mask & 0xFu) : 0xFu;
+}
+
+string CompilerMSL::resolve_sampler_reduce_allow_gather(uint32_t img_id, const SPIRType &imgtype,
+                                                        const SamplerRecordSource &source)
+{
+	if (!msl_options.sampler_reduce_mip0_gather ||
+	    is_ray_tracing_stage() || is_intersection_function_stage())
+		return "false";
+
+	if (imgtype.image.dim != Dim2D || imgtype.image.ms)
+		return "false";
+
+	const auto &sampled_t = get<SPIRType>(imgtype.image.type);
+	bool eligible_type = imgtype.image.depth ||
+	                     sampled_t.basetype == SPIRType::Float ||
+	                     sampled_t.basetype == SPIRType::Half;
+	if (!eligible_type)
+		return "false";
+
+	uint32_t samp_id = img_id;
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(img_id))
+		samp_id = combined->sampler ? uint32_t(combined->sampler) : uint32_t(combined->image);
+
+	uint32_t cur = samp_id;
+	for (int step = 0; step < 32 && cur != 0u; ++step)
+	{
+		if (sampler_record_expr_overrides.count(cur) != 0u ||
+		    sampler_select_operands.count(cur) != 0u ||
+		    sampler_composite_extracts.count(cur) != 0u)
+			return "false";
+		if (auto *comb = maybe_get<SPIRCombinedImageSampler>(cur))
+		{
+			cur = comb->sampler ? uint32_t(comb->sampler) : uint32_t(comb->image);
+			continue;
+		}
+		auto cobj_itr = sampler_copy_object_sources.find(cur);
+		if (cobj_itr != end(sampler_copy_object_sources))
+		{
+			cur = cobj_itr->second;
+			continue;
+		}
+		break;
+	}
+	if (sampler_record_expr_overrides.count(img_id) != 0u ||
+	    sampler_select_operands.count(img_id) != 0u)
+		return "false";
+
+	if (source.kind == SamplerRecordSource::Constant)
+		return "true";
+
+	if (source.kind != SamplerRecordSource::Dynamic)
+		return "false";
+
+	if (!current_function || current_function->self != ir.default_entry_point)
+		return "false";
+
+	auto *var = maybe_get_backing_variable(cur);
+	if (!var || var->storage != StorageClassUniformConstant || var->parameter)
+		return "false";
+	uint32_t root_id = var->basevariable ? uint32_t(var->basevariable) : uint32_t(var->self);
+	auto *root = maybe_get<SPIRVariable>(root_id);
+	if (!root || root->storage != StorageClassUniformConstant || root->parameter)
+		return "false";
+	if (!get_variable_data_type(*root).array.empty())
+		return "false";
+	if (sampler_record_var_overrides.count(root_id) != 0u)
+		return "false";
+
+	auto fc_itr = var_id_to_sampler_record_fc_index.find(root_id);
+	if (fc_itr == end(var_id_to_sampler_record_fc_index))
+		return "false";
+	return join("spvSmpRecHasConst_", fc_itr->second);
+}
 
 // Returns the sampler reduction lowering of a sample, or a site whose family is SPVFuncImplNone.
 CompilerMSL::SamplerReduceSite CompilerMSL::get_sampler_reduce_site(const Instruction &i)
@@ -32485,6 +33083,9 @@ CompilerMSL::SamplerReduceSite CompilerMSL::get_sampler_reduce_site(const Instru
 	    (is_ray_tracing_stage() || is_intersection_function_stage()))
 		return SamplerReduceSite{};
 	site.has_min_lod = (flags & ImageOperandsMinLodMask) != 0;
+	site.component_mask = compute_sampler_reduce_component_mask(ops[0], ops[1], imgtype.image.depth);
+	site.allow_gather_expr = resolve_sampler_reduce_allow_gather(img, imgtype, source);
+	site.eligible_for_mip0_gather = (site.allow_gather_expr != "false");
 
 	if (source.kind == SamplerRecordSource::Constant)
 	{
@@ -32504,6 +33105,8 @@ string CompilerMSL::to_sampler_reduce_texture_op(const Instruction &i, bool spar
 	add_spv_func_and_recompile(site.family);
 	if (get<SPIRType>(expression_type(stream(i)[2]).self).image.dim == DimCube)
 		add_spv_func_and_recompile(SPVFuncImplSampleReduceCube);
+	if (site.eligible_for_mip0_gather)
+		add_spv_func_and_recompile(SPVFuncImplSampleReduceGather);
 
 	// The MinLod form (or dynamic lod-bias emulation alongside reduction) below is a
 	// short-circuiting ternary, so control dependent expressions must not be forwarded into its arms.

@@ -1033,6 +1033,14 @@ public:
 		// per stage (excluding ray-tracing/intersection stages), enabling zero-overhead specialization
 		// from one shared MTLLibrary while falling back cleanly to spvSamplerRecords[idx] when unset.
 		bool sampler_record_function_constants = false;
+
+		// Emit an FC-gated guarded mip-0 hardware gather() fast path
+		// (spvSampleReduceCoreConst + typed spvSampleReduceGatherQuad overloads) for 2D/2D_array
+		// float/half/depth sampler reductions when the sampler record is compile-time constant
+		// (immutable sampler or specialized [[function_constant]] pair). Integer, 1D-as-2D, 3D,
+		// Cube, RT, array, and helper-parameter sites unconditionally use spvSampleReduceCore.
+		bool sampler_reduce_mip0_gather = false;
+
 		bool is_ios() const
 		{
 			return platform == iOS;
@@ -1525,6 +1533,7 @@ protected:
 		SPVFuncImplTextureSwizzle,
 		SPVFuncImplSampleReduceCore,
 		SPVFuncImplSampleReduceCube,
+		SPVFuncImplSampleReduceGather,
 		SPVFuncImplSampleReduceLevel,
 		SPVFuncImplSampleReduceImplicit,
 		SPVFuncImplSampleReduceBias,
@@ -3721,8 +3730,14 @@ protected:
 		std::string record;
 		bool record_is_constant = false;
 		bool has_min_lod = false;
+		uint32_t component_mask = 0xFu;
+		std::string allow_gather_expr = "false";
+		bool eligible_for_mip0_gather = false;
 	};
 	SamplerReduceSite sampler_reduce_site;
+	uint32_t compute_sampler_reduce_component_mask(uint32_t result_type_id, uint32_t result_id, bool is_depth) const;
+	std::string resolve_sampler_reduce_allow_gather(uint32_t img_id, const SPIRType &imgtype,
+	                                                const SamplerRecordSource &source);
 	SamplerReduceSite get_sampler_reduce_site(const Instruction &i);
 	std::string to_sampler_reduce_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                                         SmallVector<uint32_t> &inherited_expressions,

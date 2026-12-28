@@ -752,6 +752,7 @@ struct CLIArguments
 	bool msl_emulate_sampler_reduction = false;
 	bool msl_emulate_sampler_lod_bias = false;
 	bool msl_sampler_record_function_constants = false;
+	bool msl_sampler_reduce_mip0_gather = false;
 	bool msl_sampler_records_per_stage_buffer = false;
 	bool msl_enable_per_vertex_inputs = false;
 	bool msl_device_robust_zero = false;
@@ -969,6 +970,8 @@ static void print_help_msl()
 	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
 	                "\t[--msl-emulate-sampler-lod-bias]:\n\t\tEmulate VkSamplerCreateInfo::mipLodBias using sampler records.\n"
 	                "\t[--msl-sampler-record-function-constants]:\n\t\tEmit hybrid [[function_constant]] specialization pairs for scalar dynamic sampler records.\n"
+	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
+	                "\t[--msl-sampler-reduce-mip0-gather]:\n\t\tEmit FC-gated guarded mip-0 gather() fast path for 2D float/half/depth sampler reduction.\n"
 	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
 	                "\t[--msl-enable-per-vertex-inputs]:\n\t\tEnable PerVertexKHR fragment inputs lowered via Metal 4 vertex_value<T>.\n"
 	                "\t\tRequires MSL 4.0 and above.\n"
@@ -1436,6 +1439,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.emulate_sampler_reduction = args.msl_emulate_sampler_reduction;
 		msl_opts.emulate_sampler_lod_bias = args.msl_emulate_sampler_lod_bias;
 		msl_opts.sampler_record_function_constants = args.msl_sampler_record_function_constants;
+		msl_opts.sampler_reduce_mip0_gather = args.msl_sampler_reduce_mip0_gather;
 		msl_opts.enable_per_vertex_inputs = args.msl_enable_per_vertex_inputs;
 		msl_opts.enable_device_robust_zero = args.msl_device_robust_zero;
 		msl_opts.robust_zero_buffer_index = args.msl_robust_zero_buffer_index;
@@ -1949,6 +1953,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-emulate-sampler-reduction", [&args](CLIParser &) { args.msl_emulate_sampler_reduction = true; });
 	cbs.add("--msl-emulate-sampler-lod-bias", [&args](CLIParser &) { args.msl_emulate_sampler_lod_bias = true; });
 	cbs.add("--msl-sampler-record-function-constants", [&args](CLIParser &) { args.msl_sampler_record_function_constants = true; });
+	cbs.add("--msl-sampler-reduce-mip0-gather", [&args](CLIParser &) { args.msl_sampler_reduce_mip0_gather = true; });
 	cbs.add("--msl-enable-per-vertex-inputs", [&args](CLIParser &) { args.msl_enable_per_vertex_inputs = true; });
 	cbs.add("--msl-device-robust-zero", [&args](CLIParser &) { args.msl_device_robust_zero = true; });
 	cbs.add("--msl-robust-zero-buffer-index",
