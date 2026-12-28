@@ -1843,6 +1843,23 @@ enum ExtendedDecorations
 
 	SPIRVCrossDecorationOverlappingBinding,
 
+	// Apply to a struct type that is used as a member of another struct, where even after all its
+	// members are packed, MSL's rule that sizeof(struct) is rounded up to alignof(struct) makes it
+	// overrun the space the SPIR-V offsets give it. Scalar block layout composes exactly this.
+	// The struct is then declared __attribute__((packed)) so its alignment is 1 and no trailing
+	// padding is added; every member is placed by explicit padding instead of natural alignment.
+	SPIRVCrossDecorationTightlyPackedStruct,
+
+	// Apply alongside SPIRVCrossDecorationTightlyPackedStruct when the struct still needs a
+	// guaranteed alignment > 1 (e.g. __attribute__((packed, aligned(4))) for PhysicalStorageBuffer
+	// structs with 64-bit scalar/pointer siblings accessed with Aligned 4). Value is byte alignment.
+	SPIRVCrossDecorationPackedStructAlignment,
+
+	// Apply to a struct type that participates in legal Vulkan/SPIR-V memory aliasing (explicit
+	// Aliased/AliasedPointer, OverlappingBinding / same (set, binding), pointer OpBitcast across
+	// distinct struct types, or multi-struct non-Restrict written PhysicalStorageBuffer).
+	// Emits __attribute__((__may_alias__)) so Metal Clang struct-path TBAA uses omnipotent char.
+	SPIRVCrossDecorationMayAliasStruct,
 	SPIRVCrossDecorationCount
 };
 

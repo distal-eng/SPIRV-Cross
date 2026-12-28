@@ -1629,12 +1629,20 @@ void CompilerMSL::emit_entry_point_declarations()
 		else if (!type.array.empty() && type.basetype == SPIRType::Struct)
 		{
 			// Emit only buffer arrays here.
+			bool launder_arr = discrete_aliased_launder_vars.count(var.self) != 0;
+			if (launder_arr)
+				add_spv_func_and_recompile(SPVFuncImplLaunderPtr);
 			statement(get_variable_address_space(var), " ", type_to_glsl(buffer_type), "* ",
 			          to_restrict(var.self, true), name, "[] =");
 			begin_scope();
 			uint32_t array_size = get_resource_array_size(type, var.self);
 			for (uint32_t i = 0; i < array_size; ++i)
-				statement(name, "_", i, ",");
+			{
+				if (launder_arr)
+					statement("spvLaunderPtr(", name, "_", i, "),");
+				else
+					statement(name, "_", i, ",");
+			}
 			end_scope_decl();
 			statement_no_indent("");
 		}
@@ -1661,13 +1669,32 @@ void CompilerMSL::emit_entry_point_declarations()
 		uint32_t desc_binding = get_decoration(var_id, DecorationBinding);
 		auto alias_name = join("spvBufferAliasSet", desc_set, "Binding", desc_binding);
 
-		statement(addr_space, " auto& ", to_restrict(var_id, true),
-		          name,
-		          " = *(", addr_space, " ", type_to_glsl(type), "*)", alias_name, ";");
+		if (discrete_aliased_launder_vars.count(var_id))
+		{
+			add_spv_func_and_recompile(SPVFuncImplLaunderPtr);
+			statement(addr_space, " auto& ", to_restrict(var_id, true),
+			          name,
+			          " = *spvLaunderPtr((", addr_space, " ", type_to_glsl(type), "*)", alias_name, ");");
+		}
+		else
+		{
+			statement(addr_space, " auto& ", to_restrict(var_id, true),
+			          name,
+			          " = *(", addr_space, " ", type_to_glsl(type), "*)", alias_name, ";");
+		}
 	}
 	// Discrete descriptors are processed in entry point emission every compiler iteration.
 	buffer_aliases_discrete.clear();
 
+	for (uint32_t var_id : discrete_launder_emitted)
+	{
+		const auto &var = get<SPIRVariable>(var_id);
+		auto addr_space = get_variable_address_space(var);
+		auto name = to_name(var_id);
+		add_spv_func_and_recompile(SPVFuncImplLaunderPtr);
+		statement(addr_space, " auto& ", name, " = *spvLaunderPtr(&", name, "_spvRaw);");
+	}
+	discrete_launder_emitted.clear();
 	// Emit disabled fragment outputs.
 	std::sort(disabled_frag_outputs.begin(), disabled_frag_outputs.end());
 	for (uint32_t var_id : disabled_frag_outputs)
@@ -1843,6 +1870,7 @@ string CompilerMSL::compile()
 	// Mark any non-stage-in structs to be tightly packed.
 	mark_packable_structs();
 	reorder_type_alias();
+	analyze_physical_storage_buffer_alignment();
 
 	// Add fixup hooks required by shader inputs and outputs. This needs to happen before
 	// the loop, so the hooks aren't added multiple times.
@@ -1857,6 +1885,8 @@ string CompilerMSL::compile()
 		analyze_argument_buffers();
 	}
 
+
+	analyze_aliased_structs();
 
 	suppressed_buffer_size_var_ids.clear();
 	uint32_t pass_count = 0;
@@ -5023,6 +5053,8 @@ void CompilerMSL::mark_struct_members_packed(const SPIRType &type)
 	for (uint32_t i = 0; i < mbr_cnt; i++)
 	{
 		auto &mbr_type = get<SPIRType>(type.member_types[i]);
+		if (mbr_type.pointer || type_is_array_of_pointers(mbr_type))
+			continue;
 		if (mbr_type.basetype == SPIRType::Struct)
 		{
 			// Recursively mark structs as packed.
@@ -5036,6 +5068,13 @@ void CompilerMSL::mark_struct_members_packed(const SPIRType &type)
 	}
 }
 
+// Does the MSL declaration of member index of type still reach past where SPIR-V puts the
+// following member? Re-queried after packing decisions, which change the answer.
+bool CompilerMSL::struct_member_overruns_next_offset(const SPIRType &type, uint32_t index, uint32_t spirv_offset,
+                                                     uint32_t spirv_offset_next) const
+{
+	return spirv_offset + get_declared_struct_member_size_msl(type, index) > spirv_offset_next;
+}
 void CompilerMSL::mark_scalar_layout_structs(const SPIRType &type)
 {
 	uint32_t mbr_cnt = uint32_t(type.member_types.size());
@@ -5091,6 +5130,28 @@ void CompilerMSL::mark_scalar_layout_structs(const SPIRType &type)
 				mark_struct_members_packed(*struct_type);
 			mark_scalar_layout_structs(*struct_type);
 
+			// Packing the members shrinks them, but MSL still rounds sizeof(struct) up to
+			// alignof(struct), and alignment cannot be packed away: a 32-bit member keeps
+			// alignment 4 however tightly it is declared. So a scalar-layout struct whose tight
+			// extent ends off its own alignment still overruns the span SPIR-V gave it, and
+			// ensure_member_packing_rules_msl has no repacking left to offer a struct member --
+			// it throws. Declaring the struct __attribute__((packed)) drops its alignment to 1,
+			// which removes the trailing round-up; members keep their SPIR-V offsets because
+			// align_struct then places every one of them with explicit padding.
+			// Only claim this when it is both needed and sufficient, so nothing else shifts.
+			// Arrays of structs are excluded: their span is governed by ArrayStride, which the
+			// explicit-padding path below already resolves.
+			if (has_extended_decoration(struct_type->self, SPIRVCrossDecorationPackedStructAlignment))
+			{
+				uint32_t pack_align = get_extended_decoration(struct_type->self, SPIRVCrossDecorationPackedStructAlignment);
+				bool aligned_misaligned = pack_align > 1 && (spirv_offset % pack_align) != 0;
+				bool aligned_overruns = mbr_type.array.empty() && i + 1 < mbr_cnt &&
+				                        struct_member_overruns_next_offset(type, i, spirv_offset, spirv_offset_next);
+				bool aligned_array_too_large =
+				    !mbr_type.array.empty() && get_declared_struct_size_msl(*struct_type) > array_stride;
+				if (aligned_misaligned || aligned_overruns || aligned_array_too_large)
+					unset_extended_decoration(struct_type->self, SPIRVCrossDecorationPackedStructAlignment);
+			}
 			if (struct_needs_explicit_padding)
 			{
 				msl_size = get_declared_struct_size_msl(*struct_type);
@@ -5339,8 +5400,16 @@ void CompilerMSL::ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t in
 		set_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypeID, type_id);
 		set_decoration(type_id, DecorationArrayStride, array_stride);
 
-		// Remove packed_ for vectors of size 1, 2 and 4.
-		unset_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypePacked);
+		// Remove packed_ for vectors of size 1, 2 and 4 unless alignment requires keeping packed_
+		// (e.g. misaligned member offset or PhysicalStorageBuffer Aligned < unpacked alignment).
+		uint32_t spirv_offset = get_member_decoration(ib_type.self, index, DecorationOffset);
+		uint32_t unpacked_align = mbr_width_in_bytes * (elems_per_stride == 3 ? 4 : elems_per_stride);
+		auto psb_it = psb_struct_max_align.find(ib_type.self);
+		bool keep_packed = elems_per_stride > 1 && elems_per_stride <= 4 &&
+		                   ((spirv_offset % unpacked_align) != 0 ||
+		                    (psb_it != psb_struct_max_align.end() && unpacked_align > psb_it->second));
+		if (!keep_packed)
+			unset_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypePacked);
 	}
 	else if (!mbr_type.pointer && is_matrix(mbr_type))
 	{
@@ -5373,8 +5442,15 @@ void CompilerMSL::ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t in
 		set<SPIRType>(type_id, physical_type);
 		set_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypeID, type_id);
 
-		// Remove packed_ for vectors of size 1, 2 and 4.
-		unset_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypePacked);
+		// Remove packed_ for vectors of size 1, 2 and 4 unless alignment requires keeping packed_.
+		uint32_t spirv_offset = get_member_decoration(ib_type.self, index, DecorationOffset);
+		uint32_t unpacked_align = (mbr_type.width / 8) * (elems_per_stride == 3 ? 4 : elems_per_stride);
+		auto psb_it = psb_struct_max_align.find(ib_type.self);
+		bool keep_packed = elems_per_stride > 1 && elems_per_stride <= 4 &&
+		                   ((spirv_offset % unpacked_align) != 0 ||
+		                    (psb_it != psb_struct_max_align.end() && unpacked_align > psb_it->second));
+		if (!keep_packed)
+			unset_extended_member_decoration(ib_type.self, index, SPIRVCrossDecorationPhysicalTypePacked);
 	}
 	else
 		SPIRV_CROSS_THROW("Found a buffer packing case which we cannot represent in MSL.");
@@ -5466,12 +5542,112 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 
 	bool transpose = lhs_e && lhs_e->need_transpose;
 
+	uint32_t store_mem_access = 0;
+	uint32_t store_alignment = 0;
+	if (current_store_instruction && current_store_instruction->length >= 2)
+	{
+		const auto *sops = stream(*current_store_instruction);
+		if (sops[0] == lhs_expression && sops[1] == rhs_expression)
+		{
+			store_mem_access = (current_store_instruction->length > 2) ? sops[2] : 0u;
+			if ((store_mem_access & MemoryAccessAlignedMask) &&
+			    !(store_mem_access & MemoryAccessVolatileMask) &&
+			    current_store_instruction->length > 3)
+				store_alignment = sops[3];
+		}
+	}
+	const bool inst_volatile = (store_mem_access & MemoryAccessVolatileMask) != 0;
+	const auto &lhs_expr_type = expression_type(lhs_expression);
+	const bool is_psb_lhs = (lhs_expr_type.pointer && lhs_expr_type.storage == StorageClassPhysicalStorageBuffer);
+	const auto *p_var_lhs = maybe_get_backing_variable(lhs_expression);
+	const bool var_decl_volatile =
+	    p_var_lhs && (has_decoration(p_var_lhs->self, DecorationVolatile) ||
+	                  buffer_var_has_block_flag(*p_var_lhs, DecorationVolatile));
+	const bool decl_volatile =
+	    is_psb_lhs ? (has_decoration(lhs_expression, DecorationVolatile) ||
+	                  access_chain_base_requires_volatile_device(lhs_expression))
+	               : (has_decoration(lhs_expression, DecorationVolatile) || var_decl_volatile ||
+	                  volatile_ssbo_ptr_exprs.count(lhs_expression) != 0 ||
+	                  (!msl_options.supports_msl_version(3, 2) && coherent_ssbo_ptr_exprs.count(lhs_expression) != 0) ||
+	                  (p_var_lhs && (volatile_ssbo_ptr_exprs.count(p_var_lhs->self) != 0 ||
+	                                 (!msl_options.supports_msl_version(3, 2) &&
+	                                  coherent_ssbo_ptr_exprs.count(p_var_lhs->self) != 0))));
+	const StorageClass lhs_decl_sc =
+	    p_var_lhs ? get<SPIRType>(p_var_lhs->basetype).storage : lhs_expr_type.storage;
+	const bool decl_has_msl_volatile =
+	    (p_var_lhs &&
+	     (lhs_decl_sc == StorageClassStorageBuffer || lhs_decl_sc == StorageClassUniform ||
+	      lhs_decl_sc == StorageClassPushConstant || lhs_decl_sc == StorageClassShaderRecordBufferKHR) &&
+	     get_type_address_space(get<SPIRType>(p_var_lhs->basetype), p_var_lhs->self, true).find("volatile") !=
+	         std::string::npos) ||
+	    ssbo_ptr_expr_has_msl_volatile_decl(lhs_expression, lhs_expr_type);
+	const bool lhs_is_volatile = inst_volatile || decl_volatile;
+	std::string dst_aq;
+	if (is_psb_lhs && lhs_is_volatile)
+		dst_aq = format_psb_address_space(lhs_expression, false, true);
+	else if (!is_psb_lhs && lhs_is_volatile)
+	{
+		if (const char *qa = resolve_volatile_addr_qual(lhs_expression, type, true, /*for_store=*/true))
+			dst_aq = qa;
+	}
+	const bool lhs_is_builtin =
+	    has_decoration(lhs_expression, DecorationBuiltIn) || (p_var_lhs && is_builtin_variable(*p_var_lhs));
+	const bool non_psb_vol_lower =
+	    !is_psb_lhs && !dst_aq.empty() && lhs_is_volatile && !lhs_is_builtin &&
+	    ((lhs_is_volatile && !decl_has_msl_volatile) || lhs_packed_type || lhs_remapped_type ||
+	     (!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type))));
+	const bool psb_vol_lower = is_psb_lhs && lhs_is_volatile &&
+	                           ((!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type))) ||
+	                            lhs_remapped_type || lhs_packed_type || inst_volatile);
+
 	if (has_decoration(lhs_expression, DecorationBuiltIn) &&
 	    BuiltIn(get_decoration(lhs_expression, DecorationBuiltIn)) == BuiltInSampleMask &&
 	    is_array(type))
 	{
 		// Storing an array to SampleMask, have to remove the array-ness before storing.
 		statement(to_expression(lhs_expression), " = ", to_enclosed_unpacked_expression(rhs_expression), "[0];");
+		register_write(lhs_expression);
+	}
+	else if ((non_psb_vol_lower || psb_vol_lower) && !is_array(type) &&
+	         !temporary_to_mirror_precision_alias.count(lhs_expression) &&
+	         !temporary_to_mirror_precision_alias.count(rhs_expression))
+	{
+		uint32_t physical_type_id =
+		    lhs_remapped_type ? uint32_t(get_extended_decoration(lhs_expression, SPIRVCrossDecorationPhysicalTypeID))
+		                      : 0u;
+		const SPIRType *phys_t_ptr = physical_type_id ? &get<SPIRType>(physical_type_id) : nullptr;
+		std::string dst_aq = is_psb_lhs
+		                         ? format_psb_address_space(lhs_expression, false, true)
+		                         : ((lhs_expr_type.storage == StorageClassWorkgroup ||
+		                             (p_var_lhs && p_var_lhs->storage == StorageClassWorkgroup))
+		                                ? std::string("volatile threadgroup")
+		                                : std::string("volatile device"));
+		if (lhs_e && transpose)
+			lhs_e->need_transpose = false;
+		std::string dst_lval = to_dereferenced_expression(lhs_expression);
+		if (is_psb_lhs)
+			rewrite_psb_unsafe_array_lvalue_to_native_c_array(lhs_expression, dst_lval);
+		if (lhs_e && transpose)
+			lhs_e->need_transpose = true;
+
+		if (!type.pointer && (type.basetype == SPIRType::Struct || is_matrix(type)))
+		{
+			begin_scope();
+			std::string sv = join("spvVolStSrc_", lhs_expression);
+			add_variable(local_variable_names, block_names, sv);
+			statement("const ", type_to_glsl(type), " ", sv, " = ", to_unpacked_expression(rhs_expression), ";");
+			emit_volatile_store_statements(dst_lval, sv, type, phys_t_ptr, lhs_packed_type, transpose,
+			                               dst_aq.c_str(), msl_options.force_native_arrays,
+			                               msl_options.force_native_arrays, 0u, 0u, false);
+			end_scope();
+		}
+		else
+		{
+			emit_volatile_store_statements(dst_lval, to_unpacked_expression(rhs_expression), type, phys_t_ptr,
+			                               lhs_packed_type, false, dst_aq.c_str(),
+			                               msl_options.force_native_arrays, msl_options.force_native_arrays,
+			                               0u, 0u, false);
+		}
 		register_write(lhs_expression);
 	}
 	else if (!lhs_remapped_type && !lhs_packed_type)
@@ -5539,9 +5715,7 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 		auto &physical_type = get<SPIRType>(physical_type_id);
 
 		string cast_addr_space = "thread";
-		auto *p_var_lhs = maybe_get_backing_variable(lhs_expression);
-		auto &lhs_expr_type = expression_type(lhs_expression);
-		if (lhs_expr_type.pointer && lhs_expr_type.storage == StorageClassPhysicalStorageBuffer)
+		if (is_psb_lhs)
 		{
 			// A store through a buffer-device-address pointer lives in the device address space
 			// no matter which variable the POINTER VALUE was loaded from — the backing-variable
@@ -5698,18 +5872,17 @@ void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_exp
 		{
 			assert(type.vecsize >= 1 && type.vecsize <= 3);
 
-			// If we have packed types, we cannot use swizzled stores.
-			// We could technically unroll the store for each element if needed.
-			// When remapping to a std140 physical type, we always get float4,
-			// and the packed decoration should always be removed.
-			assert(!lhs_packed_type);
-
 			string lhs = to_dereferenced_expression(lhs_expression);
 			string rhs = to_pointer_expression(rhs_expression);
 
-			// Unpack the expression so we can store to it with a float or float2.
+			// Unpack the expression so we can store to it with a float or float2 (or packed_float2/3
+			// when the enclosing struct retains packed_ alignment for PhysicalStorageBuffer Aligned < 16).
 			// It's still an l-value, so it's fine. Most other unpacking of expressions turn them into r-values instead.
-			lhs = join("(", cast_addr_space, " ", type_to_glsl(type), "&)", enclose_expression(lhs));
+			string store_type =
+			    (lhs_packed_type && type.vecsize > 1) ? join("packed_", type_to_glsl(type)) : type_to_glsl(type);
+			lhs = join("(", cast_addr_space, " ", store_type, "&)", enclose_expression(lhs));
+			if (lhs_packed_type && type.vecsize > 1)
+				rhs = join(store_type, "(", rhs, ")");
 			if (!optimize_read_modify_write(expression_type(rhs_expression), lhs, rhs))
 				statement(lhs, " = ", rhs, ";");
 		}
@@ -5740,7 +5913,7 @@ string CompilerMSL::unpack_expression_type(string expr_str, const SPIRType &type
                                            bool packed, bool row_major)
 {
 	// Trivial case, nothing to do.
-	if (physical_type_id == 0 && !packed)
+	if ((physical_type_id == 0 && !packed) || is_pointer(type))
 		return expr_str;
 
 	const SPIRType *physical_type = nullptr;
@@ -5763,6 +5936,13 @@ string CompilerMSL::unpack_expression_type(string expr_str, const SPIRType &type
 	{
 		// std140 array cases for vectors.
 		assert(type.vecsize >= 1 && type.vecsize <= 3);
+		if (packed && physical_type->vecsize > 1)
+		{
+			SPIRType vec_type = *physical_type;
+			vec_type.array.clear();
+			vec_type.array_size_literal.clear();
+			return join(type_to_glsl(vec_type), "(", expr_str, ")", swizzle_lut[type.vecsize - 1]);
+		}
 		return enclose_expression(expr_str) + swizzle_lut[type.vecsize - 1];
 	}
 	else if (physical_type && is_matrix(*physical_type) && is_vector(type) &&
@@ -5771,6 +5951,14 @@ string CompilerMSL::unpack_expression_type(string expr_str, const SPIRType &type
 	{
 		// Extract column from padded matrix.
 		assert(type.vecsize >= 1 && type.vecsize <= 4);
+		if (packed && physical_type->vecsize > 1)
+		{
+			SPIRType col_type = *physical_type;
+			col_type.columns = 1;
+			col_type.array.clear();
+			col_type.array_size_literal.clear();
+			return join(type_to_glsl(col_type), "(", expr_str, ")", swizzle_lut[type.vecsize - 1]);
+		}
 		return enclose_expression(expr_str) + swizzle_lut[type.vecsize - 1];
 	}
 	else if (is_matrix(type))
@@ -5829,6 +6017,11 @@ void CompilerMSL::emit_header()
 	// Disable warning about "sometimes unitialized" when zero-initializing simple threadgroup variables
 	if (suppress_sometimes_unitialized)
 		add_pragma_line("#pragma clang diagnostic ignored \"-Wsometimes-uninitialized\"", false);
+
+	// Disable warning when passing/taking the address of a member inside a packed PSB struct
+	// whose member alignment is guaranteed by SPIR-V MemoryAccess Aligned on that access.
+	if (suppress_address_of_packed_member)
+		add_pragma_line("#pragma clang diagnostic ignored \"-Waddress-of-packed-member\"", false);
 
 	// Disable warning about missing braces for array<T> template to make arrays a value type
 	if (spv_function_implementations.count(SPVFuncImplUnsafeArray) != 0)
@@ -5999,6 +6192,49 @@ void CompilerMSL::emit_custom_templates()
 			begin_scope();
 			statement("return reinterpret_cast<const device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
 			end_scope();
+			statement("template<typename T, size_t Num>");
+			statement("inline volatile device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(volatile device T (*p)[Num])");
+			begin_scope();
+			statement("return reinterpret_cast<volatile device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+			end_scope();
+			statement("template<typename T, size_t Num>");
+			statement("inline const volatile device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(const volatile device T (*p)[Num])");
+			begin_scope();
+			statement("return reinterpret_cast<const volatile device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+			end_scope();
+			statement("template<typename T, size_t Num>");
+			statement("inline volatile device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(volatile device spvUnsafeArray<T, Num>* p)");
+			begin_scope();
+			statement("return reinterpret_cast<volatile device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+			end_scope();
+			statement("template<typename T, size_t Num>");
+			statement("inline const volatile device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(const volatile device spvUnsafeArray<T, Num>* p)");
+			begin_scope();
+			statement("return reinterpret_cast<const volatile device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+			end_scope();
+			if (msl_options.supports_msl_version(3, 2))
+			{
+				statement("template<typename T, size_t Num>");
+				statement("inline coherent device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(coherent device T (*p)[Num])");
+				begin_scope();
+				statement("return reinterpret_cast<coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
+				statement("inline coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(coherent device spvUnsafeArray<T, Num>* p)");
+				begin_scope();
+				statement("return reinterpret_cast<coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
+				statement("inline volatile coherent device typename spvUnsafeArrayType<T[Num]>::type* spvUnsafeArrayPtr(volatile coherent device T (*p)[Num])");
+				begin_scope();
+				statement("return reinterpret_cast<volatile coherent device typename spvUnsafeArrayType<T[Num]>::type*>(p);");
+				end_scope();
+				statement("template<typename T, size_t Num>");
+				statement("inline volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type* spvUnsafeArrayPtr(volatile coherent device spvUnsafeArray<T, Num>* p)");
+				begin_scope();
+				statement("return reinterpret_cast<volatile coherent device typename spvUnsafeArrayType<spvUnsafeArray<T, Num>>::type*>(p);");
+				end_scope();
+			}
 			statement("");
 			break;
 
@@ -8410,6 +8646,15 @@ void CompilerMSL::emit_custom_functions()
 
 			break;
 
+		case SPVFuncImplLaunderPtr:
+			statement("template<typename P>");
+			statement("[[clang::optnone]] inline P spvLaunderPtr(P p)");
+			begin_scope();
+			statement("return p;");
+			end_scope();
+			statement("");
+			break;
+
 		default:
 			break;
 		}
@@ -9471,6 +9716,835 @@ static bool is_const_device_address_space(const std::string &as)
 {
 	return as == "const device" || as == "volatile const device" || as == "const volatile device" ||
 	       as == "const coherent device" || as == "const volatile coherent device";
+}
+
+bool CompilerMSL::ssbo_expr_decl_has_qual(uint32_t pid, const char *qual, uint32_t depth)
+{
+	if (!pid || depth > 8u)
+		return false;
+	auto sit = ssbo_select_branches.find(pid);
+	if (sit != ssbo_select_branches.end())
+		return ssbo_expr_decl_has_qual(sit->second.first, qual, depth + 1u) &&
+		       ssbo_expr_decl_has_qual(sit->second.second, qual, depth + 1u);
+	if (const auto *bv = maybe_get_backing_variable(pid))
+	{
+		StorageClass sc = get<SPIRType>(bv->basetype).storage;
+		if (sc == StorageClassFunction || sc == StorageClassPrivate)
+			return get_type_address_space(get_variable_data_type(*bv), bv->self, true).find(qual) !=
+			       std::string::npos;
+		if (sc == StorageClassStorageBuffer || sc == StorageClassUniform ||
+		    sc == StorageClassPushConstant || sc == StorageClassShaderRecordBufferKHR)
+			return get_type_address_space(get<SPIRType>(bv->basetype), bv->self, true).find(qual) !=
+			       std::string::npos;
+		return false;
+	}
+	return get_type_address_space(expression_type(pid), pid, true).find(qual) != std::string::npos;
+}
+
+bool CompilerMSL::ssbo_ptr_expr_has_msl_volatile_decl(uint32_t pid, const SPIRType &ptype)
+{
+	if (!ptype.pointer || ptype.storage != StorageClassStorageBuffer || !should_dereference(pid))
+		return false;
+	if (get_type_address_space(ptype, pid, true).find("volatile") == std::string::npos)
+		return false;
+	if (maybe_get<SPIRVariable>(pid) != nullptr ||
+	    forced_temporaries.count(pid) != 0 ||
+	    hoisted_temporaries.count(pid) != 0)
+		return true;
+	if (maybe_get<SPIRExpression>(pid) != nullptr)
+		return ssbo_expr_decl_has_qual(pid, "volatile");
+	return false;
+}
+
+bool CompilerMSL::access_chain_psb_member_has_qualifiers(const Instruction &inst, const SPIRType *base_ptr_type,
+                                                         bool check_vol, bool check_coh) const
+{
+	if ((!check_vol && !check_coh) || !base_ptr_type || !base_ptr_type->pointer || !base_ptr_type->parent_type)
+		return false;
+	const uint32_t *ops = stream(inst);
+	Op op = static_cast<Op>(inst.op);
+	uint32_t idx_start = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) ? 4u : 3u;
+	if (inst.length <= idx_start)
+		return false;
+	uint32_t cur_tid = base_ptr_type->parent_type;
+	for (uint32_t w = idx_start; w < inst.length && cur_tid; w++)
+	{
+		const SPIRType &ct = get<SPIRType>(cur_tid);
+		if (!ct.array.empty())
+		{
+			cur_tid = ct.parent_type;
+			continue;
+		}
+		if (ct.basetype == SPIRType::Struct)
+		{
+			const auto *c = maybe_get<SPIRConstant>(ops[w]);
+			if (!c)
+				return false;
+			uint32_t mbr = c->scalar();
+			if (mbr >= ct.member_types.size())
+				return false;
+			const Bitset &mflags = ir.get_member_decoration_bitset(ct.self, mbr);
+			if (check_vol && decoration_flags_signal_volatile(mflags))
+				return true;
+			if (check_coh && decoration_flags_signal_coherent(mflags))
+				return true;
+			cur_tid = ct.member_types[mbr];
+		}
+		else
+			break;
+	}
+	return false;
+}
+
+// A buffer variable pointer (VariablePointersStorageBuffer / VariablePointers) is materialized in MSL as a local,
+// phi, parameter or function return of type `device T *`. When the buffer it points into is Volatile or Coherent,
+// the buffer itself is declared `volatile device` / `coherent device`, so a plain `device T *` would discard that
+// qualifier (a hard error in C++, and for `coherent` the device-coherent AIR load/store would be lost). Compute the
+// set of derived pointer ids that must carry the same qualifiers. Only derived ids are recorded: the buffer
+// variables themselves already get their qualifiers from get_buffer_block_flags().
+void CompilerMSL::build_device_pointer_analysis_context(DevicePointerAnalysisContext &ctx,
+                                                        bool include_all_functions) const
+{
+	ctx.target_funcs.clear();
+	ctx.ssa_type_id.clear();
+	ctx.def_inst.clear();
+	ctx.fn_return_values.clear();
+	ctx.phi_incoming.clear();
+
+	std::unordered_set<uint32_t> visited_funcs;
+	auto enqueue_func = [&](uint32_t fid) {
+		if (fid && fid < ir.ids.size() && ir.ids[fid].get_type() == TypeFunction &&
+		    visited_funcs.insert(fid).second)
+			ctx.target_funcs.push_back(fid);
+	};
+
+	if (include_all_functions)
+	{
+		ir.for_each_typed_id<SPIRFunction>([&](uint32_t fid, const SPIRFunction &) { enqueue_func(fid); });
+	}
+	else
+	{
+		enqueue_func(ir.default_entry_point);
+		for (uint32_t fid : ir.library_exported_functions)
+			enqueue_func(fid);
+	}
+
+	for (size_t fi = 0; fi < ctx.target_funcs.size(); fi++)
+	{
+		uint32_t fid = ctx.target_funcs[fi];
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+				ctx.phi_incoming[phi.function_variable].push_back(phi.local_variable);
+			if (blk.terminator == SPIRBlock::Return && blk.return_value)
+				ctx.fn_return_values[fid].push_back(blk.return_value);
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				if (!include_all_functions && op == OpFunctionCall && inst.length >= 3)
+					enqueue_func(ops[2]);
+				bool has_res = false, has_rt = false;
+				spv::HasResultAndType(op, &has_res, &has_rt);
+				if (has_res)
+				{
+					uint32_t res_id = ops[has_rt ? 1 : 0];
+					ctx.def_inst[res_id] = &inst;
+					if (has_rt && inst.length >= 2)
+						ctx.ssa_type_id[res_id] = ops[0];
+				}
+			}
+		}
+	}
+}
+
+uint32_t CompilerMSL::resolve_analyzed_id_type_id(const DevicePointerAnalysisContext &ctx, uint32_t id) const
+{
+	if (!id || id >= ir.ids.size())
+		return 0;
+	auto t = ir.ids[id].get_type();
+	if (t == TypeVariable || t == TypeExpression || t == TypeConstant || t == TypeConstantOp ||
+	    t == TypeUndef || t == TypeAccessChain || t == TypeCombinedImageSampler)
+		return expression_type_id(id);
+	auto it = ctx.ssa_type_id.find(id);
+	if (it != ctx.ssa_type_id.end() && it->second && it->second < ir.ids.size() &&
+	    ir.ids[it->second].get_type() == TypeType)
+		return it->second;
+	return 0;
+}
+
+const SPIRType *CompilerMSL::resolve_analyzed_id_type(const DevicePointerAnalysisContext &ctx, uint32_t id) const
+{
+	uint32_t tid = resolve_analyzed_id_type_id(ctx, id);
+	return tid ? &get<SPIRType>(tid) : nullptr;
+}
+
+bool CompilerMSL::is_target_device_ptr_or_array_type(const SPIRType *t, StorageClass target_sc) const
+{
+	if (!t)
+		return false;
+	if (is_pointer(*t))
+		return t->storage == target_sc;
+	if (type_is_array_of_pointers(*t))
+	{
+		const SPIRType *cur = t;
+		while (type_is_array_of_pointers(*cur) && cur->parent_type)
+			cur = &get<SPIRType>(cur->parent_type);
+		return cur->pointer && cur->storage == target_sc;
+	}
+	return false;
+}
+
+bool CompilerMSL::is_target_device_holder_type(const SPIRType *t, StorageClass target_sc) const
+{
+	if (!t || !is_pointer(*t) || t->storage == target_sc || !t->parent_type)
+		return false;
+	if (target_sc == StorageClassStorageBuffer && t->storage == StorageClassPhysicalStorageBuffer)
+		return false;
+	return is_target_device_ptr_or_array_type(&get<SPIRType>(t->parent_type), target_sc);
+}
+
+bool CompilerMSL::has_propagated_device_pointer_qualifiers(uint32_t id) const
+{
+	return id != 0 &&
+	       (volatile_ssbo_ptr_exprs.count(id) != 0 ||
+	        coherent_ssbo_ptr_exprs.count(id) != 0 ||
+	        volatile_device_psb_exprs.count(id) != 0 ||
+	        coherent_device_psb_exprs.count(id) != 0 ||
+	        const_device_psb_exprs.count(id) != 0 ||
+	        demoted_device_ubo_ids.count(id) != 0);
+}
+
+void CompilerMSL::propagate_device_pointer_qualifier(
+    const DevicePointerAnalysisContext &ctx,
+    StorageClass target_sc,
+    DevicePointerQualifier qual,
+    const std::unordered_set<uint32_t> &seed_only_ids,
+    std::unordered_set<uint32_t> &derived_ids,
+    std::unordered_set<uint64_t> &struct_member_keys,
+    const std::unordered_set<uint32_t> *forbid_ids,
+    const std::unordered_set<uint64_t> *forbid_mbrs,
+    bool enable_holder_call_and_copymem,
+    bool resolve_extract_by_type_id)
+{
+	const bool is_psb_const =
+	    (target_sc == StorageClassPhysicalStorageBuffer && qual == DevicePointerQualifier::NonWritable);
+	if (!is_psb_const && seed_only_ids.empty() && derived_ids.empty() && struct_member_keys.empty())
+		return;
+
+	auto is_target_ptr_type_id = [&](uint32_t type_id) -> bool {
+		if (!type_id || type_id >= ir.ids.size() || ir.ids[type_id].get_type() != TypeType)
+			return false;
+		return is_target_device_ptr_or_array_type(&get<SPIRType>(type_id), target_sc);
+	};
+	auto is_target_holder_type_id = [&](uint32_t type_id) -> bool {
+		if (!type_id || type_id >= ir.ids.size() || ir.ids[type_id].get_type() != TypeType)
+			return false;
+		return is_target_device_holder_type(&get<SPIRType>(type_id), target_sc);
+	};
+	auto is_target_or_holder_type_id = [&](uint32_t type_id) -> bool {
+		return is_target_ptr_type_id(type_id) || is_target_holder_type_id(type_id);
+	};
+	auto is_target_or_holder_id = [&](uint32_t id) -> bool {
+		const SPIRType *t = resolve_analyzed_id_type(ctx, id);
+		return is_target_device_ptr_or_array_type(t, target_sc) || is_target_device_holder_type(t, target_sc);
+	};
+	auto is_psb_pure_holder_id = [&](uint32_t id) -> bool {
+		return is_target_device_holder_type(resolve_analyzed_id_type(ctx, id), target_sc);
+	};
+	auto resolve_local_struct_member = [&](const Instruction &inst, uint32_t ptr_idx, uint32_t start_w,
+	                                       uint32_t &out_struct_tid, uint32_t &out_mbr) -> bool {
+		const SPIRType *bt = resolve_analyzed_id_type(ctx, ptr_idx);
+		if (!bt || !bt->pointer || bt->storage == StorageClassPhysicalStorageBuffer ||
+		    (target_sc == StorageClassStorageBuffer && bt->storage == StorageClassStorageBuffer) ||
+		    !bt->parent_type)
+			return false;
+		uint32_t cur_tid = bt->parent_type;
+		const uint32_t *iops = stream(inst);
+		bool found = false;
+		for (uint32_t w = start_w; w < inst.length && cur_tid; w++)
+		{
+			const auto &ct = get<SPIRType>(cur_tid);
+			if (!ct.array.empty())
+			{
+				cur_tid = ct.parent_type;
+				continue;
+			}
+			if (ct.basetype == SPIRType::Struct)
+			{
+				const auto *c = maybe_get<SPIRConstant>(iops[w]);
+				if (!c || c->specialization)
+					return false;
+				uint32_t m = c->scalar();
+				if (m >= ct.member_types.size())
+					return false;
+				out_struct_tid = ct.self;
+				out_mbr = m;
+				found = true;
+				cur_tid = ct.member_types[m];
+			}
+			else
+				break;
+		}
+		return found;
+	};
+
+	auto is_forbidden = [&](uint32_t id) -> bool { return forbid_ids && forbid_ids->count(id) != 0; };
+	auto is_forbidden_mbr = [&](uint64_t key) -> bool { return forbid_mbrs && forbid_mbrs->count(key) != 0; };
+	std::function<bool(const SPIRType *, uint32_t)> type_implies_psb_const =
+	    [&](const SPIRType *t, uint32_t id) -> bool {
+		if (!is_psb_const || !t || (id != 0 && is_forbidden(id)))
+			return false;
+		if (enable_holder_call_and_copymem && is_target_device_holder_type(t, StorageClassPhysicalStorageBuffer))
+		{
+			if (const auto *v = (id != 0) ? maybe_get<SPIRVariable>(id) : nullptr)
+			{
+				const auto &vb = get<SPIRType>(v->basetype);
+				if ((vb.storage == StorageClassPrivate ||
+				     (vb.storage == StorageClassFunction && !v->basevariable &&
+				      (!v->parameter || !v->parameter->alias_global_variable))) &&
+				    has_decoration(id, DecorationNonWritable) &&
+				    !has_decoration(id, DecorationVolatile) &&
+				    !has_decoration(id, DecorationCoherent))
+				{
+					return true;
+				}
+			}
+			return type_implies_psb_const(&get<SPIRType>(t->parent_type), 0u);
+		}
+		const SPIRType *pt = t;
+		while (type_is_array_of_pointers(*pt) && pt->parent_type)
+			pt = &get<SPIRType>(pt->parent_type);
+		if (!is_pointer(*pt) || pt->storage != StorageClassPhysicalStorageBuffer)
+			return false;
+		uint32_t addr_id = enable_holder_call_and_copymem ? (is_pointer(*t) ? id : 0u) : id;
+		return is_const_device_address_space(get_type_address_space(*pt, addr_id));
+	};
+
+	auto has = [&](uint32_t id) -> bool {
+		return !is_forbidden(id) &&
+		       (seed_only_ids.count(id) != 0 || derived_ids.count(id) != 0 ||
+		        type_implies_psb_const(resolve_analyzed_id_type(ctx, id), id));
+	};
+	auto mbr_has = [&](uint32_t stid, uint32_t smbr) -> bool {
+		uint64_t key = (uint64_t(stid) << 32) | uint64_t(smbr);
+		if (is_forbidden_mbr(key))
+			return false;
+		if (struct_member_keys.count(key) != 0)
+			return true;
+		return is_psb_const &&
+		       type_implies_psb_const(&get<SPIRType>(get<SPIRType>(stid).member_types[smbr]), 0u);
+	};
+	auto add = [&](uint32_t id, bool &changed) {
+		if (id && !is_forbidden(id) && derived_ids.insert(id).second)
+			changed = true;
+	};
+	auto add_mbr = [&](uint32_t stid, uint32_t smbr, bool &changed) {
+		uint64_t key = (uint64_t(stid) << 32) | uint64_t(smbr);
+		if (!is_forbidden_mbr(key) && struct_member_keys.insert(key).second)
+			changed = true;
+	};
+	auto ptr_expr_has_qual = [&](uint32_t ptr_id) -> bool {
+		if (has(ptr_id))
+			return true;
+		if (!enable_holder_call_and_copymem)
+			return false;
+		auto ddit = ctx.def_inst.find(ptr_id);
+		if (ddit != ctx.def_inst.end())
+		{
+			const Instruction &dinst = *ddit->second;
+			Op dop = static_cast<Op>(dinst.op);
+			if ((dop == OpAccessChain || dop == OpInBoundsAccessChain ||
+			     dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) &&
+			    dinst.length >= 3)
+			{
+				const uint32_t *dops = stream(dinst);
+				uint32_t stid = 0, smbr = 0;
+				uint32_t w_start = (dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) ? 4u : 3u;
+				if (resolve_local_struct_member(dinst, dops[2], w_start, stid, smbr) && mbr_has(stid, smbr))
+					return true;
+			}
+		}
+		const auto *bv = maybe_get_backing_variable(ptr_id);
+		if (bv && bv->storage != target_sc && has(bv->self) &&
+		    is_target_device_ptr_or_array_type(&get_variable_data_type(*bv), target_sc))
+			return true;
+		return false;
+	};
+	auto mark_dst_ptr = [&](uint32_t dst_id, bool &changed) {
+		if (is_target_device_holder_type(resolve_analyzed_id_type(ctx, dst_id), target_sc))
+			add(dst_id, changed);
+		auto ddit = ctx.def_inst.find(dst_id);
+		if (ddit != ctx.def_inst.end())
+		{
+			const Instruction &dinst = *ddit->second;
+			Op dop = static_cast<Op>(dinst.op);
+			if ((dop == OpAccessChain || dop == OpInBoundsAccessChain ||
+			     dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) &&
+			    dinst.length >= 3)
+			{
+				const uint32_t *dops = stream(dinst);
+				uint32_t stid = 0, smbr = 0;
+				uint32_t w_start = (dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) ? 4u : 3u;
+				if (enable_holder_call_and_copymem)
+				{
+					if (resolve_local_struct_member(dinst, dops[2], w_start, stid, smbr))
+					{
+						add_mbr(stid, smbr, changed);
+						return;
+					}
+					if (is_target_or_holder_id(dops[2]))
+						add(dops[2], changed);
+				}
+				else
+				{
+					if (is_psb_pure_holder_id(dops[2]))
+						add(dops[2], changed);
+					if (resolve_local_struct_member(dinst, dops[2], w_start, stid, smbr))
+						add_mbr(stid, smbr, changed);
+				}
+			}
+		}
+		if (enable_holder_call_and_copymem)
+		{
+			const auto *dv = maybe_get_backing_variable(dst_id);
+			if (dv && (dv->storage == StorageClassFunction || dv->storage == StorageClassPrivate ||
+			           dv->storage == StorageClassWorkgroup) &&
+			    is_target_or_holder_id(dv->self))
+				add(dv->self, changed);
+		}
+	};
+
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		if (target_sc == StorageClassStorageBuffer)
+		{
+			ir.for_each_typed_id<SPIRVariable>([&](uint32_t gid, SPIRVariable &var) {
+				if (var.initializer && is_target_or_holder_id(gid) && ptr_expr_has_qual(var.initializer))
+					add(gid, changed);
+			});
+		}
+		else
+		{
+			for (uint32_t gid : global_variables)
+			{
+				const auto &var = get<SPIRVariable>(gid);
+				if (var.initializer && is_target_or_holder_id(var.self) && ptr_expr_has_qual(var.initializer))
+					add(var.self, changed);
+			}
+			for (uint32_t fid : ctx.target_funcs)
+			{
+				for (uint32_t lid : get<SPIRFunction>(fid).local_variables)
+				{
+					const auto &var = get<SPIRVariable>(lid);
+					if (var.initializer && is_target_or_holder_id(var.self) && ptr_expr_has_qual(var.initializer))
+						add(var.self, changed);
+				}
+			}
+		}
+		if (!is_psb_const || enable_holder_call_and_copymem)
+		{
+			for (const auto &kv : ctx.fn_return_values)
+			{
+				uint32_t rtid = get<SPIRFunction>(kv.first).return_type;
+				bool allow_ret = (target_sc == StorageClassStorageBuffer || enable_holder_call_and_copymem)
+				                     ? is_target_or_holder_type_id(rtid)
+				                     : is_target_ptr_type_id(rtid);
+				if (!allow_ret)
+					continue;
+				for (uint32_t rv : kv.second)
+				{
+					if (ptr_expr_has_qual(rv))
+					{
+						add(kv.first, changed);
+						break;
+					}
+				}
+			}
+		}
+		for (uint32_t fid : ctx.target_funcs)
+		{
+			auto &fn = get<SPIRFunction>(fid);
+			for (uint32_t bid : fn.blocks)
+			{
+				auto &blk = get<SPIRBlock>(bid);
+				for (const auto &phi : blk.phi_variables)
+					if (has(phi.local_variable) && is_target_or_holder_id(phi.function_variable))
+						add(phi.function_variable, changed);
+
+				for (const auto &inst : blk.ops)
+				{
+					const uint32_t *ops = stream(inst);
+					Op op = static_cast<Op>(inst.op);
+					switch (op)
+					{
+					case OpAccessChain:
+					case OpInBoundsAccessChain:
+					case OpPtrAccessChain:
+					case OpInBoundsPtrAccessChain:
+					{
+						if (inst.length < 3)
+							break;
+						if (enable_holder_call_and_copymem)
+						{
+							if (is_target_ptr_type_id(ops[0]) && has(ops[2]))
+								add(ops[1], changed);
+							else if (is_target_holder_type_id(ops[0]))
+							{
+								uint32_t stid = 0, smbr = 0;
+								uint32_t w_start = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) ? 4u : 3u;
+								if (resolve_local_struct_member(inst, ops[2], w_start, stid, smbr))
+								{
+									if (mbr_has(stid, smbr))
+										add(ops[1], changed);
+								}
+								else if (has(ops[2]))
+									add(ops[1], changed);
+							}
+						}
+						else
+						{
+							if (is_target_or_holder_id(ops[1]) && has(ops[2]))
+								add(ops[1], changed);
+							if (is_psb_pure_holder_id(ops[1]))
+							{
+								const SPIRType *base_t = resolve_analyzed_id_type(ctx, ops[2]);
+								if (!is_target_device_ptr_or_array_type(base_t, target_sc) ||
+								    (base_t && !is_pointer(*base_t)))
+								{
+									uint32_t stid = 0, smbr = 0;
+									uint32_t w_start = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) ? 4u : 3u;
+									if (resolve_local_struct_member(inst, ops[2], w_start, stid, smbr) &&
+									    mbr_has(stid, smbr))
+										add(ops[1], changed);
+								}
+							}
+						}
+						break;
+					}
+
+					case OpCopyObject:
+					case OpBitcast:
+						if (inst.length >= 3 && is_target_or_holder_type_id(ops[0]) && has(ops[2]))
+							add(ops[1], changed);
+						break;
+
+					case OpSelect:
+						if (inst.length >= 5 &&
+						    (enable_holder_call_and_copymem ? is_target_or_holder_type_id(ops[0])
+						                                    : is_target_ptr_type_id(ops[0])) &&
+						    (has(ops[3]) || has(ops[4])))
+							add(ops[1], changed);
+						break;
+
+					case OpLoad:
+						if (inst.length >= 3 &&
+						    (enable_holder_call_and_copymem
+						         ? (is_target_or_holder_type_id(ops[0]) && ptr_expr_has_qual(ops[2]))
+						         : (is_target_ptr_type_id(ops[0]) &&
+						            ((is_psb_pure_holder_id(ops[2]) && has(ops[2])) ||
+						             (is_psb_const &&
+						              type_implies_psb_const(resolve_analyzed_id_type(ctx, ops[1]), ops[1]))))))
+							add(ops[1], changed);
+						break;
+
+					case OpStore:
+						if (inst.length >= 2 && has(ops[1]))
+							mark_dst_ptr(ops[0], changed);
+						break;
+
+					case OpCopyMemory:
+					case OpCopyMemorySized:
+						if (enable_holder_call_and_copymem && inst.length >= 2 && ptr_expr_has_qual(ops[1]))
+							mark_dst_ptr(ops[0], changed);
+						break;
+
+					case OpCompositeConstruct:
+					{
+						if (inst.length < 3)
+							break;
+						const auto &res_t = get<SPIRType>(ops[0]);
+						if (is_target_ptr_type_id(ops[0]))
+						{
+							for (uint32_t a = 2; a < inst.length; a++)
+							{
+								if (has(ops[a]))
+								{
+									add(ops[1], changed);
+									break;
+								}
+							}
+						}
+						else if (res_t.basetype == SPIRType::Struct)
+						{
+							for (uint32_t a = 2; a < inst.length; a++)
+							{
+								uint32_t mbr = a - 2u;
+								if (mbr < res_t.member_types.size() && has(ops[a]))
+									add_mbr(res_t.self, mbr, changed);
+							}
+						}
+						break;
+					}
+
+					case OpCompositeInsert:
+					{
+						if (inst.length < 4)
+							break;
+						if (is_target_ptr_type_id(ops[0]))
+						{
+							if (has(ops[2]) || has(ops[3]))
+								add(ops[1], changed);
+							if (has(ops[2]) &&
+							    (enable_holder_call_and_copymem ? is_target_or_holder_id(ops[3])
+							                                    : is_target_ptr_type_id(ops[0])))
+							{
+								if (enable_holder_call_and_copymem ||
+								    is_target_device_ptr_or_array_type(resolve_analyzed_id_type(ctx, ops[3]), target_sc))
+									add(ops[3], changed);
+							}
+						}
+						else if (has(ops[2]))
+						{
+							uint32_t cur_tid = ops[0];
+							uint32_t stid = 0, smbr = 0;
+							bool found = false;
+							for (uint32_t k = 4; k < inst.length && cur_tid; k++)
+							{
+								const auto &ct = get<SPIRType>(cur_tid);
+								if (!ct.array.empty())
+									cur_tid = ct.parent_type;
+								else if (ct.basetype == SPIRType::Struct && ops[k] < ct.member_types.size())
+								{
+									stid = ct.self;
+									smbr = ops[k];
+									found = true;
+									cur_tid = ct.member_types[ops[k]];
+								}
+								else
+									break;
+							}
+							if (found)
+								add_mbr(stid, smbr, changed);
+						}
+						break;
+					}
+
+					case OpCompositeExtract:
+					{
+						if (inst.length < 3 ||
+						    !(enable_holder_call_and_copymem ? is_target_or_holder_type_id(ops[0])
+						                                     : is_target_ptr_type_id(ops[0])))
+							break;
+						bool src_direct_arr = enable_holder_call_and_copymem
+						                          ? is_target_or_holder_id(ops[2])
+						                          : is_target_device_ptr_or_array_type(
+						                                resolve_analyzed_id_type(ctx, ops[2]), target_sc);
+						if (src_direct_arr && has(ops[2]))
+						{
+							add(ops[1], changed);
+						}
+						else
+						{
+							uint32_t cur_tid = 0;
+							if (resolve_extract_by_type_id)
+								cur_tid = resolve_analyzed_id_type_id(ctx, ops[2]);
+							else if (const SPIRType *ct_p = resolve_analyzed_id_type(ctx, ops[2]))
+								cur_tid = ct_p->self;
+							for (uint32_t k = 3; k < inst.length && cur_tid; k++)
+							{
+								const auto &ct = get<SPIRType>(cur_tid);
+								if (!ct.array.empty())
+								{
+									cur_tid = ct.parent_type;
+								}
+								else if (ct.basetype == SPIRType::Struct && ops[k] < ct.member_types.size())
+								{
+									uint32_t mtid = ct.member_types[ops[k]];
+									const auto &mt = get<SPIRType>(mtid);
+									if (mbr_has(ct.self, ops[k]) &&
+									    (k + 1 == inst.length || type_is_array_of_pointers(mt)))
+									{
+										add(ops[1], changed);
+										break;
+									}
+									cur_tid = mtid;
+								}
+								else
+									break;
+							}
+						}
+						break;
+					}
+
+					case OpFunctionCall:
+					{
+						if (inst.length < 3)
+							break;
+						auto &callee = get<SPIRFunction>(ops[2]);
+						size_t pi = 0;
+						for (uint32_t a = 3; a < inst.length; a++)
+						{
+							while (pi < callee.arguments.size() && callee.arguments[pi].alias_global_variable)
+								pi++;
+							if (pi >= callee.arguments.size())
+								break;
+							uint32_t pid = callee.arguments[pi].id;
+							if (ptr_expr_has_qual(ops[a]) && is_target_or_holder_id(pid))
+								add(pid, changed);
+							if (enable_holder_call_and_copymem && has(pid) &&
+							    is_target_holder_type_id(callee.arguments[pi].type))
+								mark_dst_ptr(ops[a], changed);
+							if (has(pid) && ops[a] < ir.ids.size() &&
+							    ir.ids[ops[a]].get_type() == TypeConstant &&
+							    (enable_holder_call_and_copymem
+							         ? is_target_or_holder_id(ops[a])
+							         : is_target_device_ptr_or_array_type(resolve_analyzed_id_type(ctx, ops[a]),
+							                                              target_sc)))
+								add(ops[a], changed);
+							pi++;
+						}
+						if (enable_holder_call_and_copymem ? is_target_or_holder_type_id(ops[0])
+						                                   : is_target_ptr_type_id(ops[0]))
+						{
+							bool ret_q = (!is_psb_const || enable_holder_call_and_copymem) &&
+							             derived_ids.count(ops[2]) != 0;
+							if (!ret_q)
+							{
+								auto rvit = ctx.fn_return_values.find(ops[2]);
+								if (rvit != ctx.fn_return_values.end())
+								{
+									for (uint32_t rv : rvit->second)
+									{
+										if (ptr_expr_has_qual(rv))
+										{
+											ret_q = true;
+											break;
+										}
+									}
+								}
+							}
+							if (ret_q)
+							{
+								if (!is_psb_const || enable_holder_call_and_copymem)
+									add(ops[2], changed);
+								add(ops[1], changed);
+							}
+						}
+						break;
+					}
+
+					default:
+						break;
+					}
+				}
+			}
+		}
+	}
+}
+
+void CompilerMSL::analyze_storage_buffer_pointer_qualifiers()
+{
+	volatile_ssbo_ptr_exprs.clear();
+	coherent_ssbo_ptr_exprs.clear();
+	volatile_ssbo_struct_members.clear();
+	coherent_ssbo_struct_members.clear();
+	ssbo_select_branches.clear();
+
+	DevicePointerAnalysisContext ssbo_ctx;
+	build_device_pointer_analysis_context(ssbo_ctx, true);
+
+	auto is_ssbo_ptr_type_id = [&](uint32_t type_id) -> bool {
+		if (!type_id || type_id >= ir.ids.size() || ir.ids[type_id].get_type() != TypeType)
+			return false;
+		return is_target_device_ptr_or_array_type(&get<SPIRType>(type_id), StorageClassStorageBuffer);
+	};
+	auto is_ssbo_or_holder_id = [&](uint32_t id) -> bool {
+		const SPIRType *t = resolve_analyzed_id_type(ssbo_ctx, id);
+		return is_target_device_ptr_or_array_type(t, StorageClassStorageBuffer) ||
+		       is_target_device_holder_type(t, StorageClassStorageBuffer);
+	};
+
+	std::unordered_set<uint32_t> src_vol, src_coh;
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t gid, SPIRVariable &var) {
+		if (var.storage != StorageClassStorageBuffer && var.storage != StorageClassUniform)
+		{
+			const auto &vb = get<SPIRType>(var.basetype);
+			if ((vb.storage == StorageClassPrivate ||
+			     (vb.storage == StorageClassFunction && !var.basevariable &&
+			      (!var.parameter || !var.parameter->alias_global_variable))) &&
+			    is_ssbo_or_holder_id(gid))
+			{
+				const Bitset &dflags = get_decoration_bitset(gid);
+				if (decoration_flags_signal_volatile(dflags))
+					volatile_ssbo_ptr_exprs.insert(gid);
+				if (decoration_flags_signal_coherent(dflags))
+					coherent_ssbo_ptr_exprs.insert(gid);
+			}
+			return;
+		}
+		auto &vt = get_variable_data_type(var);
+		if (vt.basetype != SPIRType::Struct)
+			return;
+		if (var.storage == StorageClassUniform && !has_decoration(vt.self, DecorationBufferBlock))
+			return;
+		Bitset flags = get_buffer_block_flags(gid);
+		if (decoration_flags_signal_volatile(flags))
+			src_vol.insert(gid);
+		if (decoration_flags_signal_coherent(flags))
+			src_coh.insert(gid);
+	});
+
+	for (uint32_t fid : ssbo_ctx.target_funcs)
+	{
+		for (uint32_t bid : get<SPIRFunction>(fid).blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				bool has_res = false, has_rt = false;
+				spv::HasResultAndType(op, &has_res, &has_rt);
+				if (has_res && has_rt && inst.length >= 2 && is_ssbo_or_holder_id(ops[1]))
+				{
+					const Bitset &dflags = get_decoration_bitset(ops[1]);
+					if (decoration_flags_signal_volatile(dflags))
+						volatile_ssbo_ptr_exprs.insert(ops[1]);
+					if (decoration_flags_signal_coherent(dflags))
+						coherent_ssbo_ptr_exprs.insert(ops[1]);
+				}
+				if ((op == OpAccessChain || op == OpInBoundsAccessChain ||
+				     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+				    inst.length >= 3 && is_ssbo_ptr_type_id(ops[0]))
+				{
+					const SPIRType *base_ptr_t = resolve_analyzed_id_type(ssbo_ctx, ops[2]);
+					if (base_ptr_t && base_ptr_t->pointer && base_ptr_t->storage == StorageClassStorageBuffer)
+					{
+						if (access_chain_psb_member_has_qualifiers(inst, base_ptr_t, true, false))
+							volatile_ssbo_ptr_exprs.insert(ops[1]);
+						if (access_chain_psb_member_has_qualifiers(inst, base_ptr_t, false, true))
+							coherent_ssbo_ptr_exprs.insert(ops[1]);
+					}
+				}
+				if (op == OpSelect && inst.length >= 5 && is_ssbo_ptr_type_id(ops[0]))
+					ssbo_select_branches[ops[1]] = { ops[3], ops[4] };
+			}
+		}
+	}
+
+	propagate_device_pointer_qualifier(ssbo_ctx, StorageClassStorageBuffer, DevicePointerQualifier::Volatile,
+	                                   src_vol, volatile_ssbo_ptr_exprs, volatile_ssbo_struct_members,
+	                                   nullptr, nullptr, /*enable_holder_call_and_copymem=*/true,
+	                                   /*resolve_extract_by_type_id=*/true);
+	propagate_device_pointer_qualifier(ssbo_ctx, StorageClassStorageBuffer, DevicePointerQualifier::Coherent,
+	                                   src_coh, coherent_ssbo_ptr_exprs, coherent_ssbo_struct_members,
+	                                   nullptr, nullptr, /*enable_holder_call_and_copymem=*/true,
+	                                   /*resolve_extract_by_type_id=*/true);
 }
 
 void CompilerMSL::analyze_physical_storage_buffer_immutability()
@@ -10569,6 +11643,2395 @@ bool CompilerMSL::access_chain_base_requires_const_device(uint32_t base, Storage
 	return false;
 }
 
+static uint32_t clamp_pow2_align(uint64_t val)
+{
+	if (val == 0)
+		return 64u;
+	uint64_t low = val & (~val + 1ull);
+	return uint32_t(std::min<uint64_t>(low, 64ull));
+}
+
+static void parse_spirv_memory_access(const uint32_t *ops, uint32_t length, uint32_t &word_idx,
+                                      uint32_t &out_mask, uint32_t &out_align)
+{
+	out_mask = ops[word_idx++];
+	out_align = 0;
+	if ((out_mask & MemoryAccessAlignedMask) != 0 && word_idx < length)
+		out_align = ops[word_idx++];
+	if ((out_mask & MemoryAccessMakePointerAvailableMask) != 0 && word_idx < length)
+		word_idx++;
+	if ((out_mask & MemoryAccessMakePointerVisibleMask) != 0 && word_idx < length)
+		word_idx++;
+	if ((out_mask & MemoryAccessAliasScopeINTELMaskMask) != 0 && word_idx < length)
+		word_idx++;
+	if ((out_mask & MemoryAccessNoAliasINTELMaskMask) != 0 && word_idx < length)
+		word_idx++;
+}
+
+void CompilerMSL::pack_psb_struct_for_max_alignment(SPIRType &type, uint32_t max_align,
+                                                    std::unordered_map<uint32_t, uint32_t> &visited_align)
+{
+	if (max_align >= 16u || type.basetype != SPIRType::Struct)
+		return;
+	auto vit = visited_align.find(type.self);
+	if (vit != visited_align.end() && vit->second <= max_align)
+		return;
+	visited_align[type.self] = max_align;
+
+	uint32_t mbr_cnt = uint32_t(type.member_types.size());
+	for (uint32_t i = 0; i < mbr_cnt; i++)
+	{
+		auto &mbr_type = get<SPIRType>(type.member_types[i]);
+		if (mbr_type.pointer || type_is_array_of_pointers(mbr_type))
+			continue;
+
+		SPIRType *leaf_type = &mbr_type;
+		while (!leaf_type->array.empty() && leaf_type->parent_type)
+			leaf_type = &get<SPIRType>(leaf_type->parent_type);
+
+		if (leaf_type->basetype == SPIRType::Double ||
+		    leaf_type->basetype == SPIRType::Image ||
+		    leaf_type->basetype == SPIRType::SampledImage ||
+		    leaf_type->basetype == SPIRType::Sampler ||
+		    leaf_type->basetype == SPIRType::AtomicCounter ||
+		    leaf_type->basetype == SPIRType::Void ||
+		    leaf_type->basetype == SPIRType::Unknown)
+			continue;
+
+		if (leaf_type->basetype == SPIRType::Struct)
+		{
+			auto mit = psb_struct_max_align.find(leaf_type->self);
+			uint32_t sub_max = (mit != psb_struct_max_align.end()) ? std::min(mit->second, max_align) : max_align;
+			psb_struct_max_align[leaf_type->self] = sub_max;
+			pack_psb_struct_for_max_alignment(*leaf_type, sub_max, visited_align);
+		}
+		else if (!is_scalar(mbr_type))
+		{
+			uint32_t m_align = get_declared_struct_member_alignment_msl(type, i);
+			if (m_align > max_align)
+				set_extended_member_decoration(type.self, i, SPIRVCrossDecorationPhysicalTypePacked);
+		}
+	}
+
+	// Re-check struct alignment after packing vector/matrix/sub-struct members.
+	// If an 8B scalar/pointer sibling (or 4B scalar with max_align < 4) still keeps
+	// alignof(struct) > max_align, declare __attribute__((packed, aligned(max_align))).
+	bool has_unsafe_member = false;
+	for (uint32_t i = 0; i < mbr_cnt; i++)
+	{
+		const auto &mt = get<SPIRType>(type.member_types[i]);
+		if (!mt.pointer &&
+		    (mt.basetype == SPIRType::Double || mt.basetype == SPIRType::Image ||
+		     mt.basetype == SPIRType::SampledImage || mt.basetype == SPIRType::Sampler ||
+		     mt.basetype == SPIRType::AtomicCounter || mt.basetype == SPIRType::Void ||
+		     mt.basetype == SPIRType::Unknown))
+		{
+			has_unsafe_member = true;
+			break;
+		}
+	}
+	if (!has_unsafe_member)
+	{
+		uint32_t s_align = get_declared_type_alignment_msl(type.self, nullptr, false, false);
+		if (s_align > max_align)
+		{
+			set_extended_decoration(type.self, SPIRVCrossDecorationTightlyPackedStruct);
+			suppress_address_of_packed_member = true;
+			if (max_align > 1u)
+			{
+				uint32_t eff_pack_align = max_align;
+				if (has_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment))
+				{
+					eff_pack_align = std::min(
+					    eff_pack_align,
+					    get_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment));
+				}
+				set_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment, eff_pack_align);
+			}
+			else
+			{
+				unset_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment);
+			}
+		}
+	}
+}
+
+void CompilerMSL::analyze_physical_storage_buffer_alignment()
+{
+	psb_struct_max_align.clear();
+
+	bool any_psb_type = false;
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &t) {
+		if (t.pointer && t.storage == StorageClassPhysicalStorageBuffer)
+			any_psb_type = true;
+	});
+	if (!any_psb_type)
+		return;
+
+	std::unordered_map<uint32_t, uint32_t> ssa_type_id;
+	auto resolve_id_type = [&](uint32_t id) -> const SPIRType * {
+		if (!id || id >= ir.ids.size())
+			return nullptr;
+		auto kind = ir.ids[id].get_type();
+		if (kind == TypeVariable || kind == TypeExpression || kind == TypeConstant || kind == TypeConstantOp ||
+		    kind == TypeUndef || kind == TypeAccessChain || kind == TypeCombinedImageSampler)
+			return &expression_type(id);
+		auto it = ssa_type_id.find(id);
+		if (it != ssa_type_id.end() && it->second && it->second < ir.ids.size() &&
+		    ir.ids[it->second].get_type() == TypeType)
+			return &get<SPIRType>(it->second);
+		return nullptr;
+	};
+	auto resolve_id_type_id = [&](uint32_t id) -> uint32_t {
+		if (!id || id >= ir.ids.size())
+			return 0;
+		auto kind = ir.ids[id].get_type();
+		if (kind == TypeVariable)
+			return get<SPIRVariable>(id).basetype;
+		if (kind == TypeExpression || kind == TypeConstant || kind == TypeConstantOp ||
+		    kind == TypeUndef || kind == TypeAccessChain || kind == TypeCombinedImageSampler)
+			return expression_type_id(id);
+		auto it = ssa_type_id.find(id);
+		return (it != ssa_type_id.end()) ? it->second : 0u;
+	};
+	auto is_psb_ptr_id = [&](uint32_t id) -> bool {
+		const SPIRType *t = resolve_id_type(id);
+		return t && t->pointer && t->storage == StorageClassPhysicalStorageBuffer;
+	};
+
+	SmallVector<uint32_t> funcs;
+	std::unordered_set<uint32_t> visited_funcs;
+	auto enqueue_func = [&](uint32_t fid) {
+		if (fid && fid < ir.ids.size() && ir.ids[fid].get_type() == TypeFunction && visited_funcs.insert(fid).second)
+			funcs.push_back(fid);
+	};
+	enqueue_func(ir.default_entry_point);
+	for (uint32_t fid : ir.library_exported_functions)
+		enqueue_func(fid);
+
+	std::unordered_map<uint32_t, const Instruction *> def_inst;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> phi_incoming;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> fn_return_values;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> param_incoming;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> local_psb_rhs;
+
+	struct PsbAccessSite
+	{
+		uint32_t ptr_id;
+		uint32_t align_bytes;
+		bool can_cap;
+		bool is_swizzle_load;
+	};
+	SmallVector<PsbAccessSite> access_sites;
+	std::unordered_set<uint32_t> non_swizzle_used_ids;
+	std::unordered_set<uint32_t> swizzle_used_ids;
+
+	// Pass 1: Collect reachable functions, pointer-typed SSA defs, phi/return/param edges.
+	for (size_t fi = 0; fi < funcs.size(); fi++)
+	{
+		uint32_t fid = funcs[fi];
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+			{
+				phi_incoming[phi.function_variable].push_back(phi.local_variable);
+				non_swizzle_used_ids.insert(phi.local_variable);
+			}
+			if (blk.terminator == SPIRBlock::Return && blk.return_value)
+			{
+				fn_return_values[fid].push_back(blk.return_value);
+				non_swizzle_used_ids.insert(blk.return_value);
+			}
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				if (op == OpFunctionCall && inst.length >= 3)
+					enqueue_func(ops[2]);
+				bool has_res = false, has_rt = false;
+				spv::HasResultAndType(op, &has_res, &has_rt);
+				uint32_t op_start = has_res ? (has_rt ? 2u : 1u) : 0u;
+				if (op == OpVectorShuffle && inst.length >= 4)
+				{
+					swizzle_used_ids.insert(ops[2]);
+					swizzle_used_ids.insert(ops[3]);
+				}
+				else if (op == OpCompositeExtract && inst.length >= 3)
+				{
+					swizzle_used_ids.insert(ops[2]);
+				}
+				else
+				{
+					for (uint32_t k = op_start; k < inst.length; k++)
+						non_swizzle_used_ids.insert(ops[k]);
+				}
+				if (has_res && has_rt && inst.length >= 2)
+				{
+					uint32_t tid = ops[0];
+					if (tid && tid < ir.ids.size() && ir.ids[tid].get_type() == TypeType &&
+					    get<SPIRType>(tid).pointer)
+					{
+						uint32_t res_id = ops[1];
+						def_inst[res_id] = &inst;
+						ssa_type_id[res_id] = tid;
+					}
+				}
+			}
+		}
+	}
+
+	auto resolve_local_backing_var = [&](uint32_t id) -> uint32_t {
+		uint32_t cur = id;
+		for (uint32_t step = 0; step < 32; step++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+			{
+				if (v->storage == StorageClassFunction || v->storage == StorageClassPrivate)
+					return v->self;
+				return 0;
+			}
+			auto dit = def_inst.find(cur);
+			if (dit == def_inst.end())
+				return 0;
+			Op op = static_cast<Op>(dit->second->op);
+			const uint32_t *ops = stream(*dit->second);
+			if ((op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain ||
+			     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+			    dit->second->length >= 3)
+				cur = ops[2];
+			else
+				return 0;
+		}
+		return 0;
+	};
+
+	for (uint32_t gid : global_variables)
+	{
+		const auto &var = get<SPIRVariable>(gid);
+		if (var.storage == StorageClassPrivate && var.initializer &&
+		    ir.ids[var.initializer].get_type() != TypeUndef && is_psb_ptr_id(var.initializer))
+			local_psb_rhs[var.self].push_back(var.initializer);
+	}
+
+	// Pass 2: Collect local PSB pointer stores, function-call args, and PSB access sites.
+	for (uint32_t fid : funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t vid : fn.local_variables)
+		{
+			const auto &var = get<SPIRVariable>(vid);
+			if (var.initializer && ir.ids[var.initializer].get_type() != TypeUndef && is_psb_ptr_id(var.initializer))
+				local_psb_rhs[var.self].push_back(var.initializer);
+		}
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				switch (op)
+				{
+				case OpFunctionCall:
+					if (inst.length >= 3)
+					{
+						const auto &callee = get<SPIRFunction>(ops[2]);
+						size_t pi = 0;
+						for (uint32_t a = 3; a < inst.length; a++)
+						{
+							while (pi < callee.arguments.size() && callee.arguments[pi].alias_global_variable)
+								pi++;
+							if (pi >= callee.arguments.size())
+								break;
+							uint32_t param_id = callee.arguments[pi].id;
+							if (is_psb_ptr_id(ops[a]) && is_psb_ptr_id(param_id))
+								param_incoming[param_id].push_back(ops[a]);
+							pi++;
+						}
+					}
+					break;
+				case OpLoad:
+					if (inst.length > 3 && is_psb_ptr_id(ops[2]))
+					{
+						uint32_t widx = 3, mask = 0, align = 0;
+						parse_spirv_memory_access(ops, inst.length, widx, mask, align);
+						if ((mask & MemoryAccessAlignedMask) != 0 && align > 0)
+						{
+							// Glslang lowers swizzles on a buffer_reference_align=16 vector member
+							// (e.g. pc.buf.pos.xy) as `OpLoad %v4float %ptr Aligned 4` followed only
+							// by OpVectorShuffle/OpCompositeExtract, capping Aligned at scalar width.
+							bool swz = false;
+							if (ops[0] < ir.ids.size() && ir.ids[ops[0]].get_type() == TypeType)
+							{
+								const auto &lt = get<SPIRType>(ops[0]);
+								if (is_vector(lt) && !is_matrix(lt) && lt.width >= 8 && align == lt.width / 8u &&
+								    swizzle_used_ids.count(ops[1]) != 0 && non_swizzle_used_ids.count(ops[1]) == 0)
+									swz = true;
+							}
+							access_sites.push_back({ ops[2], align, true, swz });
+						}
+					}
+					break;
+				case OpStore:
+					if (inst.length >= 2)
+					{
+						if (is_psb_ptr_id(ops[1]))
+						{
+							uint32_t lv = resolve_local_backing_var(ops[0]);
+							if (lv)
+								local_psb_rhs[lv].push_back(ops[1]);
+						}
+						if (inst.length > 2 && is_psb_ptr_id(ops[0]))
+						{
+							uint32_t widx = 2, mask = 0, align = 0;
+							parse_spirv_memory_access(ops, inst.length, widx, mask, align);
+							if ((mask & MemoryAccessAlignedMask) != 0 && align > 0)
+								access_sites.push_back({ ops[0], align, true, false });
+						}
+					}
+					break;
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+				{
+					uint32_t first_ma = (op == OpCopyMemory) ? 2u : 3u;
+					if (inst.length > first_ma)
+					{
+						uint32_t widx = first_ma;
+						uint32_t dst_mask = 0, dst_align = 0;
+						parse_spirv_memory_access(ops, inst.length, widx, dst_mask, dst_align);
+						uint32_t src_mask = dst_mask, src_align = dst_align;
+						if (widx < inst.length)
+							parse_spirv_memory_access(ops, inst.length, widx, src_mask, src_align);
+						if ((dst_mask & MemoryAccessAlignedMask) != 0 && dst_align > 0 && is_psb_ptr_id(ops[0]))
+							access_sites.push_back({ ops[0], dst_align, true, false });
+						if ((src_mask & MemoryAccessAlignedMask) != 0 && src_align > 0 && is_psb_ptr_id(ops[1]))
+							access_sites.push_back({ ops[1], src_align, true, false });
+					}
+					break;
+				}
+				case OpAtomicStore:
+				case OpAtomicFlagClear:
+					if (inst.length >= 1 && is_psb_ptr_id(ops[0]))
+					{
+						const SPIRType *pt = resolve_id_type(ops[0]);
+						if (pt && pt->parent_type)
+						{
+							const auto &et = get<SPIRType>(pt->parent_type);
+							// OpAtomic* carries no SPIR-V Aligned operand and Metal @air.atomic.*
+							// emits no struct-alignment attribute: update proven_align (so atomic-only
+							// structs still pack safely) without capping cap_align on aligned structs.
+							if (et.width >= 8)
+								access_sites.push_back({ ops[0], et.width / 8u, false, false });
+						}
+					}
+					break;
+				case OpAtomicLoad:
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicFAddEXT:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicFMinEXT:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicFMaxEXT:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFlagTestAndSet:
+					if (inst.length >= 3 && is_psb_ptr_id(ops[2]))
+					{
+						const SPIRType *pt = resolve_id_type(ops[2]);
+						if (pt && pt->parent_type)
+						{
+							const auto &et = get<SPIRType>(pt->parent_type);
+							if (et.width >= 8)
+								access_sites.push_back({ ops[2], et.width / 8u, false, false });
+						}
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+	}
+
+	if (access_sites.empty())
+		return;
+
+	std::unordered_set<uint32_t> psb_touched_structs;
+	std::unordered_map<uint32_t, uint32_t> cap_align;
+	std::unordered_map<uint32_t, uint32_t> proven_align;
+	std::unordered_map<uint64_t, uint32_t> root_proven_align;
+	struct SwizzleCapCheck
+	{
+		uint32_t sid;
+		uint64_t root_key;
+		uint32_t access_align;
+	};
+	SmallVector<SwizzleCapCheck> swizzle_cap_checks;
+
+	auto canonical_emitted_struct_id = [&](uint32_t sid) -> uint32_t {
+		const auto &st = get<SPIRType>(sid);
+		if (st.type_alias && !has_extended_decoration(st.type_alias, SPIRVCrossDecorationBufferBlockRepacked))
+			return st.type_alias;
+		return st.self;
+	};
+
+	// Canonicalize a PSB struct pointer's origin (only when loaded from a genuinely immutable
+	// PushConstant or non-BufferBlock UBO slot) so deferred glslang swizzle-load cap checks know
+	// whether THAT SAME immutable root proved >= 16B alignment.
+	auto is_immutable_align_holder_var = [&](const SPIRVariable &v) -> bool {
+		if (v.parameter)
+			return false;
+		if (v.storage == StorageClassPushConstant)
+			return true;
+		if (v.storage == StorageClassUniform)
+		{
+			uint32_t tid = v.basetype;
+			for (uint32_t d = 0; d < 16 && tid; d++)
+			{
+				const auto &t = get<SPIRType>(tid);
+				if (has_decoration(tid, DecorationBufferBlock) || has_decoration(t.self, DecorationBufferBlock))
+					return false;
+				if (!t.parent_type)
+					break;
+				tid = t.parent_type;
+			}
+			return true;
+		}
+		return false;
+	};
+	auto canonicalize_align_root = [&](uint32_t ptr_id) -> uint64_t {
+		auto dit = def_inst.find(ptr_id);
+		if (dit == def_inst.end())
+			return 0ull;
+		const Instruction &inst = *dit->second;
+		const uint32_t *ops = stream(inst);
+		if (static_cast<Op>(inst.op) != OpLoad || inst.length < 3)
+			return 0ull;
+		uint32_t hcur = ops[2];
+		uint64_t h = 14695981039346656037ull;
+		for (uint32_t step = 0; step < 16; step++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(hcur))
+			{
+				if (!is_immutable_align_holder_var(*v))
+					return 0ull;
+				h = (h ^ uint64_t(v->self)) * 1099511628211ull;
+				return h ? h : 1ull;
+			}
+			auto hdit = def_inst.find(hcur);
+			if (hdit == def_inst.end())
+				return 0ull;
+			const Instruction &hinst = *hdit->second;
+			const uint32_t *hops = stream(hinst);
+			Op hop = static_cast<Op>(hinst.op);
+			if (hop == OpCopyObject && hinst.length >= 3)
+			{
+				hcur = hops[2];
+				continue;
+			}
+			if ((hop == OpAccessChain || hop == OpInBoundsAccessChain) && hinst.length >= 3)
+			{
+				for (uint32_t k = 3u; k < hinst.length; k++)
+				{
+					const auto *ck = maybe_get<SPIRConstant>(hops[k]);
+					if (!ck || ck->specialization)
+						return 0ull;
+					h = (h ^ uint64_t(ck->scalar())) * 1099511628211ull;
+				}
+				hcur = hops[2];
+				continue;
+			}
+			return 0ull;
+		}
+		return 0ull;
+	};
+
+	auto record_struct_access = [&](uint32_t raw_sid, uint32_t access_align, uint32_t sub_off_align,
+	                                bool can_cap, bool is_swizzle_load, uint64_t root_key) {
+		uint32_t sid = canonical_emitted_struct_id(raw_sid);
+		psb_touched_structs.insert(sid);
+		auto cit = cap_align.find(sid);
+		uint32_t &cap = (cit == cap_align.end()) ? (cap_align[sid] = 64u) : cit->second;
+		if (can_cap && sub_off_align > access_align)
+		{
+			if (is_swizzle_load && root_key != 0ull)
+				swizzle_cap_checks.push_back({ sid, root_key, access_align });
+			else
+				cap = std::min(cap, access_align);
+		}
+		uint32_t p = std::min(access_align, sub_off_align);
+		uint32_t &prov = proven_align[sid];
+		prov = std::max(prov, p);
+		if (root_key != 0ull)
+		{
+			uint64_t rk = (uint64_t(sid) << 32) ^ (root_key & 0xFFFFFFFFull) ^ (root_key >> 32);
+			uint32_t &rprov = root_proven_align[rk];
+			rprov = std::max(rprov, p);
+		}
+	};
+
+	struct WalkState
+	{
+		uint32_t id;
+		uint64_t const_off;
+		uint32_t dyn_align;
+	};
+	struct WalkKey
+	{
+		uint32_t id;
+		uint32_t off_mod64;
+		uint32_t dyn_align;
+		bool operator==(const WalkKey &o) const
+		{
+			return id == o.id && off_mod64 == o.off_mod64 && dyn_align == o.dyn_align;
+		}
+	};
+	struct WalkKeyHash
+	{
+		size_t operator()(const WalkKey &k) const
+		{
+			uint64_t v = (uint64_t(k.id) << 16) ^ (uint64_t(k.off_mod64) << 8) ^ uint64_t(k.dyn_align);
+			return std::hash<uint64_t>()(v);
+		}
+	};
+
+	for (size_t si = 0; si < access_sites.size(); si++)
+	{
+		uint32_t access_align = clamp_pow2_align(access_sites[si].align_bytes);
+		std::unordered_set<WalkKey, WalkKeyHash> visited;
+		SmallVector<WalkState> work;
+		auto push_state = [&](uint32_t id, uint64_t const_off, uint32_t dyn_align) {
+			if (!id || id >= ir.ids.size())
+				return;
+			WalkKey key = { id, uint32_t(const_off & 63ull), dyn_align };
+			if (visited.insert(key).second)
+				work.push_back({ id, const_off, dyn_align });
+		};
+
+		push_state(access_sites[si].ptr_id, 0ull, 64u);
+
+		for (size_t wi = 0; wi < work.size(); wi++)
+		{
+			WalkState st = work[wi];
+			const SPIRType *ptr_t = resolve_id_type(st.id);
+			if (!ptr_t || !ptr_t->pointer || ptr_t->storage != StorageClassPhysicalStorageBuffer)
+				continue;
+
+			if (ptr_t->parent_type)
+			{
+				const auto &pointee = get<SPIRType>(ptr_t->parent_type);
+				if (pointee.basetype == SPIRType::Struct && pointee.array.empty() && !pointee.pointer)
+				{
+					uint32_t sub_off_align = std::min(clamp_pow2_align(st.const_off), st.dyn_align);
+					uint64_t rkey = canonicalize_align_root(st.id);
+					record_struct_access(pointee.self, access_align, sub_off_align,
+					                     access_sites[si].can_cap, access_sites[si].is_swizzle_load, rkey);
+				}
+			}
+
+			auto pit = phi_incoming.find(st.id);
+			if (pit != phi_incoming.end())
+			{
+				for (uint32_t in_id : pit->second)
+					push_state(in_id, st.const_off, st.dyn_align);
+			}
+
+			auto arg_it = param_incoming.find(st.id);
+			if (arg_it != param_incoming.end())
+			{
+				for (uint32_t in_id : arg_it->second)
+					push_state(in_id, st.const_off, st.dyn_align);
+			}
+
+			auto dit = def_inst.find(st.id);
+			if (dit == def_inst.end())
+				continue;
+			const Instruction &inst = *dit->second;
+			const uint32_t *ops = stream(inst);
+			Op op = static_cast<Op>(inst.op);
+
+			switch (op)
+			{
+			case OpCopyObject:
+				if (inst.length >= 3)
+					push_state(ops[2], st.const_off, st.dyn_align);
+				break;
+
+			case OpBitcast:
+				if (inst.length >= 3 && is_psb_ptr_id(ops[2]))
+					push_state(ops[2], st.const_off, st.dyn_align);
+				break;
+
+			case OpSelect:
+				if (inst.length >= 5)
+				{
+					push_state(ops[3], st.const_off, st.dyn_align);
+					push_state(ops[4], st.const_off, st.dyn_align);
+				}
+				break;
+
+			case OpPhi:
+				for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					push_state(ops[k], st.const_off, st.dyn_align);
+				break;
+
+			case OpFunctionCall:
+				if (inst.length >= 3)
+				{
+					auto rvit = fn_return_values.find(ops[2]);
+					if (rvit != fn_return_values.end())
+					{
+						for (uint32_t rv : rvit->second)
+							push_state(rv, st.const_off, st.dyn_align);
+					}
+				}
+				break;
+
+			case OpLoad:
+				if (inst.length >= 3)
+				{
+					uint32_t lv = resolve_local_backing_var(ops[2]);
+					if (lv)
+					{
+						auto lit = local_psb_rhs.find(lv);
+						if (lit != local_psb_rhs.end())
+						{
+							for (uint32_t rhs_id : lit->second)
+								push_state(rhs_id, st.const_off, st.dyn_align);
+						}
+					}
+				}
+				break;
+
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			{
+				if (inst.length < 3)
+					break;
+				uint32_t base_id = ops[2];
+				uint32_t base_ptr_tid = resolve_id_type_id(base_id);
+				if (!base_ptr_tid || base_ptr_tid >= ir.ids.size() || ir.ids[base_ptr_tid].get_type() != TypeType)
+					break;
+				const auto &base_ptr_t = get<SPIRType>(base_ptr_tid);
+				if (!base_ptr_t.pointer || base_ptr_t.storage != StorageClassPhysicalStorageBuffer ||
+				    !base_ptr_t.parent_type)
+					break;
+
+				struct ChainStepInfo
+				{
+					uint64_t delta_const;
+					uint32_t delta_dyn;
+					uint32_t struct_id;
+				};
+				SmallVector<ChainStepInfo> steps;
+
+				uint32_t cur_tid = base_ptr_t.parent_type;
+				uint32_t first_idx = 3u;
+				uint32_t parent_struct_id = 0;
+				uint32_t parent_member_idx = 0;
+				uint32_t next_vec_stride = 0;
+				bool valid_chain = true;
+
+				bool is_ptr_chain = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain);
+				if (is_ptr_chain)
+				{
+					if (inst.length < 4)
+					{
+						valid_chain = false;
+					}
+					else
+					{
+						uint32_t elem_stride = 0;
+						if (has_decoration(base_ptr_tid, DecorationArrayStride))
+							elem_stride = get_decoration(base_ptr_tid, DecorationArrayStride);
+						else
+						{
+							const auto &pt = get<SPIRType>(cur_tid);
+							if (pt.basetype != SPIRType::Double && !pt.pointer && pt.array.empty())
+								elem_stride = get_declared_type_size_msl(cur_tid, nullptr, false, false);
+						}
+						const auto *c0 = maybe_get<SPIRConstant>(ops[3]);
+						if (c0 && !c0->specialization && elem_stride > 0)
+						{
+							const auto &c0_t = get<SPIRType>(c0->constant_type);
+							uint64_t idx_val = (c0_t.basetype == SPIRType::Int || c0_t.basetype == SPIRType::Int64 ||
+							                    c0_t.basetype == SPIRType::Short || c0_t.basetype == SPIRType::SByte)
+							                       ? uint64_t(c0->scalar_i64())
+							                       : c0->scalar_u64();
+							steps.push_back({ idx_val * uint64_t(elem_stride), 64u, 0u });
+						}
+						else
+						{
+							steps.push_back({ 0ull, elem_stride ? clamp_pow2_align(elem_stride) : 1u, 0u });
+						}
+						first_idx = 4u;
+					}
+				}
+
+				for (uint32_t k = first_idx; valid_chain && k < inst.length; k++)
+				{
+					if (!cur_tid || cur_tid >= ir.ids.size() || ir.ids[cur_tid].get_type() != TypeType)
+					{
+						valid_chain = false;
+						break;
+					}
+					const auto &ct = get<SPIRType>(cur_tid);
+					if (is_array(ct))
+					{
+						uint32_t stride = has_decoration(cur_tid, DecorationArrayStride)
+						                      ? get_decoration(cur_tid, DecorationArrayStride)
+						                      : 0u;
+						// SPIR-V frontends cap element Aligned at element stride even for constant
+						// index 0/even (e.g. float arr[4] -> arr[0] emits Aligned 4, not Aligned 16).
+						steps.push_back({ 0ull, stride ? clamp_pow2_align(stride) : 1u, 0u });
+						cur_tid = ct.parent_type;
+					}
+					else if (ct.basetype == SPIRType::Struct)
+					{
+						const auto *ck = maybe_get<SPIRConstant>(ops[k]);
+						if (!ck || ck->specialization)
+						{
+							valid_chain = false;
+							break;
+						}
+						uint32_t m = ck->scalar();
+						if (m >= ct.member_types.size())
+						{
+							valid_chain = false;
+							break;
+						}
+						uint32_t m_off = has_member_decoration(ct.self, m, DecorationOffset)
+						                     ? get_member_decoration(ct.self, m, DecorationOffset)
+						                     : 0u;
+						uint32_t m_dyn = 64u;
+						if (k + 1 == inst.length)
+						{
+							const auto &mt = get<SPIRType>(ct.member_types[m]);
+							if (is_matrix(mt))
+							{
+								// Frontends (e.g. glslang) cap whole-matrix OpLoad/OpStore Aligned at MatrixStride
+								// (e.g. mat2 or RowMajor mat2x3 at a 16B-aligned offset emits Aligned 8).
+								// Fold MatrixStride into m_dyn so an aligned whole-matrix access never clamps cap_align.
+								uint32_t mat_stride = has_member_decoration(ct.self, m, DecorationMatrixStride)
+								                          ? get_member_decoration(ct.self, m, DecorationMatrixStride)
+								                          : 0u;
+								if (!mat_stride)
+								{
+									bool row_major = has_member_decoration(ct.self, m, DecorationRowMajor);
+									uint32_t elem_b = mt.width / 8u;
+									uint32_t span = row_major ? mt.columns : mt.vecsize;
+									mat_stride = elem_b * (span == 3 ? 4u : span);
+								}
+								if (mat_stride)
+									m_dyn = clamp_pow2_align(mat_stride);
+							}
+						}
+						steps.push_back({ uint64_t(m_off), m_dyn, ct.self });
+						parent_struct_id = ct.self;
+						parent_member_idx = m;
+						next_vec_stride = 0;
+						cur_tid = ct.member_types[m];
+					}
+					else if (is_matrix(ct))
+					{
+						bool row_major = parent_struct_id != 0 &&
+						                 has_member_decoration(parent_struct_id, parent_member_idx, DecorationRowMajor);
+						uint32_t mat_stride =
+						    (parent_struct_id != 0 &&
+						     has_member_decoration(parent_struct_id, parent_member_idx, DecorationMatrixStride))
+						        ? get_member_decoration(parent_struct_id, parent_member_idx, DecorationMatrixStride)
+						        : 0u;
+						uint32_t elem_b = ct.width / 8u;
+						uint32_t col_step = 0;
+						if (row_major)
+						{
+							col_step = elem_b;
+							next_vec_stride = mat_stride ? mat_stride : elem_b * (ct.columns == 3 ? 4u : ct.columns);
+						}
+						else
+						{
+							col_step = mat_stride ? mat_stride : elem_b * (ct.vecsize == 3 ? 4u : ct.vecsize);
+							next_vec_stride = 0;
+						}
+						steps.push_back({ 0ull, col_step ? clamp_pow2_align(col_step) : 1u, 0u });
+						cur_tid = ct.parent_type;
+					}
+					else if (is_vector(ct))
+					{
+						uint32_t elem_step = next_vec_stride ? next_vec_stride : (ct.width / 8u);
+						steps.push_back({ 0ull, elem_step ? clamp_pow2_align(elem_step) : 1u, 0u });
+						next_vec_stride = 0;
+						cur_tid = ct.parent_type;
+					}
+					else
+					{
+						valid_chain = false;
+						break;
+					}
+				}
+
+				if (valid_chain)
+				{
+					// Fold each access-chain step's alignment monotonically via min() instead of summing
+					// constant offsets across nested structs (e.g. +20 then +4 -> min(4, 4) = 4, not
+					// lowbit(24) = 8), matching how SPIR-V frontends compute hierarchical Aligned operands.
+					uint32_t suffix_align = std::min(clamp_pow2_align(st.const_off), st.dyn_align);
+					for (size_t idx = steps.size(); idx > 0; idx--)
+					{
+						const ChainStepInfo &si_step = steps[idx - 1];
+						uint32_t step_align = std::min(clamp_pow2_align(si_step.delta_const), si_step.delta_dyn);
+						suffix_align = std::min(suffix_align, step_align);
+						// Record intermediate nested structs (idx > 1); the root struct at idx == 1
+						// is recorded when base_id is popped from the worklist.
+						if (si_step.struct_id != 0 && idx > 1)
+							record_struct_access(si_step.struct_id, access_align, suffix_align,
+							                     access_sites[si].can_cap, access_sites[si].is_swizzle_load, 0ull);
+					}
+					push_state(base_id, 0ull, suffix_align);
+				}
+				break;
+			}
+
+			default:
+				break;
+			}
+		}
+	}
+
+	// Resolve deferred glslang vector-swizzle cap checks: only cap if that same root never proved >= 16B alignment.
+	for (const auto &sc : swizzle_cap_checks)
+	{
+		uint64_t rk = (uint64_t(sc.sid) << 32) ^ (sc.root_key & 0xFFFFFFFFull) ^ (sc.root_key >> 32);
+		auto rit = root_proven_align.find(rk);
+		if (rit == root_proven_align.end() || rit->second < 16u)
+		{
+			auto cit = cap_align.find(sc.sid);
+			uint32_t &cap = (cit == cap_align.end()) ? (cap_align[sc.sid] = 64u) : cit->second;
+			cap = std::min(cap, sc.access_align);
+		}
+	}
+
+	// Deterministic order over touched structs.
+	SmallVector<uint32_t> sorted_structs;
+	for (uint32_t sid : psb_touched_structs)
+		sorted_structs.push_back(sid);
+	std::sort(sorted_structs.begin(), sorted_structs.end());
+
+	std::unordered_map<uint32_t, uint32_t> visited_align;
+	for (uint32_t sid : sorted_structs)
+	{
+		uint32_t cap = cap_align.count(sid) ? cap_align[sid] : 64u;
+		uint32_t prov = proven_align.count(sid) ? proven_align[sid] : 1u;
+		if (prov == 0)
+			prov = 1u;
+		uint32_t eff = std::min(cap, prov);
+		psb_struct_max_align[sid] = eff;
+		if (eff < 16u)
+			pack_psb_struct_for_max_alignment(get<SPIRType>(sid), eff, visited_align);
+	}
+}
+
+void CompilerMSL::mark_struct_may_alias_recursive(uint32_t type_id, std::unordered_set<uint32_t> &visited)
+{
+	if (!type_id || type_id >= ir.ids.size() || ir.ids[type_id].get_type() != TypeType)
+		return;
+	const SPIRType *t = &get<SPIRType>(type_id);
+	while ((t->pointer || !t->array.empty()) && t->parent_type)
+		t = &get<SPIRType>(t->parent_type);
+	if (t->basetype != SPIRType::Struct)
+		return;
+	if (!visited.insert(t->self).second)
+		return;
+
+	set_extended_decoration(t->self, SPIRVCrossDecorationMayAliasStruct);
+	if (t->type_alias)
+		mark_struct_may_alias_recursive(t->type_alias, visited);
+
+	for (uint32_t m = 0; m < uint32_t(t->member_types.size()); m++)
+	{
+		const auto &mt = get<SPIRType>(t->member_types[m]);
+		if (mt.pointer || type_is_array_of_pointers(mt))
+			continue;
+		const SPIRType *leaf = &mt;
+		while (!leaf->array.empty() && leaf->parent_type)
+			leaf = &get<SPIRType>(leaf->parent_type);
+		if (leaf->basetype == SPIRType::Struct)
+			mark_struct_may_alias_recursive(leaf->self, visited);
+	}
+}
+
+void CompilerMSL::analyze_aliased_structs()
+{
+	discrete_aliased_launder_vars.clear();
+	discrete_launder_emitted.clear();
+
+	// Fast early-out: skip reachable-function walks and hash-map construction on modules
+	// with zero PhysicalStorageBuffer pointer types, zero Aliased/AliasedPointer decorations,
+	// and zero overlapping bindings (90%+ of plain VS/FS/MS shaders).
+	bool any_psb_type = false;
+	bool any_aliased_or_overlapping = !overlapping_argbuf_target_vars.empty();
+	ir.for_each_typed_id<SPIRType>([&](uint32_t tid, const SPIRType &t) {
+		if (t.pointer && t.storage == StorageClassPhysicalStorageBuffer)
+			any_psb_type = true;
+		if (!any_aliased_or_overlapping && t.basetype == SPIRType::Struct && !t.pointer && t.array.empty())
+		{
+			if (has_decoration(tid, DecorationAliased) || has_decoration(tid, DecorationAliasedPointer))
+				any_aliased_or_overlapping = true;
+			else
+			{
+				for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+				{
+					if (has_member_decoration(t.self, m, DecorationAliased) ||
+					    has_member_decoration(t.self, m, DecorationAliasedPointer))
+					{
+						any_aliased_or_overlapping = true;
+						break;
+					}
+				}
+			}
+		}
+	});
+	if (!any_psb_type && !any_aliased_or_overlapping)
+	{
+		ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+			if (any_aliased_or_overlapping)
+				return;
+			if (has_decoration(vid, DecorationAliased) || has_decoration(vid, DecorationAliasedPointer) ||
+			    has_extended_decoration(vid, SPIRVCrossDecorationOverlappingBinding) ||
+			    is_aliased_binding_buffer_var(vid))
+			{
+				any_aliased_or_overlapping = true;
+				return;
+			}
+			const auto &dt = get_variable_data_type(var);
+			const SPIRType *elem_t = &dt;
+			while (!elem_t->array.empty() && elem_t->parent_type)
+				elem_t = &get<SPIRType>(elem_t->parent_type);
+			bool is_buf_var = (var.storage == StorageClassStorageBuffer) ||
+			                  (var.storage == StorageClassUniform && elem_t->basetype == SPIRType::Struct &&
+			                   (has_decoration(elem_t->self, DecorationBufferBlock) ||
+			                    has_decoration(elem_t->self, DecorationBlock)));
+			if (is_buf_var)
+			{
+				const Bitset bflags = ir.get_buffer_block_flags(var);
+				if (bflags.get(DecorationAliased) || bflags.get(DecorationAliasedPointer))
+					any_aliased_or_overlapping = true;
+			}
+		});
+		if (!any_aliased_or_overlapping)
+			return;
+	}
+
+	std::unordered_set<uint32_t> marked_structs;
+	auto mark_type_struct = [&](uint32_t tid) {
+		mark_struct_may_alias_recursive(tid, marked_structs);
+	};
+
+	auto unwrap_to_canonical_struct = [&](uint32_t tid) -> uint32_t {
+		if (!tid || tid >= ir.ids.size() || ir.ids[tid].get_type() != TypeType)
+			return 0;
+		const SPIRType *t = &get<SPIRType>(tid);
+		while ((t->pointer || !t->array.empty()) && t->parent_type)
+			t = &get<SPIRType>(t->parent_type);
+		if (t->basetype != SPIRType::Struct)
+			return 0;
+		if (t->type_alias && !has_extended_decoration(t->type_alias, SPIRVCrossDecorationBufferBlockRepacked))
+			return t->type_alias;
+		return t->self;
+	};
+
+	// Reachable functions + SSA maps for Conditions (A), (B), (C).
+	std::unordered_map<uint32_t, uint32_t> ssa_type_id;
+	std::unordered_map<uint32_t, const Instruction *> def_inst;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> phi_incoming;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> fn_return_values;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> param_incoming;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> local_psb_rhs;
+
+	auto resolve_id_type_id = [&](uint32_t id) -> uint32_t {
+		if (!id || id >= ir.ids.size())
+			return 0;
+		auto kind = ir.ids[id].get_type();
+		if (kind == TypeVariable)
+			return get<SPIRVariable>(id).basetype;
+		if (kind == TypeExpression || kind == TypeConstant || kind == TypeConstantOp ||
+		    kind == TypeUndef || kind == TypeAccessChain || kind == TypeCombinedImageSampler)
+			return expression_type_id(id);
+		auto it = ssa_type_id.find(id);
+		return (it != ssa_type_id.end()) ? it->second : 0u;
+	};
+	auto resolve_id_type = [&](uint32_t id) -> const SPIRType * {
+		uint32_t tid = resolve_id_type_id(id);
+		if (tid && tid < ir.ids.size() && ir.ids[tid].get_type() == TypeType)
+			return &get<SPIRType>(tid);
+		return nullptr;
+	};
+	auto is_psb_ptr_id = [&](uint32_t id) -> bool {
+		const SPIRType *t = resolve_id_type(id);
+		return t && t->pointer && t->storage == StorageClassPhysicalStorageBuffer;
+	};
+	auto is_ssbo_ptr_id = [&](uint32_t id) -> bool {
+		const SPIRType *t = resolve_id_type(id);
+		return t && t->pointer &&
+		       (t->storage == StorageClassStorageBuffer || t->storage == StorageClassUniform);
+	};
+	auto is_buf_or_psb_ptr_id = [&](uint32_t id) -> bool {
+		return is_psb_ptr_id(id) || is_ssbo_ptr_id(id);
+	};
+
+	SmallVector<uint32_t> funcs;
+	std::unordered_set<uint32_t> visited_funcs;
+	auto enqueue_func = [&](uint32_t fid) {
+		if (fid && fid < ir.ids.size() && ir.ids[fid].get_type() == TypeFunction && visited_funcs.insert(fid).second)
+			funcs.push_back(fid);
+	};
+	enqueue_func(ir.default_entry_point);
+	for (uint32_t fid : ir.library_exported_functions)
+		enqueue_func(fid);
+
+	for (size_t fi = 0; fi < funcs.size(); fi++)
+	{
+		uint32_t fid = funcs[fi];
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+				phi_incoming[phi.function_variable].push_back(phi.local_variable);
+			if (blk.terminator == SPIRBlock::Return && blk.return_value)
+				fn_return_values[fid].push_back(blk.return_value);
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				if (op == OpFunctionCall && inst.length >= 3)
+					enqueue_func(ops[2]);
+				bool has_res = false, has_rt = false;
+				spv::HasResultAndType(op, &has_res, &has_rt);
+				if (has_res && has_rt && inst.length >= 2)
+				{
+					uint32_t tid = ops[0];
+					if (tid && tid < ir.ids.size() && ir.ids[tid].get_type() == TypeType &&
+					    get<SPIRType>(tid).pointer)
+					{
+						uint32_t res_id = ops[1];
+						def_inst[res_id] = &inst;
+						ssa_type_id[res_id] = tid;
+					}
+				}
+			}
+		}
+	}
+
+	auto resolve_local_backing_var = [&](uint32_t id) -> uint32_t {
+		uint32_t cur = id;
+		for (uint32_t step = 0; step < 32; step++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+			{
+				if (v->storage == StorageClassFunction || v->storage == StorageClassPrivate)
+					return v->self;
+				return 0;
+			}
+			auto dit = def_inst.find(cur);
+			if (dit == def_inst.end())
+				return 0;
+			Op op = static_cast<Op>(dit->second->op);
+			const uint32_t *ops = stream(*dit->second);
+			if ((op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain ||
+			     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+			    dit->second->length >= 3)
+				cur = ops[2];
+			else
+				return 0;
+		}
+		return 0;
+	};
+
+	for (uint32_t gid : global_variables)
+	{
+		const auto &var = get<SPIRVariable>(gid);
+		if (var.storage == StorageClassPrivate && var.initializer &&
+		    ir.ids[var.initializer].get_type() != TypeUndef && is_psb_ptr_id(var.initializer))
+			local_psb_rhs[var.self].push_back(var.initializer);
+	}
+
+	for (uint32_t fid : funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fid);
+		for (uint32_t vid : fn.local_variables)
+		{
+			const auto &var = get<SPIRVariable>(vid);
+			if (var.initializer && ir.ids[var.initializer].get_type() != TypeUndef && is_psb_ptr_id(var.initializer))
+				local_psb_rhs[var.self].push_back(var.initializer);
+		}
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &inst : blk.ops)
+			{
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				if (op == OpFunctionCall && inst.length >= 3)
+				{
+					const auto &callee = get<SPIRFunction>(ops[2]);
+					size_t pi = 0;
+					for (uint32_t a = 3; a < inst.length; a++)
+					{
+						while (pi < callee.arguments.size() && callee.arguments[pi].alias_global_variable)
+							pi++;
+						if (pi >= callee.arguments.size())
+							break;
+						uint32_t param_id = callee.arguments[pi].id;
+						if (is_buf_or_psb_ptr_id(ops[a]) && is_buf_or_psb_ptr_id(param_id))
+							param_incoming[param_id].push_back(ops[a]);
+						pi++;
+					}
+				}
+				else if (op == OpStore && inst.length >= 2 && is_psb_ptr_id(ops[1]))
+				{
+					uint32_t lv = resolve_local_backing_var(ops[0]);
+					if (lv)
+						local_psb_rhs[lv].push_back(ops[1]);
+				}
+			}
+		}
+	}
+
+	// Condition (A): Explicit Aliased or same-binding / overlapping-binding structs,
+	// plus discrete Aliased [[buffer(N)]] candidate collection for spvLaunderPtr.
+	// Note: glslang emits DecorationAliasedPointer on every non-restrict local buffer_reference
+	// variable even in single-struct BDA shaders; collect AliasedPointer structs separately so
+	// single-struct BDA keeps zero __may_alias__ unless >= 2 distinct struct types (or an Aliased
+	// buffer / raw PSB access) can actually alias.
+	SmallVector<uint32_t> discrete_aliased_candidates;
+	std::unordered_map<uint64_t, uint32_t> discrete_aliased_sb_slots;
+	bool discrete_aliased_has_writable = false;
+	bool has_explicit_aliased_buffer = false;
+	std::unordered_set<uint32_t> aliased_pointer_structs;
+	std::unordered_set<uint32_t> non_restrict_ssbo_vars;
+
+	auto record_aliased_pointer_type = [&](uint32_t tid) {
+		uint32_t csid = unwrap_to_canonical_struct(tid);
+		if (csid)
+			aliased_pointer_structs.insert(csid);
+	};
+
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t vid, const SPIRVariable &var) {
+		const auto &vt = get<SPIRType>(var.basetype);
+		const auto &dt = get_variable_data_type(var);
+		const SPIRType *elem_t = &dt;
+		while (!elem_t->array.empty() && elem_t->parent_type)
+			elem_t = &get<SPIRType>(elem_t->parent_type);
+
+		bool is_buf_var = (var.storage == StorageClassStorageBuffer) ||
+		                  (var.storage == StorageClassUniform && elem_t->basetype == SPIRType::Struct &&
+		                   (has_decoration(elem_t->self, DecorationBufferBlock) ||
+		                    has_decoration(elem_t->self, DecorationBlock)));
+		bool has_var_aliased = has_decoration(vid, DecorationAliased);
+		bool has_var_aliased_ptr = has_decoration(vid, DecorationAliasedPointer);
+		if (is_buf_var)
+		{
+			const Bitset bflags = ir.get_buffer_block_flags(var);
+			if (bflags.get(DecorationAliased))
+				has_var_aliased = true;
+			if (bflags.get(DecorationAliasedPointer))
+				has_var_aliased_ptr = true;
+		}
+		bool is_overlapping = has_extended_decoration(vid, SPIRVCrossDecorationOverlappingBinding) ||
+		                      overlapping_argbuf_target_vars.count(vid) != 0 ||
+		                      is_aliased_binding_buffer_var(vid);
+
+		if (has_var_aliased && is_buf_var)
+			has_explicit_aliased_buffer = true;
+
+		if (has_var_aliased || is_overlapping)
+		{
+			mark_type_struct(var.basetype);
+			if (has_extended_decoration(vid, SPIRVCrossDecorationOverlappingBinding))
+			{
+				uint32_t target_vid = get_extended_decoration(vid, SPIRVCrossDecorationOverlappingBinding);
+				if (const auto *tv = maybe_get<SPIRVariable>(target_vid))
+					mark_type_struct(tv->basetype);
+			}
+		}
+		else if (has_var_aliased_ptr)
+		{
+			record_aliased_pointer_type(var.basetype);
+		}
+
+		// Track discrete Aliased SSBO/BufferBlock entry-point variables for spvLaunderPtr,
+		// and collect non-Restrict SSBO variables for Condition (C) SSBO <-> PSB aliasing.
+		bool is_ssbo_var = (var.storage == StorageClassStorageBuffer) ||
+		                   (var.storage == StorageClassUniform && elem_t->basetype == SPIRType::Struct &&
+		                    has_decoration(elem_t->self, DecorationBufferBlock));
+		if (is_ssbo_var && !var.parameter && !is_hidden_variable(var) &&
+		    (active_interface_variables.empty() || active_interface_variables.count(vid)))
+		{
+			const Bitset bflags = ir.get_buffer_block_flags(var);
+			bool has_var_restrict = has_decoration(vid, DecorationRestrict) ||
+			                        has_decoration(vid, DecorationRestrictPointer) ||
+			                        bflags.get(DecorationRestrict) ||
+			                        bflags.get(DecorationRestrictPointer);
+			if (!has_var_restrict)
+				non_restrict_ssbo_vars.insert(vid);
+
+			if ((has_var_aliased || has_var_aliased_ptr) && !is_var_runtime_size_array(var))
+			{
+				uint32_t desc_set = get_decoration(vid, DecorationDescriptorSet);
+				uint32_t desc_binding = get_decoration(vid, DecorationBinding);
+				if (!descriptor_set_is_argument_buffer(desc_set))
+				{
+					discrete_aliased_candidates.push_back(vid);
+					uint64_t sb_key = (uint64_t(desc_set) << 32) | uint64_t(desc_binding);
+					uint32_t slots = 1u;
+					if (!dt.array.empty())
+					{
+						uint32_t outer = get_resource_array_size(dt, vid);
+						slots = outer ? outer : 1u;
+						for (uint32_t d = 1u; d < uint32_t(dt.array.size()); d++)
+						{
+							uint32_t dim_sz = to_array_size_literal(dt, d);
+							if (dim_sz > 1u)
+								slots *= dim_sz;
+						}
+					}
+					uint32_t &slot_ref = discrete_aliased_sb_slots[sb_key];
+					if (slots > slot_ref)
+						slot_ref = slots;
+					if (!bflags.get(DecorationNonWritable) && !has_decoration(vid, DecorationNonWritable))
+						discrete_aliased_has_writable = true;
+				}
+			}
+		}
+		(void)vt;
+	});
+
+	uint32_t discrete_aliased_total_slots = 0u;
+	for (auto it = discrete_aliased_sb_slots.begin(); it != discrete_aliased_sb_slots.end(); ++it)
+		discrete_aliased_total_slots += it->second;
+
+	if (discrete_aliased_total_slots >= 2u && discrete_aliased_has_writable)
+	{
+		for (uint32_t vid : discrete_aliased_candidates)
+			discrete_aliased_launder_vars.insert(vid);
+	}
+
+	ir.for_each_typed_id<SPIRType>([&](uint32_t tid, const SPIRType &t) {
+		if (t.basetype != SPIRType::Struct || t.pointer || !t.array.empty())
+			return;
+		if (has_decoration(tid, DecorationAliased))
+			mark_type_struct(tid);
+		else if (has_decoration(tid, DecorationAliasedPointer))
+			record_aliased_pointer_type(tid);
+		for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+		{
+			if (has_member_decoration(t.self, m, DecorationAliased))
+				mark_type_struct(t.member_types[m]);
+			else if (has_member_decoration(t.self, m, DecorationAliasedPointer))
+				record_aliased_pointer_type(t.member_types[m]);
+		}
+	});
+
+	// Helper: prove whether a PSB pointer ID is Restrict / RestrictPointer.
+	std::function<bool(uint32_t, std::unordered_set<uint32_t> &)> is_psb_ptr_restrict =
+	    [&](uint32_t id, std::unordered_set<uint32_t> &visiting) -> bool {
+		if (!id || id >= ir.ids.size())
+			return false;
+		if (has_decoration(id, DecorationAliased) || has_decoration(id, DecorationAliasedPointer))
+			return false;
+		if (has_decoration(id, DecorationRestrict) || has_decoration(id, DecorationRestrictPointer))
+			return true;
+		if (!visiting.insert(id).second)
+			return false;
+
+		bool res = false;
+		if (const auto *v = maybe_get<SPIRVariable>(id))
+		{
+			if (v->parameter)
+			{
+				auto ait = param_incoming.find(id);
+				if (ait != param_incoming.end() && !ait->second.empty())
+				{
+					res = true;
+					for (uint32_t arg_id : ait->second)
+					{
+						if (!is_psb_ptr_restrict(arg_id, visiting))
+						{
+							res = false;
+							break;
+						}
+					}
+				}
+			}
+			else if (v->storage == StorageClassFunction || v->storage == StorageClassPrivate)
+			{
+				auto lit = local_psb_rhs.find(id);
+				if (lit != local_psb_rhs.end() && !lit->second.empty())
+				{
+					res = true;
+					for (uint32_t rhs_id : lit->second)
+					{
+						if (!is_psb_ptr_restrict(rhs_id, visiting))
+						{
+							res = false;
+							break;
+						}
+					}
+				}
+			}
+			visiting.erase(id);
+			return res;
+		}
+
+		auto pit = phi_incoming.find(id);
+		if (pit != phi_incoming.end() && !pit->second.empty())
+		{
+			res = true;
+			for (uint32_t in_id : pit->second)
+			{
+				if (!is_psb_ptr_restrict(in_id, visiting))
+				{
+					res = false;
+					break;
+				}
+			}
+			visiting.erase(id);
+			return res;
+		}
+
+		auto dit = def_inst.find(id);
+		if (dit == def_inst.end())
+		{
+			visiting.erase(id);
+			return false;
+		}
+		const Instruction &inst = *dit->second;
+		const uint32_t *ops = stream(inst);
+		Op op = static_cast<Op>(inst.op);
+
+		switch (op)
+		{
+		case OpCopyObject:
+			if (inst.length >= 3)
+				res = is_psb_ptr_restrict(ops[2], visiting);
+			break;
+
+		case OpAccessChain:
+		case OpInBoundsAccessChain:
+		case OpPtrAccessChain:
+		case OpInBoundsPtrAccessChain:
+			// An access chain into a struct inherits the base pointer's Restrict/Aliased status.
+			// OpMemberDecorate Restrict/Aliased on a pointer-typed struct member decorates the
+			// pointer VALUE loaded from that member (handled in OpLoad below), not &struct->member.
+			if (inst.length >= 3)
+				res = is_psb_ptr_restrict(ops[2], visiting);
+			break;
+
+		case OpLoad:
+			if (inst.length >= 3)
+			{
+				uint32_t holder = ops[2];
+				uint32_t lv = resolve_local_backing_var(holder);
+				if (lv)
+				{
+					res = is_psb_ptr_restrict(lv, visiting);
+				}
+				else
+				{
+					// Check OpMemberDecorate Restrict / RestrictPointer on the PushConstant/UBO/SSBO/PSB member
+					// from which this PSB pointer was loaded.
+					uint32_t hcur = holder;
+					for (uint32_t step = 0; step < 8; step++)
+					{
+						auto hdit = def_inst.find(hcur);
+						if (hdit == def_inst.end())
+							break;
+						Op hop = static_cast<Op>(hdit->second->op);
+						const uint32_t *hops = stream(*hdit->second);
+						if (hop == OpCopyObject && hdit->second->length >= 3)
+						{
+							hcur = hops[2];
+							continue;
+						}
+						if ((hop == OpAccessChain || hop == OpInBoundsAccessChain ||
+						     hop == OpPtrAccessChain || hop == OpInBoundsPtrAccessChain) &&
+						    hdit->second->length >= 3)
+						{
+							uint32_t btid = resolve_id_type_id(hops[2]);
+							if (btid && btid < ir.ids.size() && ir.ids[btid].get_type() == TypeType)
+							{
+								const auto &bpt = get<SPIRType>(btid);
+								uint32_t cur_tid = bpt.parent_type;
+								uint32_t fi = (hop == OpPtrAccessChain || hop == OpInBoundsPtrAccessChain) ? 4u : 3u;
+								uint32_t last_struct = 0;
+								uint32_t last_mbr = 0;
+								bool has_last_mbr = false;
+								for (uint32_t k = fi; k < hdit->second->length && cur_tid; k++)
+								{
+									const auto &ct = get<SPIRType>(cur_tid);
+									if (is_array(ct))
+										cur_tid = ct.parent_type;
+									else if (ct.basetype == SPIRType::Struct)
+									{
+										const auto *ck = maybe_get<SPIRConstant>(hops[k]);
+										if (!ck || ck->specialization || ck->scalar() >= ct.member_types.size())
+											break;
+										last_struct = ct.self;
+										last_mbr = ck->scalar();
+										has_last_mbr = true;
+										cur_tid = ct.member_types[last_mbr];
+									}
+									else
+										break;
+								}
+								if (has_last_mbr &&
+								    !has_member_decoration(last_struct, last_mbr, DecorationAliased) &&
+								    !has_member_decoration(last_struct, last_mbr, DecorationAliasedPointer) &&
+								    (has_member_decoration(last_struct, last_mbr, DecorationRestrict) ||
+								     has_member_decoration(last_struct, last_mbr, DecorationRestrictPointer)))
+								{
+									res = true;
+								}
+							}
+						}
+						break;
+					}
+				}
+			}
+			break;
+
+		case OpSelect:
+			if (inst.length >= 5)
+				res = is_psb_ptr_restrict(ops[3], visiting) && is_psb_ptr_restrict(ops[4], visiting);
+			break;
+
+		case OpPhi:
+			if (inst.length >= 4)
+			{
+				res = true;
+				for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+				{
+					if (!is_psb_ptr_restrict(ops[k], visiting))
+					{
+						res = false;
+						break;
+					}
+				}
+			}
+			break;
+
+		case OpFunctionCall:
+			if (inst.length >= 3)
+			{
+				auto rvit = fn_return_values.find(ops[2]);
+				if (rvit != fn_return_values.end() && !rvit->second.empty())
+				{
+					res = true;
+					for (uint32_t rv : rvit->second)
+					{
+						if (!is_psb_ptr_restrict(rv, visiting))
+						{
+							res = false;
+							break;
+						}
+					}
+				}
+			}
+			break;
+
+		default:
+			break;
+		}
+
+		visiting.erase(id);
+		return res;
+	};
+
+	auto check_psb_restrict = [&](uint32_t id) -> bool {
+		std::unordered_set<uint32_t> visiting;
+		return is_psb_ptr_restrict(id, visiting);
+	};
+
+	std::unordered_set<uint32_t> non_restrict_psb_structs;
+	std::unordered_set<uint32_t> non_restrict_psb_written_structs;
+	std::unordered_map<uint32_t, std::unordered_set<uint64_t>> non_restrict_psb_struct_members;
+	std::unordered_map<uint32_t, std::unordered_set<uint64_t>> non_restrict_psb_struct_roots;
+	std::unordered_set<uint32_t> non_restrict_psb_dynamic_root;
+	bool has_non_restrict_psb_write = false;
+	bool has_non_restrict_raw_psb_access = false;
+
+	// Canonicalize a PSB pointer loaded from an immutable PushConstant or non-BufferBlock UBO slot
+	// so two loads of the same constant slot (e.g. pc.p.a and pc.p.b) share one root key, whereas
+	// two distinct slots (e.g. pc.p1 and pc.p2) produce distinct root keys, and mutable storage
+	// classes (Workgroup/StorageBuffer/BufferBlock/Function/Private), non-variable bases, or dynamic
+	// indices flag is_dyn = true.
+	auto is_immutable_psb_holder_var = [&](const SPIRVariable &v) -> bool {
+		if (v.parameter)
+			return false;
+		if (v.storage == StorageClassPushConstant)
+			return true;
+		if (v.storage == StorageClassUniform)
+		{
+			uint32_t tid = v.basetype;
+			for (uint32_t d = 0; d < 16 && tid; d++)
+			{
+				const auto &t = get<SPIRType>(tid);
+				if (has_decoration(tid, DecorationBufferBlock) || has_decoration(t.self, DecorationBufferBlock))
+					return false;
+				if (!t.parent_type)
+					break;
+				tid = t.parent_type;
+			}
+			return true;
+		}
+		return false;
+	};
+	auto canonicalize_psb_load_root = [&](uint32_t holder_id, bool &is_dyn) -> uint64_t {
+		uint32_t hcur = holder_id;
+		uint64_t h = 14695981039346656037ull;
+		for (uint32_t step = 0; step < 16; step++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(hcur))
+			{
+				if (!is_immutable_psb_holder_var(*v))
+					is_dyn = true;
+				h = (h ^ uint64_t(v->self)) * 1099511628211ull;
+				return h;
+			}
+			auto hdit = def_inst.find(hcur);
+			if (hdit == def_inst.end())
+				break;
+			const Instruction &hinst = *hdit->second;
+			const uint32_t *hops = stream(hinst);
+			Op hop = static_cast<Op>(hinst.op);
+			if (hop == OpCopyObject && hinst.length >= 3)
+			{
+				hcur = hops[2];
+				continue;
+			}
+			if ((hop == OpAccessChain || hop == OpInBoundsAccessChain ||
+			     hop == OpPtrAccessChain || hop == OpInBoundsPtrAccessChain) &&
+			    hinst.length >= 3)
+			{
+				for (uint32_t k = 3u; k < hinst.length; k++)
+				{
+					const auto *ck = maybe_get<SPIRConstant>(hops[k]);
+					if (!ck || ck->specialization)
+					{
+						is_dyn = true;
+						h = (h ^ 0xFFFFFFFFull) * 1099511628211ull;
+					}
+					else
+					{
+						h = (h ^ uint64_t(ck->scalar())) * 1099511628211ull;
+					}
+				}
+				hcur = hops[2];
+				continue;
+			}
+			break;
+		}
+		is_dyn = true;
+		return (uint64_t(1ull) << 63) | uint64_t(holder_id);
+	};
+
+	auto collect_non_restrict_psb_structs = [&](uint32_t ptr_id, bool is_write) {
+		struct WorkItem
+		{
+			uint32_t id;
+			uint64_t path_hash;
+			bool has_path;
+			bool dyn;
+		};
+		std::unordered_set<uint64_t> visited_states;
+		SmallVector<WorkItem> work;
+		auto push_item = [&](uint32_t nid, uint64_t ph, bool hp, bool dy) {
+			if (!nid)
+				return;
+			uint64_t key = (uint64_t(nid) << 32) ^ (ph & 0x7FFFFFFFull) ^ (dy ? (1ull << 31) : 0ull);
+			if (visited_states.insert(key).second)
+				work.push_back({ nid, ph, hp, dy });
+		};
+		push_item(ptr_id, 14695981039346656037ull, false, false);
+
+		for (size_t wi = 0; wi < work.size(); wi++)
+		{
+			WorkItem item = work[wi];
+			uint32_t cur = item.id;
+			const SPIRType *pt = resolve_id_type(cur);
+			if (!pt || !pt->pointer || pt->storage != StorageClassPhysicalStorageBuffer)
+				continue;
+
+			auto dit = def_inst.find(cur);
+			bool is_access_chain = false;
+			if (dit != def_inst.end())
+			{
+				Op dop = static_cast<Op>(dit->second->op);
+				is_access_chain = (dop == OpAccessChain || dop == OpInBoundsAccessChain ||
+				                   dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain);
+			}
+
+			// Record only root PSB pointer-pointee structs (not intermediate sub-struct access chains),
+			// because mark_struct_may_alias_recursive marks nested member structs when the root is marked.
+			bool found_struct_here = false;
+			uint32_t found_csid = 0;
+			if (!is_access_chain && pt->parent_type)
+			{
+				const auto &pointee = get<SPIRType>(pt->parent_type);
+				if (pointee.basetype == SPIRType::Struct && pointee.array.empty() && !pointee.pointer)
+				{
+					found_csid = unwrap_to_canonical_struct(pointee.self);
+					if (found_csid)
+					{
+						non_restrict_psb_structs.insert(found_csid);
+						if (is_write)
+							non_restrict_psb_written_structs.insert(found_csid);
+						non_restrict_psb_struct_members[found_csid].insert(item.has_path ? item.path_hash : 0ull);
+						if (item.dyn)
+							non_restrict_psb_dynamic_root.insert(found_csid);
+					}
+					found_struct_here = true;
+				}
+			}
+
+			bool stepped = false;
+			auto enqueue = [&](uint32_t nid, uint64_t ph, bool hp, bool dy) {
+				push_item(nid, ph, hp, dy);
+				stepped = true;
+			};
+
+			auto pit = phi_incoming.find(cur);
+			if (pit != phi_incoming.end())
+				for (uint32_t in_id : pit->second)
+					enqueue(in_id, item.path_hash, item.has_path, true);
+
+			auto arg_it = param_incoming.find(cur);
+			if (arg_it != param_incoming.end())
+				for (uint32_t in_id : arg_it->second)
+					enqueue(in_id, item.path_hash, item.has_path, true);
+
+			if (dit != def_inst.end())
+			{
+				const Instruction &inst = *dit->second;
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+				switch (op)
+				{
+				case OpCopyObject:
+					if (inst.length >= 3)
+						enqueue(ops[2], item.path_hash, item.has_path, item.dyn);
+					break;
+				case OpBitcast:
+					if (inst.length >= 3 && is_psb_ptr_id(ops[2]))
+						enqueue(ops[2], item.path_hash, item.has_path, true);
+					break;
+				case OpSelect:
+					if (inst.length >= 5)
+					{
+						enqueue(ops[3], item.path_hash, item.has_path, true);
+						enqueue(ops[4], item.path_hash, item.has_path, true);
+					}
+					break;
+				case OpPhi:
+					for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+						enqueue(ops[k], item.path_hash, item.has_path, true);
+					break;
+				case OpFunctionCall:
+					if (inst.length >= 3)
+					{
+						auto rvit = fn_return_values.find(ops[2]);
+						if (rvit != fn_return_values.end())
+							for (uint32_t rv : rvit->second)
+								enqueue(rv, item.path_hash, item.has_path, true);
+					}
+					break;
+				case OpLoad:
+					if (inst.length >= 3)
+					{
+						uint32_t lv = resolve_local_backing_var(ops[2]);
+						if (lv)
+						{
+							auto lit = local_psb_rhs.find(lv);
+							if (lit != local_psb_rhs.end())
+								for (uint32_t rhs_id : lit->second)
+									enqueue(rhs_id, item.path_hash, item.has_path, item.dyn);
+						}
+					}
+					break;
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+					if (inst.length >= 3)
+					{
+						bool ptr_dyn = item.dyn;
+						uint32_t first_idx = 3u;
+						if (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain)
+						{
+							first_idx = 4u;
+							if (inst.length >= 4)
+							{
+								const auto *ek = maybe_get<SPIRConstant>(ops[3]);
+								if (!ek || ek->specialization || ek->scalar() != 0u)
+									ptr_dyn = true;
+							}
+						}
+						uint64_t ph = 14695981039346656037ull;
+						for (uint32_t k = first_idx; k < inst.length; k++)
+						{
+							const auto *ck = maybe_get<SPIRConstant>(ops[k]);
+							uint32_t v = (ck && !ck->specialization) ? ck->scalar() : 0xFFFFFFFFu;
+							ph = (ph ^ uint64_t(v)) * 1099511628211ull;
+						}
+						if (item.has_path)
+							ph = (ph ^ item.path_hash) * 1099511628211ull;
+						enqueue(ops[2], ph, true, ptr_dyn);
+					}
+					break;
+				default:
+					break;
+				}
+			}
+
+			if (!stepped && found_csid)
+			{
+				if (dit != def_inst.end())
+				{
+					const Instruction &inst = *dit->second;
+					const uint32_t *ops = stream(inst);
+					Op op = static_cast<Op>(inst.op);
+					if (op == OpLoad && inst.length >= 3)
+					{
+						bool ldyn = false;
+						uint64_t rkey = canonicalize_psb_load_root(ops[2], ldyn);
+						non_restrict_psb_struct_roots[found_csid].insert(rkey);
+						if (ldyn)
+							non_restrict_psb_dynamic_root.insert(found_csid);
+					}
+					else
+					{
+						non_restrict_psb_struct_roots[found_csid].insert((uint64_t(1ull) << 62) | uint64_t(cur));
+						if (op == OpConvertUToPtr || op == OpFunctionCall || op == OpPhi || op == OpSelect)
+							non_restrict_psb_dynamic_root.insert(found_csid);
+					}
+				}
+				else
+				{
+					non_restrict_psb_struct_roots[found_csid].insert((uint64_t(1ull) << 62) | uint64_t(cur));
+					if (const auto *v = maybe_get<SPIRVariable>(cur))
+						if (v->parameter)
+							non_restrict_psb_dynamic_root.insert(found_csid);
+				}
+			}
+
+			if (!stepped && !found_struct_here)
+				has_non_restrict_raw_psb_access = true;
+		}
+	};
+
+	// Helper for Condition (B): trace a bitcast source pointer back through access chains/copies/phis/selects
+	// to mark any originating buffer/PSB struct type(s) with SPIRVCrossDecorationMayAliasStruct.
+	auto mark_originating_structs = [&](uint32_t ptr_id) {
+		std::unordered_set<uint32_t> visited_ids;
+		SmallVector<uint32_t> work;
+		work.push_back(ptr_id);
+		visited_ids.insert(ptr_id);
+		for (size_t wi = 0; wi < work.size(); wi++)
+		{
+			uint32_t cur = work[wi];
+			uint32_t tid = resolve_id_type_id(cur);
+			uint32_t csid = unwrap_to_canonical_struct(tid);
+			if (csid)
+				mark_type_struct(csid);
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+			{
+				if (v->storage == StorageClassStorageBuffer || v->storage == StorageClassUniform ||
+				    v->storage == StorageClassPhysicalStorageBuffer)
+					mark_type_struct(v->basetype);
+			}
+			auto enq = [&](uint32_t nid) {
+				if (nid && visited_ids.insert(nid).second)
+					work.push_back(nid);
+			};
+			auto pit = phi_incoming.find(cur);
+			if (pit != phi_incoming.end())
+				for (uint32_t in_id : pit->second)
+					enq(in_id);
+			auto ait = param_incoming.find(cur);
+			if (ait != param_incoming.end())
+				for (uint32_t in_id : ait->second)
+					enq(in_id);
+			auto dit = def_inst.find(cur);
+			if (dit == def_inst.end())
+				continue;
+			const Instruction &inst = *dit->second;
+			const uint32_t *ops = stream(inst);
+			Op op = static_cast<Op>(inst.op);
+			switch (op)
+			{
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			case OpCopyObject:
+				if (inst.length >= 3)
+					enq(ops[2]);
+				break;
+			case OpBitcast:
+				if (inst.length >= 3 && is_buf_or_psb_ptr_id(ops[2]))
+					enq(ops[2]);
+				break;
+			case OpSelect:
+				if (inst.length >= 5)
+				{
+					enq(ops[3]);
+					enq(ops[4]);
+				}
+				break;
+			case OpPhi:
+				for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					enq(ops[k]);
+				break;
+			case OpFunctionCall:
+				if (inst.length >= 3)
+				{
+					auto rvit = fn_return_values.find(ops[2]);
+					if (rvit != fn_return_values.end())
+						for (uint32_t rv : rvit->second)
+							enq(rv);
+				}
+				break;
+			case OpLoad:
+				if (inst.length >= 3)
+				{
+					uint32_t lv = resolve_local_backing_var(ops[2]);
+					if (lv)
+					{
+						auto lit = local_psb_rhs.find(lv);
+						if (lit != local_psb_rhs.end())
+							for (uint32_t rhs_id : lit->second)
+								enq(rhs_id);
+					}
+				}
+				break;
+			default:
+				break;
+			}
+		}
+	};
+
+	// Helper for Condition (C) SSBO <-> PSB aliasing: resolve a StorageBuffer/BufferBlock pointer
+	// back to originating non-Restrict SSBO root SPIRVariable(s).
+	auto collect_ssbo_root_vars = [&](uint32_t ptr_id, SmallVector<uint32_t> &out_vars) {
+		std::unordered_set<uint32_t> visited_ids;
+		SmallVector<uint32_t> work;
+		work.push_back(ptr_id);
+		visited_ids.insert(ptr_id);
+		for (size_t wi = 0; wi < work.size(); wi++)
+		{
+			uint32_t cur = work[wi];
+			if (non_restrict_ssbo_vars.count(cur))
+			{
+				out_vars.push_back(cur);
+				continue;
+			}
+			auto enq = [&](uint32_t nid) {
+				if (nid && visited_ids.insert(nid).second)
+					work.push_back(nid);
+			};
+			auto pit = phi_incoming.find(cur);
+			if (pit != phi_incoming.end())
+				for (uint32_t in_id : pit->second)
+					enq(in_id);
+			auto ait = param_incoming.find(cur);
+			if (ait != param_incoming.end())
+				for (uint32_t in_id : ait->second)
+					enq(in_id);
+			auto dit = def_inst.find(cur);
+			if (dit == def_inst.end())
+				continue;
+			const Instruction &inst = *dit->second;
+			const uint32_t *ops = stream(inst);
+			Op op = static_cast<Op>(inst.op);
+			switch (op)
+			{
+			case OpAccessChain:
+			case OpInBoundsAccessChain:
+			case OpPtrAccessChain:
+			case OpInBoundsPtrAccessChain:
+			case OpCopyObject:
+				if (inst.length >= 3)
+					enq(ops[2]);
+				break;
+			case OpBitcast:
+				if (inst.length >= 3 && is_ssbo_ptr_id(ops[2]))
+					enq(ops[2]);
+				break;
+			case OpSelect:
+				if (inst.length >= 5)
+				{
+					enq(ops[3]);
+					enq(ops[4]);
+				}
+				break;
+			case OpPhi:
+				for (uint32_t k = 2; k + 1 < inst.length; k += 2)
+					enq(ops[k]);
+				break;
+			case OpFunctionCall:
+				if (inst.length >= 3)
+				{
+					auto rvit = fn_return_values.find(ops[2]);
+					if (rvit != fn_return_values.end())
+						for (uint32_t rv : rvit->second)
+							enq(rv);
+				}
+				break;
+			default:
+				break;
+			}
+		}
+	};
+
+	struct SsboWriteSite
+	{
+		uint32_t bid;
+		int op_idx;
+		uint32_t vid;
+	};
+	struct CallSiteInfo
+	{
+		uint32_t caller_fid;
+		uint32_t bid;
+		int op_idx;
+		uint32_t callee_fid;
+	};
+	std::unordered_set<uint32_t> ssbo_vars_read;
+	std::unordered_map<uint32_t, SmallVector<SsboWriteSite>> fn_ssbo_writes;
+	std::unordered_map<uint32_t, SmallVector<CallSiteInfo>> fn_call_sites;
+	std::unordered_map<uint32_t, int> blk_last_nr_psb_idx;
+	std::unordered_set<uint32_t> fn_has_nr_psb;
+
+	// Scan all reachable functions for Condition (A) param/SSA Aliased, Condition (B) pointer OpBitcast,
+	// and Condition (C) multi-type non-Restrict written PSB structs + conflicting non-Restrict SSBO <-> PSB.
+	for (uint32_t fid : funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fid);
+		for (const auto &arg : fn.arguments)
+		{
+			if (has_decoration(arg.id, DecorationAliased))
+				mark_type_struct(arg.type);
+			else if (has_decoration(arg.id, DecorationAliasedPointer))
+				record_aliased_pointer_type(arg.type);
+		}
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			blk_last_nr_psb_idx[bid] = -1;
+			for (size_t op_i = 0; op_i < blk.ops.size(); op_i++)
+			{
+				const auto &inst = blk.ops[op_i];
+				const uint32_t *ops = stream(inst);
+				Op op = static_cast<Op>(inst.op);
+
+				bool has_res = false, has_rt = false;
+				spv::HasResultAndType(op, &has_res, &has_rt);
+				if (has_res && has_rt && inst.length >= 2)
+				{
+					uint32_t res_id = ops[1];
+					if (has_decoration(res_id, DecorationAliased))
+						mark_type_struct(ops[0]);
+					else if (has_decoration(res_id, DecorationAliasedPointer))
+						record_aliased_pointer_type(ops[0]);
+				}
+
+				if (op == OpFunctionCall && inst.length >= 3)
+					fn_call_sites[fid].push_back({ fid, bid, int(op_i), ops[2] });
+
+				if (op == OpBitcast && inst.length >= 3)
+				{
+					const auto &dst_t = get<SPIRType>(ops[0]);
+					const SPIRType *src_t = resolve_id_type(ops[2]);
+					if (dst_t.pointer && src_t && src_t->pointer &&
+					    (dst_t.storage == StorageClassPhysicalStorageBuffer ||
+					     dst_t.storage == StorageClassStorageBuffer ||
+					     dst_t.storage == StorageClassUniform) &&
+					    (src_t->storage == StorageClassPhysicalStorageBuffer ||
+					     src_t->storage == StorageClassStorageBuffer ||
+					     src_t->storage == StorageClassUniform))
+					{
+						uint32_t dst_s = unwrap_to_canonical_struct(ops[0]);
+						uint32_t src_s = unwrap_to_canonical_struct(resolve_id_type_id(ops[2]));
+						if (dst_s != src_s || dst_t.parent_type != src_t->parent_type)
+						{
+							if (dst_s)
+								mark_type_struct(dst_s);
+							if (src_s)
+								mark_type_struct(src_s);
+							mark_originating_structs(ops[2]);
+						}
+					}
+				}
+
+				uint32_t psb_read_ptr = 0;
+				uint32_t psb_write_ptr = 0;
+				uint32_t ssbo_read_ptr = 0;
+				uint32_t ssbo_write_ptr = 0;
+				switch (op)
+				{
+				case OpLoad:
+				case OpCooperativeMatrixLoadKHR:
+				case OpCooperativeVectorLoadNV:
+					if (inst.length >= 3)
+					{
+						if (is_psb_ptr_id(ops[2]))
+							psb_read_ptr = ops[2];
+						else if (is_ssbo_ptr_id(ops[2]))
+							ssbo_read_ptr = ops[2];
+					}
+					break;
+				case OpStore:
+				case OpCooperativeMatrixStoreKHR:
+				case OpCooperativeVectorStoreNV:
+				case OpCooperativeVectorOuterProductAccumulateNV:
+				case OpCooperativeVectorReduceSumAccumulateNV:
+				case OpAtomicStore:
+				case OpAtomicFlagClear:
+					if (inst.length >= 1)
+					{
+						if (is_psb_ptr_id(ops[0]))
+							psb_write_ptr = ops[0];
+						else if (is_ssbo_ptr_id(ops[0]))
+							ssbo_write_ptr = ops[0];
+					}
+					break;
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+					if (inst.length >= 2)
+					{
+						if (is_psb_ptr_id(ops[0]))
+							psb_write_ptr = ops[0];
+						else if (is_ssbo_ptr_id(ops[0]))
+							ssbo_write_ptr = ops[0];
+						if (is_psb_ptr_id(ops[1]))
+							psb_read_ptr = ops[1];
+						else if (is_ssbo_ptr_id(ops[1]))
+							ssbo_read_ptr = ops[1];
+					}
+					break;
+				case OpAtomicLoad:
+					if (inst.length >= 3)
+					{
+						if (is_psb_ptr_id(ops[2]))
+							psb_read_ptr = ops[2];
+						else if (is_ssbo_ptr_id(ops[2]))
+							ssbo_read_ptr = ops[2];
+					}
+					break;
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicFAddEXT:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicFMinEXT:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicFMaxEXT:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFlagTestAndSet:
+					if (inst.length >= 3)
+					{
+						if (is_psb_ptr_id(ops[2]))
+							psb_write_ptr = ops[2];
+						else if (is_ssbo_ptr_id(ops[2]))
+						{
+							ssbo_read_ptr = ops[2];
+							ssbo_write_ptr = ops[2];
+						}
+					}
+					break;
+				case OpExtInst:
+					if (inst.length >= 6)
+					{
+						const auto *ext = maybe_get<SPIRExtension>(ops[2]);
+						if (ext && ext->ext == SPIRExtension::GLSL &&
+						    (ops[3] == GLSLstd450Modf || ops[3] == GLSLstd450Frexp))
+						{
+							if (is_psb_ptr_id(ops[5]))
+								psb_write_ptr = ops[5];
+							else if (is_ssbo_ptr_id(ops[5]))
+								ssbo_write_ptr = ops[5];
+						}
+					}
+					break;
+				default:
+					break;
+				}
+
+				bool nr_psb_here = false;
+				if (psb_read_ptr && !check_psb_restrict(psb_read_ptr))
+				{
+					collect_non_restrict_psb_structs(psb_read_ptr, false);
+					nr_psb_here = true;
+				}
+				if (psb_write_ptr && !check_psb_restrict(psb_write_ptr))
+				{
+					has_non_restrict_psb_write = true;
+					collect_non_restrict_psb_structs(psb_write_ptr, true);
+					nr_psb_here = true;
+				}
+				if (nr_psb_here)
+				{
+					blk_last_nr_psb_idx[bid] = int(op_i);
+					fn_has_nr_psb.insert(fid);
+				}
+
+				if (ssbo_read_ptr && !non_restrict_ssbo_vars.empty())
+				{
+					SmallVector<uint32_t> rvars;
+					collect_ssbo_root_vars(ssbo_read_ptr, rvars);
+					for (uint32_t rv : rvars)
+						ssbo_vars_read.insert(rv);
+				}
+				if (ssbo_write_ptr && !non_restrict_ssbo_vars.empty())
+				{
+					SmallVector<uint32_t> wvars;
+					collect_ssbo_root_vars(ssbo_write_ptr, wvars);
+					for (uint32_t wv : wvars)
+						fn_ssbo_writes[fid].push_back({ bid, int(op_i), wv });
+				}
+			}
+		}
+	}
+
+	if (aliased_pointer_structs.size() >= 2 ||
+	    (has_explicit_aliased_buffer && !aliased_pointer_structs.empty()))
+	{
+		SmallVector<uint32_t> sorted_ap;
+		for (uint32_t sid : aliased_pointer_structs)
+			sorted_ap.push_back(sid);
+		std::sort(sorted_ap.begin(), sorted_ap.end());
+		for (uint32_t sid : sorted_ap)
+			mark_type_struct(sid);
+	}
+
+	if (has_non_restrict_psb_write &&
+	    (non_restrict_psb_structs.size() >= 2 ||
+	     (non_restrict_psb_structs.size() >= 1 && has_non_restrict_raw_psb_access)))
+	{
+		SmallVector<uint32_t> sorted_psb;
+		for (uint32_t sid : non_restrict_psb_structs)
+			sorted_psb.push_back(sid);
+		std::sort(sorted_psb.begin(), sorted_psb.end());
+		for (uint32_t sid : sorted_psb)
+			mark_type_struct(sid);
+	}
+	else if (non_restrict_psb_structs.size() == 1 && !non_restrict_psb_written_structs.empty())
+	{
+		// Single-struct overlapping PhysicalStorageBuffer fields: in Clang/LLVM struct-path TBAA,
+		// two distinct fields of the same struct (e.g. p1->b write vs p2->a read where p2 == p1 + 4)
+		// are strictly NoAlias unless the struct carries __may_alias__. Mark when a multi-field
+		// struct is written via non-Restrict PSB, accessed across >= 2 distinct member paths, and
+		// reached from >= 2 distinct pointer roots or a dynamic/computed pointer (OpConvertUToPtr,
+		// non-zero OpPtrAccessChain, OpPhi, OpSelect, param, or dynamic load).
+		std::function<bool(uint32_t, std::unordered_set<uint32_t> &)> struct_has_distinct_tbaa_fields =
+		    [&](uint32_t tid, std::unordered_set<uint32_t> &vis) -> bool {
+			if (!tid || tid >= ir.ids.size() || ir.ids[tid].get_type() != TypeType || !vis.insert(tid).second)
+				return false;
+			const auto &t = get<SPIRType>(tid);
+			if (t.basetype != SPIRType::Struct)
+				return false;
+			if (t.member_types.size() >= 2)
+				return true;
+			for (uint32_t mtid : t.member_types)
+			{
+				const SPIRType *mt = &get<SPIRType>(mtid);
+				while (!mt->array.empty() && mt->parent_type)
+					mt = &get<SPIRType>(mt->parent_type);
+				if (mt->basetype == SPIRType::Struct && struct_has_distinct_tbaa_fields(mt->self, vis))
+					return true;
+			}
+			return false;
+		};
+		uint32_t sid = *non_restrict_psb_structs.begin();
+		std::unordered_set<uint32_t> vis_tbaa;
+		if (non_restrict_psb_written_structs.count(sid) &&
+		    struct_has_distinct_tbaa_fields(sid, vis_tbaa) &&
+		    non_restrict_psb_struct_members[sid].size() >= 2 &&
+		    (non_restrict_psb_struct_roots[sid].size() >= 2 || non_restrict_psb_dynamic_root.count(sid)))
+		{
+			mark_type_struct(sid);
+		}
+	}
+
+	// Condition (C) SSBO <-> PSB aliasing: a non-Restrict StorageBuffer variable can legally alias
+	// a non-Restrict PhysicalStorageBuffer pointer to the same VkBuffer. Mark both when an actual
+	// read/write conflict exists (SSBO read + PSB write, OR an SSBO write from which a non-Restrict
+	// PSB access is CFG-reachable), while leaving terminal write-only output SSBOs clean.
+	if (!non_restrict_ssbo_vars.empty() && (!non_restrict_psb_structs.empty() || has_non_restrict_raw_psb_access))
+	{
+		// Propagate fn_has_nr_psb transitively across call graph.
+		bool changed = true;
+		while (changed)
+		{
+			changed = false;
+			for (uint32_t fid : funcs)
+			{
+				if (fn_has_nr_psb.count(fid))
+					continue;
+				auto cit = fn_call_sites.find(fid);
+				if (cit == fn_call_sites.end())
+					continue;
+				for (const CallSiteInfo &cs : cit->second)
+				{
+					if (fn_has_nr_psb.count(cs.callee_fid))
+					{
+						fn_has_nr_psb.insert(fid);
+						changed = true;
+						break;
+					}
+				}
+			}
+		}
+
+		// Fold callee PSB accesses into per-block blk_last_nr_psb_idx.
+		for (uint32_t fid : funcs)
+		{
+			auto cit = fn_call_sites.find(fid);
+			if (cit == fn_call_sites.end())
+				continue;
+			for (const CallSiteInfo &cs : cit->second)
+			{
+				if (fn_has_nr_psb.count(cs.callee_fid) && cs.op_idx > blk_last_nr_psb_idx[cs.bid])
+					blk_last_nr_psb_idx[cs.bid] = cs.op_idx;
+			}
+		}
+
+		// Block-level CFG successor reachability of any non-Restrict PSB access.
+		std::unordered_set<uint32_t> succ_reaches_nr_psb;
+		for (uint32_t fid : funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fid);
+			bool bchanged = true;
+			while (bchanged)
+			{
+				bchanged = false;
+				for (uint32_t bid : fn.blocks)
+				{
+					if (succ_reaches_nr_psb.count(bid))
+						continue;
+					const auto &blk = get<SPIRBlock>(bid);
+					auto check_succ = [&](uint32_t s) {
+						if (!s)
+							return;
+						if ((blk_last_nr_psb_idx.count(s) && blk_last_nr_psb_idx[s] >= 0) ||
+						    succ_reaches_nr_psb.count(s))
+						{
+							if (succ_reaches_nr_psb.insert(bid).second)
+								bchanged = true;
+						}
+					};
+					check_succ(blk.next_block);
+					check_succ(blk.true_block);
+					check_succ(blk.false_block);
+					check_succ(blk.default_block);
+					for (const auto &c32 : blk.cases_32bit)
+						check_succ(c32.block);
+					for (const auto &c64 : blk.cases_64bit)
+						check_succ(c64.block);
+				}
+			}
+		}
+
+		// Propagate whether any caller has a non-Restrict PSB access reachable after calling callee_fid.
+		std::unordered_set<uint32_t> caller_reaches_nr_psb_after_fn;
+		bool cchanged = true;
+		while (cchanged)
+		{
+			cchanged = false;
+			for (uint32_t fid : funcs)
+			{
+				auto cit = fn_call_sites.find(fid);
+				if (cit == fn_call_sites.end())
+					continue;
+				for (const CallSiteInfo &cs : cit->second)
+				{
+					if (caller_reaches_nr_psb_after_fn.count(cs.callee_fid))
+						continue;
+					bool after = (blk_last_nr_psb_idx[cs.bid] > cs.op_idx) ||
+					             succ_reaches_nr_psb.count(cs.bid) != 0 ||
+					             caller_reaches_nr_psb_after_fn.count(fid) != 0;
+					if (after)
+					{
+						caller_reaches_nr_psb_after_fn.insert(cs.callee_fid);
+						cchanged = true;
+					}
+				}
+			}
+		}
+
+		std::unordered_set<uint32_t> ssbo_write_reaches_nr_psb;
+		for (uint32_t fid : funcs)
+		{
+			auto wit = fn_ssbo_writes.find(fid);
+			if (wit == fn_ssbo_writes.end())
+				continue;
+			bool fn_after = caller_reaches_nr_psb_after_fn.count(fid) != 0;
+			for (const SsboWriteSite &ws : wit->second)
+			{
+				if (fn_after || blk_last_nr_psb_idx[ws.bid] > ws.op_idx || succ_reaches_nr_psb.count(ws.bid) != 0)
+					ssbo_write_reaches_nr_psb.insert(ws.vid);
+			}
+		}
+
+		SmallVector<uint32_t> conflicting_ssbos;
+		for (uint32_t vid : non_restrict_ssbo_vars)
+		{
+			if ((ssbo_vars_read.count(vid) && has_non_restrict_psb_write) || ssbo_write_reaches_nr_psb.count(vid))
+				conflicting_ssbos.push_back(vid);
+		}
+		if (!conflicting_ssbos.empty())
+		{
+			std::sort(conflicting_ssbos.begin(), conflicting_ssbos.end());
+			for (uint32_t vid : conflicting_ssbos)
+			{
+				const auto &var = get<SPIRVariable>(vid);
+				mark_type_struct(var.basetype);
+				if (!is_var_runtime_size_array(var) &&
+				    !descriptor_set_is_argument_buffer(get_decoration(vid, DecorationDescriptorSet)))
+					discrete_aliased_launder_vars.insert(vid);
+			}
+			SmallVector<uint32_t> sorted_psb;
+			for (uint32_t sid : non_restrict_psb_structs)
+				sorted_psb.push_back(sid);
+			std::sort(sorted_psb.begin(), sorted_psb.end());
+			for (uint32_t sid : sorted_psb)
+				mark_type_struct(sid);
+		}
+	}
+}
+
 bool CompilerMSL::prepare_access_chain_for_scalar_access_impl(std::string &expr, const SPIRType &type,
                                                               bool &is_packed, const std::string &addr_space)
 {
@@ -10835,6 +14298,33 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	opcode = get_remapped_spirv_op(opcode);
 
+	struct ScopedCurrentStoreInstruction
+	{
+		const Instruction *&slot;
+		const Instruction *prev;
+		ScopedCurrentStoreInstruction(const Instruction *&s, const Instruction *next) : slot(s), prev(s)
+		{
+			slot = next;
+		}
+		~ScopedCurrentStoreInstruction()
+		{
+			slot = prev;
+		}
+	};
+	ScopedCurrentStoreInstruction scoped_load_inst(current_load_instruction,
+	                                               opcode == OpLoad ? &instruction : nullptr);
+	if (opcode == OpLoad && instruction.length > 3 &&
+	    is_physical_pointer(expression_type(ops[2])) &&
+	    is_array(get<SPIRType>(ops[0])))
+	{
+		uint32_t widx = 3, mask = 0, align = 0;
+		parse_spirv_memory_access(ops, instruction.length, widx, mask, align);
+		if ((mask & MemoryAccessAlignedMask) != 0 && align > 0)
+			psb_load_alignment[ops[1]] = align;
+		if ((mask & MemoryAccessVolatileMask) != 0)
+			psb_volatile_loads.insert(ops[1]);
+	}
+
 	// If we need to do implicit bitcasts, make sure we do it with the correct type.
 	uint32_t integer_width = get_integer_width_for_instruction(instruction);
 	auto int_type = to_signed_basetype(integer_width);
@@ -10853,6 +14343,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	{
 		uint32_t id = ops[1];
 		uint32_t ptr = ops[2];
+		if (try_emit_unaligned_raw_psb_load(instruction))
+		{
+			if (is_ray_tracing_stage())
+				track_rt_mutable_load(id, ptr);
+			break;
+		}
 		if (is_tessellation_shader())
 		{
 			if (!emit_tessellation_io_load(ops[0], id, ptr))
@@ -11961,14 +15457,21 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		if (opcode != OpBitcast || is_pointer(type) || is_pointer(input_type))
 		{
 			string op;
-			auto input_expr = to_unpacked_expression(ops[2]);
-
-			if ((type.vecsize == 1 || is_pointer(type)) && (input_type.vecsize == 1 || is_pointer(input_type)))
-				op = join("reinterpret_cast<", type_to_glsl(type), ">(", input_expr, ")");
-			else if (input_type.vecsize == 2)
-				op = join("reinterpret_cast<", type_to_glsl(type), ">(as_type<ulong>(", input_expr, "))");
+			// A pointer produced by an access chain is emitted as the lvalue it points to.
+			// A chain without indices is emitted as its base pointer, so it is left alone.
+			auto *input_chain = maybe_get<SPIRExpression>(ops[2]);
+			bool take_address = is_pointer(input_type) && input_chain && input_chain->access_chain &&
+			                    input_chain->implied_read_expressions.size() > 1;
+			string input_expr;
+			if (take_address)
+			{
+				bool saved_addr_only = psb_addr_only_escape;
+				psb_addr_only_escape = true;
+				input_expr = to_pointer_expression(ops[2]);
+				psb_addr_only_escape = saved_addr_only;
+			}
 			else
-				op = join("as_type<", type_to_glsl(type), ">(reinterpret_cast<ulong>(", input_expr, "))");
+				input_expr = to_unpacked_expression(ops[2]);
 
 			auto &expr = emit_op(ops[0], ops[1], op, should_forward(ops[2]));
 			if (is_pointer(type))
@@ -12695,18 +16198,65 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				copy_dims.push_back(to_array_size(value_type, di - 1));
 		}
 
-		auto is_volatile_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id) -> bool {
+		auto is_psb_volatile_ptr = [&](uint32_t pid) -> bool {
+			uint32_t pcur = pid;
+			for (uint32_t hop = 0; hop < 8 && pcur && !is_pointer(expression_type(pcur)); hop++)
+			{
+				const auto *pe = maybe_get<SPIRExpression>(pcur);
+				if (!pe || !pe->loaded_from_ptr || pe->loaded_from_ptr == pcur)
+					break;
+				pcur = pe->loaded_from_ptr;
+			}
+			return pcur != 0 && access_chain_base_requires_volatile_device(pcur);
+		};
+		auto is_volatile_array_var = [&](const SPIRVariable *v, uint32_t var_expr_id, bool is_psb_side) -> bool {
 			return has_decoration(var_expr_id, DecorationVolatile) ||
 			       (v && (has_decoration(v->self, DecorationVolatile) ||
-			              buffer_var_has_block_flag(*v, DecorationVolatile)));
+			              buffer_var_has_block_flag(*v, DecorationVolatile))) ||
+			       (is_psb_side && is_psb_volatile_ptr(var_expr_id));
 		};
+		uint32_t rhs_psb_align = 0u;
+		uint32_t lhs_psb_align = 0u;
+		bool rhs_load_vol = (rhs_is_psb && ((lhs_id && psb_volatile_loads.count(lhs_id) != 0) ||
+		                                    psb_volatile_loads.count(rhs_id) != 0));
+		if (current_load_instruction && current_load_instruction->length > 3 &&
+		    (stream(*current_load_instruction)[2] == rhs_id ||
+		     (lhs_id && stream(*current_load_instruction)[1] == lhs_id &&
+		      stream(*current_load_instruction)[2] == rhs_id)))
+		{
+			uint32_t widx = 3u, mask = 0u, align = 0u;
+			parse_spirv_memory_access(stream(*current_load_instruction), current_load_instruction->length,
+			                          widx, mask, align);
+			if ((mask & MemoryAccessVolatileMask) != 0)
+				rhs_load_vol = true;
+			if (rhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
+				rhs_psb_align = align;
+		}
+		else if (rhs_is_psb && !is_pointer(expression_type(rhs_id)))
+		{
+			auto ait = psb_load_alignment.find(rhs_id);
+			if (ait != psb_load_alignment.end())
+				rhs_psb_align = ait->second;
+		}
+		bool lhs_store_vol = false;
+		if (lhs_id != 0 && current_store_instruction && current_store_instruction->length > 2 &&
+		    stream(*current_store_instruction)[0] == lhs_id)
+		{
+			uint32_t widx = 2u, mask = 0u, align = 0u;
+			parse_spirv_memory_access(stream(*current_store_instruction), current_store_instruction->length,
+			                          widx, mask, align);
+			if ((mask & MemoryAccessVolatileMask) != 0)
+				lhs_store_vol = true;
+			if (lhs_is_psb && (mask & MemoryAccessAlignedMask) != 0 && align > 0u)
+				lhs_psb_align = align;
+		}
 		const bool lhs_can_be_vol = (expr == nullptr) && lhs_id != 0 &&
 		                            (is_pointer(expression_type(lhs_id)) || !lhs_is_thread_storage ||
 		                             ir.ids[lhs_id].get_type() == TypeVariable);
 		const bool rhs_can_be_vol = is_pointer(expression_type(rhs_id)) || !rhs_is_thread_storage ||
 		                            ir.ids[rhs_id].get_type() == TypeVariable;
-		const bool lhs_is_vol = lhs_can_be_vol && is_volatile_array_var(orig_lhs_var, lhs_id);
-		const bool rhs_is_vol = rhs_can_be_vol && is_volatile_array_var(orig_rhs_var, rhs_id);
+		const bool lhs_is_vol = lhs_store_vol || (lhs_can_be_vol && is_volatile_array_var(orig_lhs_var, lhs_id, lhs_is_psb));
+		const bool rhs_is_vol = rhs_load_vol || (rhs_can_be_vol && is_volatile_array_var(orig_rhs_var, rhs_id, rhs_is_psb));
 
 		auto *lhs_expr_node = lhs_id ? maybe_get<SPIRExpression>(lhs_id) : nullptr;
 		auto *rhs_expr_node = maybe_get<SPIRExpression>(rhs_id);
@@ -12714,8 +16264,18 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		const bool rhs_row_major = rhs_expr_node && rhs_expr_node->need_transpose;
 
 		SPIRType leaf_t = value_type;
-		leaf_t.array.clear();
-		leaf_t.array_size_literal.clear();
+		if (array_of_ptrs)
+		{
+			const SPIRType *pt = &value_type;
+			while (type_is_array_of_pointers(*pt) && pt->parent_type)
+				pt = &get<SPIRType>(pt->parent_type);
+			leaf_t = *pt;
+		}
+		else
+		{
+			leaf_t.array.clear();
+			leaf_t.array_size_literal.clear();
+		}
 
 		auto peel_phys_array = [&](uint32_t phys_dec_id, SPIRType &out_leaf) -> const SPIRType * {
 			if (!phys_dec_id)
@@ -12731,7 +16291,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 			return &out_leaf;
 		};
 
-		uint32_t rhs_val_type_id = (!array_of_ptrs)
+		uint32_t rhs_val_type_id = (!array_of_ptrs || rhs_phys_id == 0)
 		                               ? (is_pointer(expression_type(rhs_id))
 		                                      ? get_pointee_type_id(expression_type_id(rhs_id))
 		                                      : expression_type_id(rhs_id))
@@ -12746,7 +16306,7 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		                                    rhs_elem_phys_id ? &get<SPIRType>(rhs_elem_phys_id) : &value_type)
 		                              : 0u;
 
-		uint32_t lhs_val_type_id = (!array_of_ptrs && lhs_id != 0 && !lhs_is_array_template)
+		uint32_t lhs_val_type_id = (lhs_id != 0 && !lhs_is_array_template && (!array_of_ptrs || lhs_phys_id == 0))
 		                               ? (is_pointer(expression_type(lhs_id))
 		                                      ? get_pointee_type_id(expression_type_id(lhs_id))
 		                                      : expression_type_id(lhs_id))
@@ -12766,9 +16326,86 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		              lhs_elem_phys_id ? &get<SPIRType>(lhs_elem_phys_id) : &value_type)
 		        : 0u;
 
+		uint32_t leaf_tid = rhs_val_type_id;
+		if (array_of_ptrs)
+		{
+			while (leaf_tid && type_is_array_of_pointers(get<SPIRType>(leaf_tid)))
+				leaf_tid = get<SPIRType>(leaf_tid).parent_type;
+		}
+		else
+		{
+			while (leaf_tid && is_array(get<SPIRType>(leaf_tid)))
+				leaf_tid = get<SPIRType>(leaf_tid).parent_type;
+		}
+		if (!leaf_tid)
+			leaf_tid = leaf_t.self;
+
+		auto psb_array_has_noncanonical_stride = [&](uint32_t arr_tid, bool rm) -> bool {
+			uint32_t cur_tid = arr_tid;
+			while (cur_tid && is_array(get<SPIRType>(cur_tid)))
+			{
+				if (has_decoration(cur_tid, DecorationArrayStride))
+				{
+					uint32_t dec_s = get_decoration(cur_tid, DecorationArrayStride);
+					uint32_t canon_s = get_unpadded_psb_array_stride_msl(cur_tid, false, rm);
+					if (canon_s && dec_s != canon_s)
+						return true;
+				}
+				cur_tid = get<SPIRType>(cur_tid).parent_type;
+			}
+			return false;
+		};
+
+		const bool leaf_supports_psb_byte =
+		    leaf_t.pointer || leaf_t.basetype == SPIRType::Struct || is_matrix(leaf_t) ||
+		    (leaf_t.basetype != SPIRType::Boolean && leaf_t.basetype != SPIRType::Double &&
+		     (leaf_t.vecsize > 1 || leaf_t.width >= 32 || leaf_t.width <= 16));
+		bool rhs_unaligned_psb = false;
+		bool lhs_unaligned_psb = false;
+		bool rhs_noncanon_stride = false;
+		bool lhs_noncanon_stride = false;
+		uint32_t rhs_nat_align = 0u;
+		uint32_t lhs_nat_align = 0u;
+		if ((!array_of_ptrs || (lhs_phys_id == 0 && rhs_phys_id == 0)) && leaf_supports_psb_byte)
+		{
+			rhs_nat_align = leaf_t.pointer ? 8u : get_declared_type_alignment_msl(leaf_tid, nullptr, false, rhs_row_major);
+			lhs_nat_align = leaf_t.pointer ? 8u : get_declared_type_alignment_msl(leaf_tid, nullptr, false, lhs_row_major);
+			rhs_unaligned_psb = rhs_is_psb && !rhs_packed && rhs_elem_phys_id == 0 &&
+			                    rhs_psb_align != 0u && rhs_psb_align < rhs_nat_align;
+			lhs_unaligned_psb = lhs_is_psb && !lhs_packed && lhs_elem_phys_id == 0 &&
+			                    lhs_psb_align != 0u && lhs_psb_align < lhs_nat_align;
+			if (!is_matrix(leaf_t))
+			{
+				rhs_noncanon_stride = rhs_is_psb && !rhs_packed && rhs_elem_phys_id == 0 && rhs_val_type_id != 0 &&
+				                      psb_array_has_noncanonical_stride(rhs_val_type_id, false);
+				lhs_noncanon_stride = lhs_is_psb && !lhs_packed && lhs_elem_phys_id == 0 && lhs_val_type_id != 0 &&
+				                      psb_array_has_noncanonical_stride(lhs_val_type_id, false);
+			}
+			else
+			{
+				rhs_noncanon_stride = rhs_is_psb && !rhs_packed && rhs_elem_phys_id == 0 && rhs_val_type_id != 0 &&
+				                      psb_array_has_noncanonical_stride(rhs_val_type_id, rhs_row_major);
+				lhs_noncanon_stride = lhs_is_psb && !lhs_packed && lhs_elem_phys_id == 0 && lhs_val_type_id != 0 &&
+				                      psb_array_has_noncanonical_stride(lhs_val_type_id, lhs_row_major);
+			}
+		}
+
+		const bool unaligned_requires_byte_ptr =
+		    (leaf_t.vecsize == 3 || is_matrix(leaf_t) || leaf_t.basetype == SPIRType::Struct ||
+		     leaf_t.width == 64 || leaf_t.pointer);
+		const bool rhs_use_byte_ptr =
+		    rhs_is_psb && !rhs_packed && rhs_elem_phys_id == 0 &&
+		    (!array_of_ptrs || (lhs_phys_id == 0 && rhs_phys_id == 0)) &&
+		    (rhs_noncanon_stride || rhs_is_vol || (rhs_unaligned_psb && unaligned_requires_byte_ptr));
+		const bool lhs_use_byte_ptr =
+		    lhs_is_psb && !lhs_packed && lhs_elem_phys_id == 0 &&
+		    (!array_of_ptrs || (lhs_phys_id == 0 && rhs_phys_id == 0)) &&
+		    (lhs_noncanon_stride || lhs_is_vol || (lhs_unaligned_psb && unaligned_requires_byte_ptr));
+
 		const bool needs_elem_layout_loop =
 		    !array_of_ptrs &&
 		    (lhs_pad_stride != 0 || rhs_pad_stride != 0 || lhs_packed || rhs_packed ||
+		     rhs_unaligned_psb || lhs_unaligned_psb || rhs_use_byte_ptr || lhs_use_byte_ptr ||
 		     (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4) ||
 		     (rhs_leaf_phys_ptr && rhs_leaf_phys_ptr->vecsize > 4) ||
 		     (is_matrix(leaf_t) &&
@@ -12779,8 +16416,9 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 		// layer leaves mismatched element types across nested dimensions, and remapped PSB pointer
 		// arrays in UBO/SSBO use ulong/ulong2 elements rather than native pointers, or when either
 		// side is `volatile` (spvArrayCopy* has no volatile overload), or when explicit element layouts
-		// (padded struct stride, packed vectors/matrices, RowMajor/remapped matrices) require per-element
-		// handling. Emit an explicit single-evaluation elementwise loop nest instead of calling spvArrayCopy*.
+		// (padded struct stride, packed vectors/matrices, RowMajor/remapped matrices, or unaligned
+		// PhysicalStorageBuffer arrays) require per-element handling. Emit an explicit single-evaluation
+		// elementwise loop nest instead of calling spvArrayCopy*.
 		if ((lhs_needs_elements != rhs_needs_elements && copy_dims.size() > 1) ||
 		    lhs_phys_id != 0 || rhs_phys_id != 0 || lhs_is_vol || rhs_is_vol || needs_elem_layout_loop)
 		{
@@ -12795,35 +16433,101 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				rhs = to_array_operand_expr(rhs_id);
 
 			begin_scope();
+			const auto *rhs_expr = maybe_get<SPIRExpression>(rhs_id);
+			uint32_t rhs_ptr_id = is_pointer(expression_type(rhs_id)) ? rhs_id : (rhs_expr ? uint32_t(rhs_expr->loaded_from_ptr) : 0u);
+			string dst_aq = lhs_use_byte_ptr ? format_psb_address_space(lhs_id, false, lhs_is_vol) : string();
+			string src_aq = rhs_use_byte_ptr ? format_psb_address_space(rhs_ptr_id ? rhs_ptr_id : rhs_id, true, rhs_is_vol) : string();
+
 			string dst_base;
 			if (expr == nullptr && lhs_id && is_pointer(expression_type(lhs_id)) && should_dereference(lhs_id))
 			{
-				statement("auto spvArrDst = ", to_enclosed_expression(lhs_id), ";");
-				dst_base = (lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+				if (lhs_use_byte_ptr)
+				{
+					statement(dst_aq, " uchar* spvArrDstBytes = reinterpret_cast<", dst_aq, " uchar*>(",
+					          to_enclosed_expression(lhs_id), ");");
+				}
+				else if (lhs_unaligned_psb)
+				{
+					statement("auto spvArrDst = reinterpret_cast<",
+					          format_psb_native_c_array_ptr_type(lhs_id, expression_type(lhs_id), false), ">(",
+					          to_enclosed_expression(lhs_id), ");");
+					dst_base = "(*spvArrDst)";
+				}
+				else
+				{
+					statement("auto spvArrDst = ", to_enclosed_expression(lhs_id), ";");
+					dst_base = (lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+				}
 			}
 			else
 			{
-				statement("auto spvArrDst = ", address_of_expression(lhs), ";");
-				dst_base = (lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+				bool lhs_rewritten = false;
+				if ((lhs_unaligned_psb || lhs_use_byte_ptr) && expr == nullptr && lhs_id)
+					lhs_rewritten = rewrite_psb_unsafe_array_lvalue_to_native_c_array(lhs_id, lhs, false);
+				if (lhs_use_byte_ptr)
+				{
+					statement(dst_aq, " uchar* spvArrDstBytes = reinterpret_cast<", dst_aq, " uchar*>(",
+					          address_of_expression(lhs), ");");
+				}
+				else
+				{
+					statement("auto spvArrDst = ", address_of_expression(lhs), ";");
+					dst_base = (!lhs_rewritten && lhs_is_vol && lhs_needs_elements) ? "((*spvArrDst).elements)" : "(*spvArrDst)";
+				}
 			}
 
 			string src_base;
-			const auto *rhs_expr = maybe_get<SPIRExpression>(rhs_id);
 			const bool rhs_const_ident =
 			    (ir.ids[rhs_id].get_type() == TypeConstant || ir.ids[rhs_id].get_type() == TypeConstantOp) &&
 			    rhs.find('{') == string::npos && rhs.find('(') == string::npos;
 			if (is_pointer(expression_type(rhs_id)) && should_dereference(rhs_id))
 			{
-				statement("auto spvArrSrc = ", to_enclosed_expression(rhs_id), ";");
-				src_base = (rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+				if (rhs_use_byte_ptr)
+				{
+					statement(src_aq, " uchar* spvArrSrcBytes = reinterpret_cast<", src_aq, " uchar*>(",
+					          to_enclosed_expression(rhs_id), ");");
+				}
+				else if (rhs_unaligned_psb)
+				{
+					statement("auto spvArrSrc = reinterpret_cast<",
+					          format_psb_native_c_array_ptr_type(rhs_id, expression_type(rhs_id), true), ">(",
+					          to_enclosed_expression(rhs_id), ");");
+					src_base = "(*spvArrSrc)";
+				}
+				else
+				{
+					statement("auto spvArrSrc = ", to_enclosed_expression(rhs_id), ";");
+					src_base = (rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+				}
 			}
 			else if (ir.ids[rhs_id].get_type() == TypeVariable ||
 			         ir.ids[rhs_id].get_type() == TypeAccessChain ||
 			         (rhs_expr && (rhs_expr->access_chain || rhs_expr->loaded_from_ptr != 0)) ||
 			         rhs_const_ident)
 			{
-				statement("auto spvArrSrc = ", address_of_expression(rhs), ";");
-				src_base = (rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+				if (rhs_use_byte_ptr)
+				{
+					if (rhs_ptr_id && !should_dereference(rhs_ptr_id))
+						rewrite_psb_unsafe_array_lvalue_to_native_c_array(rhs_ptr_id, rhs, true);
+					statement(src_aq, " uchar* spvArrSrcBytes = reinterpret_cast<", src_aq, " uchar*>(",
+					          address_of_expression(rhs), ");");
+				}
+				else if (rhs_unaligned_psb && rhs_ptr_id && is_pointer(expression_type(rhs_ptr_id)) &&
+				         should_dereference(rhs_ptr_id))
+				{
+					statement("auto spvArrSrc = reinterpret_cast<",
+					          format_psb_native_c_array_ptr_type(rhs_ptr_id, expression_type(rhs_ptr_id), true), ">(",
+					          address_of_expression(rhs), ");");
+					src_base = "(*spvArrSrc)";
+				}
+				else
+				{
+					bool rhs_rewritten = false;
+					if (rhs_unaligned_psb && rhs_ptr_id)
+						rhs_rewritten = rewrite_psb_unsafe_array_lvalue_to_native_c_array(rhs_ptr_id, rhs, true);
+					statement("auto spvArrSrc = ", address_of_expression(rhs), ";");
+					src_base = (!rhs_rewritten && rhs_is_vol && rhs_needs_elements) ? "((*spvArrSrc).elements)" : "(*spvArrSrc)";
+				}
 			}
 			else
 			{
@@ -12842,6 +16546,232 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				string iv = join("spvCopyIdx", di);
 				statement("for (uint ", iv, " = 0u; ", iv, " < uint(", copy_dims[di], "); ", iv, "++)");
 				idx_suffix += join("[", iv, "]");
+			}
+
+			bool loop_body_scoped = false;
+			if ((rhs_unaligned_psb && rhs_is_vol) || (lhs_unaligned_psb && lhs_is_vol) ||
+			    rhs_use_byte_ptr || lhs_use_byte_ptr)
+			{
+				begin_scope();
+				loop_body_scoped = true;
+			}
+
+			auto build_psb_byte_off_expr = [&](uint32_t arr_val_tid, bool is_pk, bool rm) -> string {
+				uint32_t cur_tid = arr_val_tid;
+				string sum;
+				for (size_t di = 0; di < copy_dims.size(); di++)
+				{
+					if (!cur_tid || !is_array(get<SPIRType>(cur_tid)))
+						break;
+					uint32_t es = 0u;
+					if (has_decoration(cur_tid, DecorationArrayStride))
+						es = get_decoration(cur_tid, DecorationArrayStride);
+					else
+						es = get_unpadded_psb_array_stride_msl(cur_tid, is_pk, rm);
+					if (!es)
+						es = get_declared_type_array_stride_msl(cur_tid, nullptr, is_pk, rm);
+					string term = join("(spvCopyIdx", di, " * ", es, "u)");
+					sum = sum.empty() ? std::move(term) : join(sum, " + ", term);
+					cur_tid = get<SPIRType>(cur_tid).parent_type;
+				}
+				return sum.empty() ? "0u" : sum;
+			};
+
+			auto fold_array_stride_align = [&](uint32_t arr_val_tid, uint32_t base_align, bool is_pk, bool rm) -> uint32_t {
+				if (!arr_val_tid)
+					return base_align;
+				auto gcd_u32 = [](uint32_t a, uint32_t b) -> uint32_t {
+					if (!a)
+						return b;
+					if (!b)
+						return a;
+					while (b)
+					{
+						uint32_t r = a % b;
+						a = b;
+						b = r;
+					}
+					return a ? a : 1u;
+				};
+				uint32_t eff = base_align;
+				uint32_t cur_tid = arr_val_tid;
+				for (size_t di = 0; di < copy_dims.size(); di++)
+				{
+					if (!cur_tid || !is_array(get<SPIRType>(cur_tid)))
+						break;
+					uint32_t es = 0u;
+					if (has_decoration(cur_tid, DecorationArrayStride))
+						es = get_decoration(cur_tid, DecorationArrayStride);
+					else
+						es = get_unpadded_psb_array_stride_msl(cur_tid, is_pk, rm);
+					if (!es)
+						es = get_declared_type_array_stride_msl(cur_tid, nullptr, is_pk, rm);
+					if (es)
+						eff = gcd_u32(eff, es);
+					cur_tid = get<SPIRType>(cur_tid).parent_type;
+				}
+				return eff ? eff : 4u;
+			};
+
+			auto resolve_psb_matrix_stride = [&](uint32_t ptr_id, uint32_t lt_id) -> uint32_t {
+				if (ptr_id && has_decoration(ptr_id, DecorationMatrixStride))
+					return get_decoration(ptr_id, DecorationMatrixStride);
+				if (lt_id && has_decoration(lt_id, DecorationMatrixStride))
+					return get_decoration(lt_id, DecorationMatrixStride);
+				if (ptr_id)
+				{
+					ensure_psb_provenance_cache();
+					uint32_t cur = ptr_id;
+					for (uint32_t step = 0; step < 32 && cur; step++)
+					{
+						auto dit = psb_def_inst.find(cur);
+						if (dit == psb_def_inst.end())
+							break;
+						const Instruction &inst = *dit->second;
+						const uint32_t *ops = stream(inst);
+						Op op = static_cast<Op>(inst.op);
+						if ((op == OpAccessChain || op == OpInBoundsAccessChain ||
+						     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+						    inst.length >= 3 && ops[2])
+						{
+							const SPIRType *bt = &expression_type(ops[2]);
+							uint32_t w_start = (op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) ? 4u : 3u;
+							if (bt->pointer && bt->parent_type)
+							{
+								uint32_t cur_t = bt->parent_type;
+								for (uint32_t w = w_start; w < inst.length && cur_t; w++)
+								{
+									const SPIRType &ct = get<SPIRType>(cur_t);
+									if (!ct.array.empty())
+									{
+										cur_t = ct.parent_type;
+										continue;
+									}
+									if (ct.basetype == SPIRType::Struct)
+									{
+										const auto *c = maybe_get<SPIRConstant>(ops[w]);
+										if (!c)
+											break;
+										uint32_t mbr = c->scalar();
+										if (mbr >= ct.member_types.size())
+											break;
+										if (has_member_decoration(ct.self, mbr, DecorationMatrixStride))
+											return get_member_decoration(ct.self, mbr, DecorationMatrixStride);
+										cur_t = ct.member_types[mbr];
+									}
+									else
+										break;
+								}
+							}
+							cur = ops[2];
+							continue;
+						}
+						if (op == OpCopyObject && inst.length >= 3)
+						{
+							cur = ops[2];
+							continue;
+						}
+						break;
+					}
+				}
+				return 0u;
+			};
+
+			if ((!array_of_ptrs || (lhs_phys_id == 0 && rhs_phys_id == 0)) &&
+			    (rhs_use_byte_ptr || lhs_use_byte_ptr))
+			{
+				uint32_t rhs_mat_stride =
+				    is_matrix(leaf_t) ? resolve_psb_matrix_stride(rhs_ptr_id ? rhs_ptr_id : rhs_id, leaf_tid) : 0u;
+				uint32_t lhs_mat_stride = is_matrix(leaf_t) ? resolve_psb_matrix_stride(lhs_id, leaf_tid) : 0u;
+				uint32_t rhs_base_align = rhs_psb_align ? rhs_psb_align : (rhs_nat_align ? rhs_nat_align : 4u);
+				uint32_t lhs_base_align = lhs_psb_align ? lhs_psb_align : (lhs_nat_align ? lhs_nat_align : 4u);
+				uint32_t rhs_eff_align = rhs_use_byte_ptr
+				                             ? fold_array_stride_align(rhs_val_type_id, rhs_base_align, rhs_packed, rhs_row_major)
+				                             : rhs_base_align;
+				uint32_t lhs_eff_align = lhs_use_byte_ptr
+				                             ? fold_array_stride_align(lhs_val_type_id, lhs_base_align, lhs_packed, lhs_row_major)
+				                             : lhs_base_align;
+
+				string dst_elem = lhs_use_byte_ptr
+				                      ? join("spvArrDstBytes + ", build_psb_byte_off_expr(lhs_val_type_id, lhs_packed, lhs_row_major))
+				                      : join(dst_base, idx_suffix);
+				string src_elem = rhs_use_byte_ptr
+				                      ? join("spvArrSrcBytes + ", build_psb_byte_off_expr(rhs_val_type_id, rhs_packed, rhs_row_major))
+				                      : join(src_base, idx_suffix);
+
+				if (rhs_use_byte_ptr && lhs_use_byte_ptr)
+				{
+					string tmp_var = "spvArrElemTmp";
+					add_variable(local_variable_names, block_names, tmp_var);
+					statement(type_to_glsl(leaf_t), " ", tmp_var, ";");
+					emit_psb_unaligned_byte_load(tmp_var, src_elem, 0u, leaf_t, leaf_tid, rhs_leaf_phys_ptr,
+					                             rhs_packed, rhs_row_major, rhs_is_vol, src_aq.c_str(), rhs_mat_stride,
+					                             rhs_eff_align, true, false, 0u);
+					emit_psb_unaligned_byte_store(dst_elem, 0u, tmp_var, leaf_t, leaf_tid, lhs_leaf_phys_ptr,
+					                              lhs_packed, lhs_row_major, lhs_is_vol, dst_aq.c_str(), lhs_mat_stride,
+					                              lhs_eff_align, true, false, 0u);
+				}
+				else if (rhs_use_byte_ptr)
+				{
+					if (lhs_id != 0 && !lhs_is_thread_storage &&
+					    (lhs_is_vol || lhs_packed || lhs_elem_phys_id != 0 || lhs_pad_stride != 0 ||
+					     (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4)))
+					{
+						string tmp_var = "spvArrElemTmp";
+						add_variable(local_variable_names, block_names, tmp_var);
+						statement(type_to_glsl(leaf_t), " ", tmp_var, ";");
+						emit_psb_unaligned_byte_load(tmp_var, src_elem, 0u, leaf_t, leaf_tid, rhs_leaf_phys_ptr,
+						                             rhs_packed, rhs_row_major, rhs_is_vol, src_aq.c_str(),
+						                             rhs_mat_stride, rhs_eff_align, true, false, 0u);
+						if (lhs_pad_stride != 0)
+							dst_elem = join("(", dst_elem, ").data");
+						if (lhs_is_vol || (lhs_packed && leaf_t.vecsize > 1) || lhs_elem_phys_id != 0 ||
+						    (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4))
+						{
+							const char *lhs_aq =
+							    (lhs_storage == StorageClassWorkgroup)
+							        ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
+							        : (lhs_is_vol ? "volatile device" : "device");
+							emit_volatile_store_statements(dst_elem, tmp_var, leaf_t, lhs_leaf_phys_ptr,
+							                               lhs_packed, lhs_row_major, lhs_aq,
+							                               !lhs_needs_elements, true, 0u, 0u, false);
+						}
+						else
+							statement(dst_elem, " = ", tmp_var, ";");
+					}
+					else
+					{
+						if (lhs_pad_stride != 0)
+							dst_elem = join("(", dst_elem, ").data");
+						emit_psb_unaligned_byte_load(dst_elem, src_elem, 0u, leaf_t, leaf_tid, rhs_leaf_phys_ptr,
+						                             rhs_packed, rhs_row_major, rhs_is_vol, src_aq.c_str(),
+						                             rhs_mat_stride, rhs_eff_align, !lhs_needs_elements, false, 0u);
+					}
+				}
+				else
+				{
+					if (rhs_pad_stride != 0)
+						src_elem = join("(", src_elem, ").data");
+					if (rhs_is_vol || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major)
+					{
+						const char *raq = resolve_volatile_addr_qual(rhs_id, leaf_t, rhs_is_vol);
+						bool mat_ok = true;
+						string mat = materialize_volatile_value_expr(
+						    src_elem, leaf_t, rhs_leaf_phys_ptr, rhs_packed, rhs_row_major,
+						    has_decoration(rhs_id, DecorationRelaxedPrecision), leaf_t.vecsize, raq, rhs_is_vol,
+						    !rhs_needs_elements, !lhs_needs_elements, 0u, 0u, false, mat_ok);
+						if (mat_ok)
+							src_elem = std::move(mat);
+					}
+					emit_psb_unaligned_byte_store(dst_elem, 0u, src_elem, leaf_t, leaf_tid, lhs_leaf_phys_ptr,
+					                              lhs_packed, lhs_row_major, lhs_is_vol, dst_aq.c_str(), lhs_mat_stride,
+					                              lhs_eff_align, !rhs_needs_elements, false, 0u);
+				}
+
+				if (loop_body_scoped)
+					end_scope();
+				end_scope();
+				return true;
 			}
 
 			string dst_elem = join(dst_base, idx_suffix);
@@ -12885,7 +16815,34 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 				if (rhs_pad_stride != 0)
 					src_elem = join("(", src_elem, ").data");
 
-				if (rhs_is_vol || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major)
+				if (rhs_unaligned_psb)
+				{
+					if (rhs_is_vol)
+					{
+						SPIRType scalar_t = leaf_t;
+						scalar_t.vecsize = 1;
+						string scalar_glsl = type_to_glsl(scalar_t);
+						string vp = join("spvVArrSrc_", rhs_id);
+						add_variable(local_variable_names, block_names, vp);
+						statement("const volatile device ", scalar_glsl, "* ", vp,
+						          " = reinterpret_cast<const volatile device ", scalar_glsl, "*>(&(", src_elem, "));");
+						string vvec = join(type_to_glsl(leaf_t), "(");
+						for (uint32_t c = 0; c < leaf_t.vecsize; c++)
+						{
+							if (c > 0)
+								vvec += ", ";
+							vvec += join(vp, "[", c, "]");
+						}
+						vvec += ")";
+						src_elem = std::move(vvec);
+					}
+					else
+					{
+						src_elem = join(type_to_glsl(leaf_t), "(*reinterpret_cast<const device packed_",
+						                type_to_glsl(leaf_t), "*>(&(", src_elem, ")))");
+					}
+				}
+				else if (rhs_is_vol || rhs_elem_phys_id != 0 || rhs_packed || rhs_row_major)
 				{
 					const char *raq = resolve_volatile_addr_qual(rhs_id, leaf_t, rhs_is_vol);
 					bool mat_ok = true;
@@ -12897,28 +16854,55 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 						src_elem = std::move(mat);
 				}
 
-				if (lhs_id != 0 && !lhs_is_array_template)
+				if (lhs_id != 0 && (!lhs_is_array_template || lhs_unaligned_psb))
 				{
 					if (lhs_pad_stride != 0)
 						dst_elem = join("(", dst_elem, ").data");
-					if (!leaf_t.pointer &&
-					    ((lhs_is_vol && (leaf_t.basetype == SPIRType::Struct || is_matrix(leaf_t))) ||
-					     (is_matrix(leaf_t) && (lhs_packed || lhs_elem_phys_id != 0))))
+					if (lhs_unaligned_psb)
+					{
+						if (lhs_is_vol)
+						{
+							SPIRType scalar_t = leaf_t;
+							scalar_t.vecsize = 1;
+							string scalar_glsl = type_to_glsl(scalar_t);
+							string vp = join("spvVArrDst_", lhs_id);
+							string rv = join("spvVArrVal_", rhs_id);
+							add_variable(local_variable_names, block_names, vp);
+							add_variable(local_variable_names, block_names, rv);
+							statement("volatile device ", scalar_glsl, "* ", vp,
+							          " = reinterpret_cast<volatile device ", scalar_glsl, "*>(&(", dst_elem, "));");
+							statement("const ", type_to_glsl(leaf_t), " ", rv, " = ", type_to_glsl(leaf_t), "(",
+							          src_elem, ");");
+							for (uint32_t c = 0; c < leaf_t.vecsize; c++)
+								statement(vp, "[", c, "] = ", rv, "[", c, "];");
+							if (loop_body_scoped)
+								end_scope();
+							end_scope();
+							return true;
+						}
+						dst_elem = join("(*reinterpret_cast<device packed_", type_to_glsl(leaf_t), "*>(&(", dst_elem,
+						                ")))");
+						src_elem = join("packed_", type_to_glsl(leaf_t), "(", src_elem, ")");
+					}
+					else if (lhs_is_vol || (lhs_packed && leaf_t.vecsize > 1) ||
+					         (is_matrix(leaf_t) && (lhs_elem_phys_id != 0 || lhs_row_major)))
 					{
 						const char *lhs_aq = (lhs_storage == StorageClassWorkgroup)
 						                         ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
 						                         : (lhs_is_vol ? "volatile device" : "device");
 						begin_scope();
-						statement(type_to_glsl(leaf_t), " spvVolSrc = ", src_elem, ";");
+						statement("const ", type_to_glsl(leaf_t), " spvVolSrc = ", src_elem, ";");
 						emit_volatile_store_statements(dst_elem, "spvVolSrc", leaf_t, lhs_leaf_phys_ptr,
 						                               lhs_packed, lhs_row_major, lhs_aq,
 						                               !lhs_needs_elements, !lhs_needs_elements,
 						                               0u, 0u, false);
 						end_scope();
+						if (loop_body_scoped)
+							end_scope();
 						end_scope();
 						return true;
 					}
-					if (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4)
+					else if (lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > 4)
 					{
 						dst_elem = join("(", dst_elem, ").data");
 					}
@@ -12931,11 +16915,26 @@ bool CompilerMSL::emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rh
 						const char *waq = lhs_is_vol ? "volatile device" : "device";
 						dst_elem = join("(*reinterpret_cast<", waq, " ", pfx, wmsl, "*>(&(", dst_elem, ")))");
 					}
+					else if (lhs_packed && lhs_leaf_phys_ptr && lhs_leaf_phys_ptr->vecsize > leaf_t.vecsize &&
+					         lhs_leaf_phys_ptr->vecsize <= 4 && !is_pointer(leaf_t) &&
+					         leaf_t.basetype != SPIRType::Boolean)
+					{
+						string wmsl = type_to_glsl(leaf_t);
+						string pfx = (leaf_t.vecsize > 1) ? "packed_" : "";
+						const char *waq = (lhs_storage == StorageClassWorkgroup)
+						                      ? (lhs_is_vol ? "volatile threadgroup" : "threadgroup")
+						                      : (lhs_is_vol ? "volatile device" : "device");
+						dst_elem = join("(*reinterpret_cast<", waq, " ", pfx, wmsl, "*>(&(", dst_elem, ")))");
+						if (leaf_t.vecsize > 1)
+							src_elem = join(pfx, wmsl, "(", src_elem, ")");
+					}
 					if (lhs_row_major && is_matrix(leaf_t) && !lhs_packed && lhs_elem_phys_id == 0)
 						src_elem = join("transpose(", src_elem, ")");
 				}
 			}
-			statement("\t", dst_elem, " = ", src_elem, ";");
+			statement(loop_body_scoped ? "" : "\t", dst_elem, " = ", src_elem, ";");
+			if (loop_body_scoped)
+				end_scope();
 			end_scope();
 			return true;
 		}
@@ -13088,10 +17087,20 @@ bool CompilerMSL::is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array
 		if (!is_pointer(base_ptr_t))
 			return false;
 		const SPIRType *ct = &get_pointee_type(base_ptr_t);
+		if (!ptr_chain && const_cast<CompilerMSL *>(this)->should_dereference(ops[2]) &&
+		    is_physical_pointer(base_ptr_t) && base_ptr_t.parent_type &&
+		    is_packed_vec3_psb_array_type(base_ptr_t.parent_type))
+			is_tmpl = false;
 		for (uint32_t k = 3; k < inst.length; k++)
 		{
 			if (ptr_chain && k == 3)
+			{
+				if (is_physical_pointer(base_ptr_t) && base_ptr_t.parent_type &&
+				    is_packed_vec3_psb_array_type(base_ptr_t.parent_type) &&
+				    has_decoration(expression_type_id(ops[2]), DecorationArrayStride))
+					is_tmpl = false;
 				continue;
+			}
 			if (is_array(*ct))
 			{
 				ct = &get<SPIRType>(ct->parent_type);
@@ -15467,6 +19476,429 @@ void CompilerMSL::emit_hoisted_temporary_side_declarations(uint32_t, uint32_t id
 	}
 }
 
+void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
+{
+	if (!expression_is_forwarded(id))
+		return;
+	auto normalize_sc = [&](StorageClass sc, const SPIRType &t) -> StorageClass {
+		if (sc == StorageClassUniform)
+		{
+			const auto &pointee = is_pointer(t) ? get_pointee_type(t) : t;
+			if (has_decoration(pointee.self, DecorationBufferBlock))
+				return StorageClassStorageBuffer;
+		}
+		return sc;
+	};
+	const StorageClass eff_sc = get_expression_effective_storage_class(ptr);
+	const auto &ptr_t = expression_type(ptr);
+	const StorageClass expr_sc = ptr_t.pointer ? normalize_sc(ptr_t.storage, ptr_t) : eff_sc;
+	const auto *bv = maybe_get_backing_variable(ptr);
+	// Direct non-phi global StorageBuffer / BufferBlock variables already register dependees on bv
+	// and are flushed directly by flush_rt_call_state() above.
+	if (bv && !bv->phi_variable &&
+	    eff_sc != StorageClassPhysicalStorageBuffer && expr_sc != StorageClassPhysicalStorageBuffer &&
+	    (bv->storage == StorageClassStorageBuffer ||
+	     (bv->storage == StorageClassUniform &&
+	      has_decoration(get_variable_data_type(*bv).self, DecorationBufferBlock))))
+		return;
+	auto is_mutable_sc = [&](StorageClass sc) -> bool {
+		if (sc == StorageClassStorageBuffer || sc == StorageClassPhysicalStorageBuffer || sc == StorageClassImage)
+			return true;
+		if (sc == StorageClassUniform)
+			return !bv;
+		return false;
+	};
+	if (is_mutable_sc(eff_sc) || is_mutable_sc(expr_sc))
+		rt_mutable_load_dependees.push_back(id);
+}
+
+bool CompilerMSL::try_emit_unaligned_raw_psb_load(const Instruction &instruction)
+{
+	if (static_cast<Op>(instruction.op) != OpLoad || instruction.length < 5)
+		return false;
+	const auto *ops = stream(instruction);
+	uint32_t result_type = ops[0];
+	uint32_t id = ops[1];
+	uint32_t ptr = ops[2];
+	uint32_t mem_access = ops[3];
+	if ((mem_access & MemoryAccessAlignedMask) == 0)
+		return false;
+	uint32_t align = ops[4];
+	if (align == 0)
+		return false;
+
+	const auto &ptr_type = expression_type(ptr);
+	if (!ptr_type.pointer || ptr_type.storage != StorageClassPhysicalStorageBuffer)
+		return false;
+	if (has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypePacked) ||
+	    has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypeID) ||
+	    temporary_to_mirror_precision_alias.count(ptr) ||
+	    temporary_to_mirror_precision_alias.count(id))
+		return false;
+
+	const auto &type = get<SPIRType>(result_type);
+	if (type.basetype == SPIRType::Struct || type.basetype == SPIRType::Boolean ||
+	    type.basetype == SPIRType::Double || type.pointer || !type.array.empty() || type.vecsize <= 1)
+		return false;
+
+	auto *ptr_e = maybe_get<SPIRExpression>(ptr);
+	bool need_transpose = ptr_e && ptr_e->need_transpose;
+	bool row_major = need_transpose || has_decoration(ptr, DecorationRowMajor);
+	if (row_major && !is_matrix(type))
+		return false;
+	if (row_major && !need_transpose && !should_dereference(ptr))
+		return false;
+
+	bool is_vol = ((mem_access & MemoryAccessVolatileMask) != 0) ||
+	              has_decoration(ptr, DecorationVolatile) ||
+	              access_chain_base_requires_volatile_device(ptr);
+	uint32_t nat_align = get_declared_type_alignment_msl(result_type, nullptr, false, row_major);
+	if (align >= nat_align &&
+	    !(type.columns == 1 && type.vecsize == 3 && type.width <= 64 &&
+	      (should_dereference(ptr) || is_psb_array_element_chain(ptr) ||
+	       is_bare_psb_pointer_chain(ptr, !is_vol && type.width <= 32, nat_align))))
+		return false;
+
+	bool forward = !is_vol && should_forward(ptr) && forced_temporaries.find(id) == end(forced_temporaries);
+	if (is_vol)
+		forced_temporaries.insert(id);
+
+	if (need_transpose)
+		ptr_e->need_transpose = false;
+	std::string ptr_addr;
+	if (should_dereference(ptr))
+	{
+		ptr_addr = to_enclosed_expression(ptr, !forward);
+		if (is_descriptor_non_uniform(ptr))
+			convert_non_uniform_expression(ptr_addr, ptr);
+	}
+	else
+	{
+		std::string lval = to_enclosed_expression(ptr, !forward);
+		rewrite_psb_unsafe_array_lvalue_to_native_c_array(ptr, lval);
+		if (is_descriptor_non_uniform(ptr))
+			convert_non_uniform_expression(lval, ptr);
+		ptr_addr = address_of_expression(lval);
+	}
+	if (need_transpose)
+		ptr_e->need_transpose = true;
+
+	std::string load_expr;
+	std::string src_aq = format_psb_address_space(ptr, true, is_vol);
+	if (type.columns == 1)
+	{
+		std::string vec_glsl = type_to_glsl(type);
+		SPIRType scalar_t = type;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+		if (type.width == 64 && align < 8u)
+		{
+			std::string vp = join("spvVPtr_", id);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " uint* ", vp, " = reinterpret_cast<", src_aq, " uint*>(", ptr_addr, ");");
+			load_expr = join(vec_glsl, "(");
+			for (uint32_t c = 0; c < type.vecsize; c++)
+			{
+				if (c > 0)
+					load_expr += ", ";
+				load_expr += join("as_type<", scalar_glsl, ">(uint2(", vp, "[", c * 2u, "], ", vp, "[", c * 2u + 1u, "]))");
+			}
+			load_expr += ")";
+		}
+		else if (is_vol || type.width == 64)
+		{
+			std::string vp = join("spvVPtr_", id);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", src_aq, " ",
+			          scalar_glsl, "*>(", ptr_addr, ");");
+			load_expr = join(vec_glsl, "(");
+			for (uint32_t c = 0; c < type.vecsize; c++)
+			{
+				if (c > 0)
+					load_expr += ", ";
+				load_expr += join(vp, "[", c, "]");
+			}
+			load_expr += ")";
+		}
+		else
+		{
+			load_expr = join(vec_glsl, "(*reinterpret_cast<", src_aq, " packed_", vec_glsl, "*>(", ptr_addr, "))");
+		}
+	}
+	else
+	{
+		uint32_t mem_cols = row_major ? type.vecsize : type.columns;
+		uint32_t mem_rows = row_major ? type.columns : type.vecsize;
+		uint32_t vec_stride = has_decoration(ptr, DecorationMatrixStride)
+		                          ? get_decoration(ptr, DecorationMatrixStride)
+		                          : ((type.width / 8u) * (mem_rows == 3 ? 4u : mem_rows));
+		SPIRType mem_mat_t = type;
+		mem_mat_t.columns = mem_cols;
+		mem_mat_t.vecsize = mem_rows;
+		SPIRType mem_col_t = mem_mat_t;
+		mem_col_t.columns = 1;
+		std::string mem_mat_glsl = type_to_glsl(mem_mat_t);
+		std::string mem_col_glsl = type_to_glsl(mem_col_t);
+		if (is_vol)
+		{
+			SPIRType scalar_t = mem_col_t;
+			scalar_t.vecsize = 1;
+			std::string scalar_glsl = type_to_glsl(scalar_t);
+			std::string vp = join("spvVPtr_", id);
+			add_variable(local_variable_names, block_names, vp);
+			statement("const volatile device char* ", vp, " = reinterpret_cast<const volatile device char*>(",
+			          ptr_addr, ");");
+			load_expr = join(mem_mat_glsl, "(");
+			for (uint32_t col = 0; col < mem_cols; col++)
+			{
+				if (col > 0)
+					load_expr += ", ";
+				std::string cp = join("reinterpret_cast<const volatile device ", scalar_glsl, "*>(", vp,
+				                      col > 0 ? join(" + ", col * vec_stride) : string(), ")");
+				load_expr += join(mem_col_glsl, "(");
+				for (uint32_t r = 0; r < mem_rows; r++)
+				{
+					if (r > 0)
+						load_expr += ", ";
+					load_expr += join(cp, "[", r, "]");
+				}
+				load_expr += ")";
+			}
+			load_expr += ")";
+		}
+		else
+		{
+			load_expr = join(mem_mat_glsl, "(");
+			for (uint32_t col = 0; col < mem_cols; col++)
+			{
+				if (col > 0)
+					load_expr += ", ";
+				if (col == 0)
+					load_expr += join(mem_col_glsl, "(*reinterpret_cast<const device packed_", mem_col_glsl, "*>(",
+					                  ptr_addr, "))");
+				else
+					load_expr += join(mem_col_glsl, "(*reinterpret_cast<const device packed_", mem_col_glsl,
+					                  "*>(reinterpret_cast<const device char*>(", ptr_addr, ") + ", col * vec_stride,
+					                  "))");
+			}
+			load_expr += ")";
+		}
+		if (row_major)
+			load_expr = join("transpose(", load_expr, ")");
+	}
+
+	cast_from_variable_load(ptr, load_expr, type);
+	if (!type_is_opaque_value(type) && is_descriptor_non_uniform(ptr))
+		convert_non_uniform_expression(load_expr, ptr);
+	auto &e = emit_op(result_type, id, load_expr, forward, true);
+	e.loaded_from_ptr = ptr;
+	register_read(id, ptr, forward);
+	if (forward)
+		physical_storage_buffer_dependees.push_back(PhysicalStorageBufferDependee(id, ptr));
+	unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
+	unset_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
+	inherit_expression_dependencies(id, ptr);
+	if (forward)
+		add_implied_read_expression(e, ptr);
+	return true;
+}
+
+bool CompilerMSL::try_emit_unaligned_raw_psb_store(const Instruction &instruction)
+{
+	if (static_cast<Op>(instruction.op) != OpStore || instruction.length < 4)
+		return false;
+	const auto *ops = stream(instruction);
+	uint32_t ptr = ops[0];
+	uint32_t rhs = ops[1];
+	uint32_t mem_access = ops[2];
+	if ((mem_access & MemoryAccessAlignedMask) == 0)
+		return false;
+	uint32_t align = ops[3];
+	if (align == 0)
+		return false;
+
+	const auto &ptr_type = expression_type(ptr);
+	if (!ptr_type.pointer || ptr_type.storage != StorageClassPhysicalStorageBuffer || !ptr_type.parent_type)
+		return false;
+	if (has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypePacked) ||
+	    has_extended_decoration(ptr, SPIRVCrossDecorationPhysicalTypeID) ||
+	    temporary_to_mirror_precision_alias.count(ptr) ||
+	    temporary_to_mirror_precision_alias.count(rhs))
+		return false;
+
+	const auto &pointee_type = get<SPIRType>(ptr_type.parent_type);
+	if (pointee_type.basetype == SPIRType::Struct && pointee_type.array.empty() && !pointee_type.pointer)
+	{
+		uint32_t struct_nat_align = get_declared_type_alignment_msl(ptr_type.parent_type, nullptr, false, false);
+		if (align >= struct_nat_align)
+			return false;
+
+		bool is_vol = ((mem_access & MemoryAccessVolatileMask) != 0) ||
+		              has_decoration(ptr, DecorationVolatile) ||
+		              access_chain_base_requires_volatile_device(ptr);
+		std::string ptr_addr;
+		if (should_dereference(ptr))
+		{
+			ptr_addr = to_enclosed_expression(ptr, true);
+			if (is_descriptor_non_uniform(ptr))
+				convert_non_uniform_expression(ptr_addr, ptr);
+		}
+		else
+		{
+			std::string lval = to_enclosed_expression(ptr, true);
+			rewrite_psb_unsafe_array_lvalue_to_native_c_array(ptr, lval);
+			if (is_descriptor_non_uniform(ptr))
+				convert_non_uniform_expression(lval, ptr);
+			ptr_addr = address_of_expression(lval);
+		}
+		std::string dst_aq = format_psb_address_space(ptr, false, is_vol);
+		std::string bvar = join("spvStBytes_", ptr);
+		std::string rvar = join("spvStVal_", rhs);
+		add_variable(local_variable_names, block_names, bvar);
+		add_variable(local_variable_names, block_names, rvar);
+		statement(dst_aq, " uchar* ", bvar, " = reinterpret_cast<", dst_aq, " uchar*>(", ptr_addr, ");");
+		statement("const ", type_to_glsl(pointee_type), " ", rvar, " = ", to_unpacked_expression(rhs), ";");
+		emit_psb_unaligned_byte_store(bvar, 0u, rvar, pointee_type, ptr_type.parent_type, nullptr, false, false,
+		                              is_vol, dst_aq.c_str(), 0u, align, msl_options.force_native_arrays, false, 0u);
+		register_write(ptr);
+		return true;
+	}
+	if (pointee_type.basetype == SPIRType::Struct || pointee_type.basetype == SPIRType::Boolean ||
+	    pointee_type.basetype == SPIRType::Double || pointee_type.pointer || !pointee_type.array.empty() ||
+	    pointee_type.vecsize <= 1)
+		return false;
+
+	auto *ptr_e = maybe_get<SPIRExpression>(ptr);
+	bool need_transpose = ptr_e && ptr_e->need_transpose;
+	bool row_major = need_transpose || has_decoration(ptr, DecorationRowMajor);
+	if (row_major && !is_matrix(pointee_type))
+		return false;
+	if (row_major && !need_transpose && !should_dereference(ptr))
+		return false;
+
+	uint32_t nat_align = get_declared_type_alignment_msl(ptr_type.parent_type, nullptr, false, row_major);
+	if (align >= nat_align &&
+	    !(pointee_type.columns == 1 && pointee_type.vecsize == 3 && pointee_type.width <= 64 &&
+	      (should_dereference(ptr) || is_psb_array_element_chain(ptr) || is_bare_psb_pointer_chain(ptr))))
+		return false;
+
+	bool is_vol = ((mem_access & MemoryAccessVolatileMask) != 0) ||
+	              has_decoration(ptr, DecorationVolatile) ||
+	              access_chain_base_requires_volatile_device(ptr);
+	if (need_transpose)
+		ptr_e->need_transpose = false;
+	std::string ptr_addr;
+	if (should_dereference(ptr))
+	{
+		ptr_addr = to_enclosed_expression(ptr, true);
+		if (is_descriptor_non_uniform(ptr))
+			convert_non_uniform_expression(ptr_addr, ptr);
+	}
+	else
+	{
+		std::string lval = to_enclosed_expression(ptr, true);
+		rewrite_psb_unsafe_array_lvalue_to_native_c_array(ptr, lval);
+		if (is_descriptor_non_uniform(ptr))
+			convert_non_uniform_expression(lval, ptr);
+		ptr_addr = address_of_expression(lval);
+	}
+	if (need_transpose)
+		ptr_e->need_transpose = true;
+
+	std::string rhs_expr = to_unpacked_expression(rhs);
+	std::string dst_aq = format_psb_address_space(ptr, false, is_vol);
+	if (pointee_type.columns == 1)
+	{
+		std::string vec_glsl = type_to_glsl(pointee_type);
+		SPIRType scalar_t = pointee_type;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+		if (pointee_type.width == 64 && align < 8u)
+		{
+			std::string vp = join("spvVsPtr_", ptr);
+			std::string rv = join("spvVsVal_", rhs);
+			add_variable(local_variable_names, block_names, vp);
+			add_variable(local_variable_names, block_names, rv);
+			statement(dst_aq, " uint* ", vp, " = reinterpret_cast<", dst_aq, " uint*>(", ptr_addr, ");");
+			statement("const ", vec_glsl, " ", rv, " = ", vec_glsl, "(", rhs_expr, ");");
+			for (uint32_t c = 0; c < pointee_type.vecsize; c++)
+			{
+				std::string u2 = join("as_type<uint2>(", rv, "[", c, "])");
+				statement(vp, "[", c * 2u, "] = ", u2, ".x;");
+				statement(vp, "[", c * 2u + 1u, "] = ", u2, ".y;");
+			}
+		}
+		else if (is_vol || pointee_type.width == 64)
+		{
+			std::string vp = join("spvVsPtr_", ptr);
+			std::string rv = join("spvVsVal_", rhs);
+			add_variable(local_variable_names, block_names, vp);
+			add_variable(local_variable_names, block_names, rv);
+			statement(dst_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", dst_aq, " ", scalar_glsl,
+			          "*>(", ptr_addr, ");");
+			statement("const ", vec_glsl, " ", rv, " = ", vec_glsl, "(", rhs_expr, ");");
+			for (uint32_t c = 0; c < pointee_type.vecsize; c++)
+				statement(vp, "[", c, "] = ", rv, "[", c, "];");
+		}
+		else
+		{
+			statement("*reinterpret_cast<", dst_aq, " packed_", vec_glsl, "*>(", ptr_addr, ") = packed_", vec_glsl,
+			          "(", rhs_expr, ");");
+		}
+	}
+	else
+	{
+		uint32_t mem_cols = row_major ? pointee_type.vecsize : pointee_type.columns;
+		uint32_t mem_rows = row_major ? pointee_type.columns : pointee_type.vecsize;
+		uint32_t vec_stride = has_decoration(ptr, DecorationMatrixStride)
+		                          ? get_decoration(ptr, DecorationMatrixStride)
+		                          : ((pointee_type.width / 8u) * (mem_rows == 3 ? 4u : mem_rows));
+		SPIRType mem_mat_t = pointee_type;
+		mem_mat_t.columns = mem_cols;
+		mem_mat_t.vecsize = mem_rows;
+		SPIRType mem_col_t = mem_mat_t;
+		mem_col_t.columns = 1;
+		std::string mem_mat_glsl = type_to_glsl(mem_mat_t);
+		std::string mem_col_glsl = type_to_glsl(mem_col_t);
+		std::string mp = join("spvMPtr_", ptr);
+		std::string mv = join("spvMVal_", rhs);
+		add_variable(local_variable_names, block_names, mp);
+		add_variable(local_variable_names, block_names, mv);
+		std::string mat_rhs = row_major ? join("transpose(", rhs_expr, ")") : rhs_expr;
+		statement("const ", mem_mat_glsl, " ", mv, " = ", mat_rhs, ";");
+		if (is_vol)
+		{
+			SPIRType scalar_t = mem_col_t;
+			scalar_t.vecsize = 1;
+			std::string scalar_glsl = type_to_glsl(scalar_t);
+			statement("volatile device char* ", mp, " = reinterpret_cast<volatile device char*>(", ptr_addr, ");");
+			for (uint32_t col = 0; col < mem_cols; col++)
+			{
+				for (uint32_t r = 0; r < mem_rows; r++)
+				{
+					statement("reinterpret_cast<volatile device ", scalar_glsl, "*>(", mp,
+					          col > 0 ? join(" + ", col * vec_stride) : string(), ")[", r, "] = ", mv, "[", col, "][", r,
+					          "];");
+				}
+			}
+		}
+		else
+		{
+			const char *nonvol_aq = access_chain_base_requires_coherent_device(ptr) ? "coherent device" : "device";
+			statement(nonvol_aq, " char* ", mp, " = reinterpret_cast<", nonvol_aq, " char*>(", ptr_addr, ");");
+			for (uint32_t col = 0; col < mem_cols; col++)
+			{
+				statement("*reinterpret_cast<", nonvol_aq, " packed_", mem_col_glsl, "*>(", mp,
+				          col > 0 ? join(" + ", col * vec_stride) : string(), ") = packed_", mem_col_glsl, "(", mv, "[",
+				          col, "]);");
+			}
+		}
+	}
+
+	register_write(ptr);
+	return true;
+}
+
 const char *CompilerMSL::resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type,
                                                       bool is_volatile, bool for_store)
 {
@@ -15764,7 +20196,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			                   has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
 			uint32_t mbr_pad_stride = padded_struct_array_stride(mt, t.member_types[m], mpt ? mpt : &mt);
 			mbrs.push_back(materialize_volatile_value_expr(
-			    join(lval, ".", to_member_name(t, m)), mt, mpt, mpk, mrow, mrel, mt.vecsize, addr_qual,
+			    join("(", lval, ").", to_member_name(t, m)), mt, mpt, mpk, mrow, mrel, mt.vecsize, addr_qual,
 			    is_volatile_load, mbr_builtin, mbr_builtin, mbr_pad_stride, mbr_pad_stride,
 			    true, vol_mat_ok, depth + 1));
 			if (!vol_mat_ok)
@@ -15773,7 +20205,7 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 		return join(type_to_glsl(t), "{ ", merge(mbrs, ", "), " }");
 	}
 
-	if (is_matrix(t))
+	if (!t.pointer && is_matrix(t))
 	{
 		if (!addr_qual)
 		{
@@ -15800,8 +20232,30 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			{
 				const char *base_t = bt.width == 16 ? "half" : "float";
 				string packed_col_t = join("packed_", base_t, bt_phys_rows);
-				for (uint32_t c = 0; c < bt_phys_cols; c++)
-					cols.push_back(join(packed_col_t, "((", lval, ")[", c, "])"));
+				if (is_volatile_load)
+				{
+					SPIRType st = bt;
+					st.columns = 1;
+					st.vecsize = 1;
+					string sglsl = type_to_glsl(st);
+					for (uint32_t c = 0; c < bt_phys_cols; c++)
+					{
+						string elems;
+						for (uint32_t r = 0; r < bt_phys_rows; r++)
+						{
+							if (r > 0)
+								elems += ", ";
+							elems += join("reinterpret_cast<", addr_qual, " ", sglsl, "*>(&((", lval, ")[", c,
+							              "]))[", r, "]");
+						}
+						cols.push_back(join(packed_col_t, "(", elems, ")"));
+					}
+				}
+				else
+				{
+					for (uint32_t c = 0; c < bt_phys_cols; c++)
+						cols.push_back(join(packed_col_t, "((", lval, ")[", c, "])"));
+				}
 				return join("{ ", merge(cols, ", "), " }");
 			}
 			if (bt_phys_rows > 4)
@@ -15854,6 +20308,47 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 				if (!m_packed && m_phys_t && bt_phys_rows > logical_phys_rows && bt_phys_rows <= 4 &&
 				    (t.basetype == SPIRType::Float || t.basetype == SPIRType::Half))
 					cols.push_back(narrow_lval_vec_expr(clv, phys_col_t, addr_qual, is_volatile_load));
+				else if (m_packed && m_phys_t && bt_phys_rows > logical_phys_rows && bt_phys_rows <= 4 &&
+				         (t.basetype == SPIRType::Float || t.basetype == SPIRType::Half))
+				{
+					if (is_volatile_load)
+					{
+						if (!addr_qual)
+						{
+							vol_mat_ok = false;
+							return {};
+						}
+						string narrow_msl = type_to_glsl(phys_col_t);
+						string pfx = (logical_phys_rows > 1) ? "packed_" : "";
+						cols.push_back(join(narrow_msl, "(*reinterpret_cast<", addr_qual, " ", pfx, narrow_msl, "*>(&(",
+						                    clv, ")))"));
+					}
+					else
+					{
+						SPIRType full_col_t = bt;
+						full_col_t.vecsize = bt_phys_rows;
+						full_col_t.columns = 1;
+						full_col_t.array.clear();
+						full_col_t.array_size_literal.clear();
+						cols.push_back(
+						    join(type_to_glsl(full_col_t), "(", clv, ")", vector_swizzle(logical_phys_rows, 0)));
+					}
+				}
+				else if (m_packed && is_volatile_load && phys_col_t.vecsize > 1)
+				{
+					SPIRType st = phys_col_t;
+					st.vecsize = 1;
+					string sglsl = type_to_glsl(st);
+					string col_msl = type_to_glsl(phys_col_t);
+					string elems;
+					for (uint32_t r = 0; r < logical_phys_rows; r++)
+					{
+						if (r > 0)
+							elems += ", ";
+						elems += join("reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", clv, "))[", r, "]");
+					}
+					cols.push_back(join(col_msl, "(", elems, ")"));
+				}
 				else
 					cols.push_back(join(type_to_glsl(phys_col_t), "(", clv, ")"));
 			}
@@ -15866,12 +20361,51 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 
 	if (in_phys_struct)
 	{
-		if (m_packed && !is_scalar(bt))
+		if (m_packed && !is_pointer(bt) && !is_scalar(bt))
+		{
+			if (is_volatile_load)
+			{
+				if (!addr_qual)
+				{
+					vol_mat_ok = false;
+					return {};
+				}
+				SPIRType st = bt;
+				st.vecsize = 1;
+				string sglsl = type_to_glsl(st);
+				string elems;
+				for (uint32_t c = 0; c < bt.vecsize; c++)
+				{
+					if (c > 0)
+						elems += ", ";
+					elems += join("reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", lval, "))[", c, "]");
+				}
+				return join("packed_", type_to_glsl(bt), "(", elems, ")");
+			}
 			return join("packed_", type_to_glsl(bt), "(", lval, ")");
+		}
 		if (m_phys_t && bt.vecsize > 4)
 		{
 			string orig_msl = type_to_glsl(t);
 			return join("spvPaddedStd140<", orig_msl, ">{ ", orig_msl, "((", lval, ").data) }");
+		}
+		if (is_volatile_load)
+		{
+			if (!addr_qual)
+			{
+				vol_mat_ok = false;
+				return {};
+			}
+			if (is_pointer(bt))
+				return join("((", type_to_glsl(bt), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
+			if (bt.vecsize == 1)
+			{
+				string sglsl = (bt.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(bt);
+				return join("(*reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", lval, ")))");
+			}
+			if (bt.vecsize == 3 && bt.basetype != SPIRType::Boolean && bt.width <= 32)
+				return narrow_lval_vec_expr(lval, bt, addr_qual, is_volatile_load);
+			return join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(bt), "*>(&(", lval, ")))");
 		}
 		return cast_val(bt, lval);
 	}
@@ -15891,6 +20425,83 @@ string CompilerMSL::materialize_volatile_value_expr(const string &lval, const SP
 			return {};
 		}
 		v = narrow_lval_vec_expr(lval, t, addr_qual, is_volatile_load);
+	}
+	else if (m_packed && m_phys_t && bt.vecsize > t.vecsize && bt.vecsize <= 4 &&
+	         !is_pointer(t) && t.basetype != SPIRType::Boolean)
+	{
+		if (is_volatile_load)
+		{
+			if (!addr_qual)
+			{
+				vol_mat_ok = false;
+				return {};
+			}
+			string narrow_msl = type_to_glsl(t);
+			if (t.vecsize > 1)
+			{
+				SPIRType st = t;
+				st.vecsize = 1;
+				string sglsl = type_to_glsl(st);
+				string elems;
+				for (uint32_t c = 0; c < t.vecsize; c++)
+				{
+					if (c > 0)
+						elems += ", ";
+					elems += join("reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", lval, "))[", c, "]");
+				}
+				v = join(narrow_msl, "(", elems, ")");
+			}
+			else
+			{
+				v = join("(*reinterpret_cast<", addr_qual, " ", narrow_msl, "*>(&(", lval, ")))");
+			}
+		}
+		else
+		{
+			SPIRType full_vec_t = bt;
+			full_vec_t.columns = 1;
+			full_vec_t.array.clear();
+			full_vec_t.array_size_literal.clear();
+			v = enclose_expression(join(type_to_glsl(full_vec_t), "(", lval, ")", vector_swizzle(t.vecsize, 0)));
+		}
+	}
+	else if (m_packed && is_volatile_load && t.vecsize > 1 && !is_pointer(t) && t.basetype != SPIRType::Boolean)
+	{
+		if (!addr_qual)
+		{
+			vol_mat_ok = false;
+			return {};
+		}
+		SPIRType st = t;
+		st.vecsize = 1;
+		string sglsl = type_to_glsl(st);
+		string vec_msl = type_to_glsl(t);
+		string elems;
+		for (uint32_t c = 0; c < t.vecsize; c++)
+		{
+			if (c > 0)
+				elems += ", ";
+			elems += join("reinterpret_cast<", addr_qual, " ", sglsl, "*>(&(", lval, "))[", c, "]");
+		}
+		v = join(vec_msl, "(", elems, ")");
+	}
+	else if (is_volatile_load && !is_pointer(t) && t.vecsize == 1)
+	{
+		if (!addr_qual)
+		{
+			vol_mat_ok = false;
+			return {};
+		}
+		v = join("(*reinterpret_cast<", addr_qual, " ", type_to_glsl(t), "*>(&(", lval, ")))");
+	}
+	else if (is_volatile_load && is_pointer(t))
+	{
+		if (!addr_qual)
+		{
+			vol_mat_ok = false;
+			return {};
+		}
+		v = join("((", type_to_glsl(t), ")(*reinterpret_cast<", addr_qual, " ulong*>(&(", lval, "))))");
 	}
 	else
 	{
@@ -16358,15 +20969,20 @@ bool CompilerMSL::member_is_non_native_row_major_matrix(const SPIRType &type, ui
 string CompilerMSL::convert_row_major_matrix(string exp_str, const SPIRType &exp_type, uint32_t physical_type_id,
                                              bool is_packed, bool relaxed)
 {
-	if (!is_matrix(exp_type))
+	// PhysicalStorageBuffer OpAccessChain expressions carry pointer types (e.g. device float3*);
+	// unwrap to the value pointee type so vector/matrix constructors never emit `device float3*(...)`.
+	const SPIRType &val_type =
+	    (exp_type.pointer && exp_type.parent_type) ? get<SPIRType>(exp_type.parent_type) : exp_type;
+	if (!is_matrix(val_type))
 	{
-		return CompilerGLSL::convert_row_major_matrix(std::move(exp_str), exp_type, physical_type_id, is_packed, relaxed);
+		return CompilerGLSL::convert_row_major_matrix(std::move(exp_str), val_type, physical_type_id, is_packed,
+		                                              relaxed);
 	}
 	else
 	{
 		strip_enclosed_expression(exp_str);
 		if (physical_type_id != 0 || is_packed)
-			exp_str = unpack_expression_type(exp_str, exp_type, physical_type_id, is_packed, true);
+			exp_str = unpack_expression_type(exp_str, val_type, physical_type_id, is_packed, true);
 		return join("transpose(", exp_str, ")");
 	}
 }
@@ -16589,6 +21205,78 @@ string CompilerMSL::to_struct_member(const SPIRType &type, uint32_t member_type_
 	}
 	else
 		decl_type = type_to_glsl(*declared_type, orig_id, true);
+
+	{
+		const SPIRType *elem_ptr = declared_type;
+		while (type_is_array_of_pointers(*elem_ptr) && elem_ptr->parent_type)
+			elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
+		if (is_physical_pointer(*elem_ptr))
+		{
+			uint64_t mbr_key = (uint64_t(type.self) << 32) | uint64_t(index);
+			bool want_vol = volatile_psb_struct_members.count(mbr_key) != 0;
+			bool want_coh = coherent_psb_struct_members.count(mbr_key) != 0;
+			if (want_vol || want_coh)
+			{
+				if (!is_pointer(get_pointee_type(*elem_ptr)))
+				{
+					bool has_vol = decl_type.compare(0, 9, "volatile ") == 0;
+					size_t p = has_vol ? 9u : 0u;
+					bool has_const = decl_type.compare(p, 6, "const ") == 0;
+					if (has_const)
+						p += 6u;
+					bool has_coh = decl_type.compare(p, 9, "coherent ") == 0;
+					if (has_coh)
+						p += 9u;
+					if (decl_type.compare(p, 7, "device ") == 0)
+					{
+						std::string prefix;
+						if (want_vol || has_vol)
+							prefix += "volatile ";
+						if (has_const)
+							prefix += "const ";
+						else if (want_coh || has_coh)
+							prefix += "coherent ";
+						prefix += "device ";
+						decl_type = join(prefix, decl_type.substr(p + 7u));
+					}
+				}
+				else
+				{
+					size_t dev_pos = decl_type.rfind("device");
+					if (dev_pos != std::string::npos)
+					{
+						size_t start_pos = dev_pos;
+						bool has_coh = false;
+						bool has_const = false;
+						bool has_vol = false;
+						if (start_pos >= 9u && decl_type.compare(start_pos - 9u, 9u, "coherent ") == 0)
+						{
+							has_coh = true;
+							start_pos -= 9u;
+						}
+						if (start_pos >= 6u && decl_type.compare(start_pos - 6u, 6u, "const ") == 0)
+						{
+							has_const = true;
+							start_pos -= 6u;
+						}
+						if (start_pos >= 9u && decl_type.compare(start_pos - 9u, 9u, "volatile ") == 0)
+						{
+							has_vol = true;
+							start_pos -= 9u;
+						}
+						std::string mid;
+						if (want_vol || has_vol)
+							mid += "volatile ";
+						if (has_const)
+							mid += "const ";
+						else if (want_coh || has_coh)
+							mid += "coherent ";
+						decl_type = join(decl_type.substr(0, start_pos), mid, decl_type.substr(dev_pos));
+					}
+				}
+			}
+		}
+	}
 
 	if (is_physical_pointer(*declared_type) && decl_type.find("__restrict") == std::string::npos)
 	{
@@ -17310,6 +21998,15 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		}
 	}
 
+	if (id != 0 && (type.pointer || type_is_array_of_pointers(type)) && type.storage == StorageClassPhysicalStorageBuffer)
+	{
+		if (volatile_device_psb_exprs.count(id))
+			flags.set(DecorationVolatile);
+		if (coherent_device_psb_exprs.count(id))
+			flags.set(DecorationCoherent);
+		if (const_device_psb_exprs.count(id))
+			flags.set(DecorationNonWritable);
+	}
 	const char *addr_space = nullptr;
 	switch (type.storage)
 	{
@@ -17326,10 +22023,11 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 		// even if there are no writes. Just force const device, or prove a NonWritable PSB buffer immutable.
 		bool psb_readonly = type.storage == StorageClassPhysicalStorageBuffer &&
 		                    type.basetype != SPIRType::AtomicCounter &&
-		                    flags.get(DecorationNonWritable) &&
-		                    !flags.get(DecorationVolatile) &&
-		                    !flags.get(DecorationCoherent) &&
-		                    !writable_psb_types.count(type.self);
+		                    ((id != 0 && const_device_psb_exprs.count(id)) ||
+		                     (flags.get(DecorationNonWritable) &&
+		                      !flags.get(DecorationVolatile) &&
+		                      !flags.get(DecorationCoherent) &&
+		                      !writable_psb_types.count(type.self)));
 		if ((entry_point_requires_const_device_buffers() && type.basetype != SPIRType::AtomicCounter) ||
 		    psb_readonly)
 			addr_space = "const device";
@@ -17441,7 +22139,11 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 	}
 
 	if (decoration_flags_signal_coherent(flags) && strcmp(addr_space, "device") == 0)
-		return join("coherent device");
+	{
+		if (flags.get(DecorationVolatile))
+			return "volatile coherent device";
+		return "coherent device";
+	}
 	else if (decoration_flags_signal_volatile(flags) && strcmp(addr_space, "thread") != 0)
 		return join("volatile ", addr_space);
 	else
@@ -17581,6 +22283,21 @@ bool CompilerMSL::is_intersection_query() const
 	return std::find(caps.begin(), caps.end(), CapabilityRayQueryKHR) != caps.end();
 }
 
+bool CompilerMSL::is_ray_tracing_stage() const
+{
+	switch (get_execution_model())
+	{
+	case ExecutionModelRayGenerationKHR:
+	case ExecutionModelIntersectionKHR:
+	case ExecutionModelAnyHitKHR:
+	case ExecutionModelClosestHitKHR:
+	case ExecutionModelMissKHR:
+	case ExecutionModelCallableKHR:
+		return true;
+	default:
+		return false;
+	}
+}
 void CompilerMSL::entry_point_args_builtin(string &ep_args)
 {
 	// Builtin variables
@@ -17965,6 +22682,7 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 	SmallVector<Resource> resources;
 
 	entry_point_bindings.clear();
+	discrete_launder_emitted.clear();
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
 		if ((var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
 		     var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer) &&
@@ -18182,6 +22900,11 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 
 				if (recursive_inputs.count(type.self))
 					ep_args += string("void* ") + to_restrict(var_id, true) + r.name + "_vp";
+				else if (discrete_aliased_launder_vars.count(var_id))
+				{
+					ep_args += type_to_glsl(type) + "& " + to_restrict(var_id, true) + r.name + "_spvRaw";
+					discrete_launder_emitted.push_back(var_id);
+				}
 				else
 					ep_args += type_to_glsl(type) + "& " + to_restrict(var_id, true) + r.name;
 
@@ -18372,8 +23095,17 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 			entry_func.fixup_hooks_in.push_back([this, &type, &var, var_id]() {
 				auto addr_space = get_variable_address_space(var);
 				auto var_name = to_name(var_id);
-				statement(addr_space, " auto& ", to_restrict(var_id, true), var_name,
-				          " = *(", addr_space, " ", type_to_glsl(type), "*)", var_name, "_vp;");
+				if (discrete_aliased_launder_vars.count(var_id))
+				{
+					add_spv_func_and_recompile(SPVFuncImplLaunderPtr);
+					statement(addr_space, " auto& ", to_restrict(var_id, true), var_name,
+					          " = *spvLaunderPtr((", addr_space, " ", type_to_glsl(type), "*)", var_name, "_vp);");
+				}
+				else
+				{
+					statement(addr_space, " auto& ", to_restrict(var_id, true), var_name,
+					          " = *(", addr_space, " ", type_to_glsl(type), "*)", var_name, "_vp;");
+				}
 			});
 		}
 	});
@@ -19900,8 +24632,15 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 		{
 			// Since this is not a pointer-to-pointer, ensure we've dug down to the base type.
 			// Some situations chain pointers even though they are not formally pointers-of-pointers.
+			// Track the TypeID alongside the dereferenced type: SPIRType::self of an array type is the ID of its
+			// element type, not of the OpTypeArray itself, so the array decorations (ArrayStride) must be looked up by
+			// the TypeID that was walked, never by p_parent_type->self.
+			uint32_t p_parent_tid = type.parent_type;
 			while (is_pointer(*p_parent_type))
-				p_parent_type = &get<SPIRType>(p_parent_type->parent_type);
+			{
+				p_parent_tid = p_parent_type->parent_type;
+				p_parent_type = &get<SPIRType>(p_parent_tid);
+			}
 
 			// If we're emitting BDA, just use the templated type.
 			// Emitting builtin arrays need a lot of cooperation with other code to ensure
@@ -19910,14 +24649,51 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member,
 			bool old_is_using_builtin_array = is_using_builtin_array;
 			bool old_force_spv_unsafe_array = force_spv_unsafe_array;
 			bool pointer_to_buffer_array = is_pointer(type) && has_decoration(type.parent_type, DecorationArrayStride);
-			if (is_physical_pointer(type))
-				is_using_builtin_array = false;
-			else if (pointer_to_buffer_array)
-				is_using_builtin_array = true;
+			if (is_physical_pointer(type) && p_parent_tid &&
+			    is_packed_vec3_psb_array_type(p_parent_tid))
+			{
+				add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+				const SPIRType *elem_t = p_parent_type;
+				while (is_array(*elem_t) && elem_t->parent_type)
+					elem_t = &get<SPIRType>(elem_t->parent_type);
+				string res;
+				string sizes;
+				for (uint32_t i = 0; i < uint32_t(p_parent_type->array.size()); i++)
+				{
+					res += "spvUnsafeArray<";
+					sizes += ", ";
+					sizes += to_array_size(*p_parent_type, i);
+					sizes += ">";
+				}
+				type_name = join(type_address_space, " ", res, "packed_", type_to_glsl(*elem_t, 0), sizes);
+			}
+			else
+			{
+				if (is_physical_pointer(type))
+				{
+					is_using_builtin_array = false;
+					force_spv_unsafe_array = true;
+				}
+				else if (pointer_to_buffer_array)
+				{
+					is_using_builtin_array = true;
+					force_spv_unsafe_array = false;
+				}
 
-			type_name = join(type_address_space, " ", type_to_glsl(*p_parent_type, id));
+				if (type.storage == StorageClassWorkgroup && p_parent_type->storage != StorageClassWorkgroup)
+				{
+					SPIRType wg_parent = *p_parent_type;
+					wg_parent.storage = StorageClassWorkgroup;
+					type_name = join(type_address_space, " ", type_to_glsl(wg_parent, id));
+				}
+				else
+				{
+					type_name = join(type_address_space, " ", type_to_glsl(*p_parent_type, id));
+				}
 
-			is_using_builtin_array = old_is_using_builtin_array;
+				is_using_builtin_array = old_is_using_builtin_array;
+				force_spv_unsafe_array = old_force_spv_unsafe_array;
+			}
 		}
 
 		switch (type.basetype)
@@ -20189,9 +24965,1316 @@ string CompilerMSL::type_to_array_glsl(const SPIRType &type, uint32_t variable_i
 	}
 }
 
+bool CompilerMSL::access_chain_base_has_psb_qualifier(uint32_t id, bool check_vol, bool check_coh) const
+{
+	if (!check_vol && !check_coh)
+		return false;
+	ensure_psb_provenance_cache();
+	uint32_t pcur = id;
+	for (uint32_t step = 0; step < 32 && pcur; step++)
+	{
+		if (check_vol && volatile_device_psb_exprs.count(pcur))
+			return true;
+		if (check_coh && coherent_device_psb_exprs.count(pcur))
+			return true;
+		if (check_vol && has_decoration(pcur, DecorationVolatile))
+			return true;
+		const Bitset &dflags = get_decoration_bitset(pcur);
+		if (check_vol && decoration_flags_signal_volatile(dflags))
+			return true;
+		if (check_coh && decoration_flags_signal_coherent(dflags))
+			return true;
+		const auto &pct = expression_type(pcur);
+		if (is_physical_pointer(pct))
+		{
+			const auto &ppt = get_pointee_type(pct);
+			if (ppt.basetype == SPIRType::Struct)
+			{
+				Bitset pflags = ir.get_buffer_block_type_flags(ppt);
+				if (check_vol && decoration_flags_signal_volatile(pflags))
+					return true;
+				if (check_coh && decoration_flags_signal_coherent(pflags))
+					return true;
+			}
+		}
+		auto pdit = psb_def_inst.find(pcur);
+		if (pdit == psb_def_inst.end())
+			break;
+		const Instruction &pinst = *pdit->second;
+		const uint32_t *pops = stream(pinst);
+		Op pop = static_cast<Op>(pinst.op);
+		if ((pop == OpCopyObject || pop == OpAccessChain || pop == OpInBoundsAccessChain ||
+		     pop == OpPtrAccessChain || pop == OpInBoundsPtrAccessChain) &&
+		    pinst.length >= 3)
+		{
+			if (pop != OpCopyObject &&
+			    access_chain_psb_member_has_qualifiers(pinst, &expression_type(pops[2]), check_vol, check_coh))
+				return true;
+			pcur = pops[2];
+			continue;
+		}
+		break;
+	}
+	return false;
+}
+
+bool CompilerMSL::access_chain_base_requires_volatile_device(uint32_t id) const
+{
+	return access_chain_base_has_psb_qualifier(id, true, false);
+}
+
+bool CompilerMSL::access_chain_base_requires_coherent_device(uint32_t id) const
+{
+	return access_chain_base_has_psb_qualifier(id, false, true);
+}
+
+std::string CompilerMSL::format_psb_address_space(uint32_t id, bool force_const, bool force_vol, bool force_coh) const
+{
+	const bool is_const = force_const || (id != 0 && access_chain_base_requires_const_device(id, StorageClassPhysicalStorageBuffer));
+	const bool is_vol = force_vol || (id != 0 && access_chain_base_requires_volatile_device(id));
+	const bool is_coh = !is_const && id != 0 && access_chain_base_requires_coherent_device(id);
+	if (is_vol && is_coh)
+		return "volatile coherent device";
+	if (is_vol)
+		return is_const ? "const volatile device" : "volatile device";
+	if (is_const)
+		return "const device";
+	if (is_coh)
+		return "coherent device";
+	return "device";
+}
+
+uint32_t CompilerMSL::get_unpadded_psb_array_stride_msl(uint32_t arr_tid, bool is_packed, bool row_major) const
+{
+	if (!arr_tid || !is_array(get<SPIRType>(arr_tid)))
+		return 0u;
+	const auto &top_t = get<SPIRType>(arr_tid);
+	if (is_runtime_size_array(top_t) || top_t.array.empty() || !top_t.array_size_literal.back())
+		return 0u;
+
+	uint32_t inner_elems = 1u;
+	uint32_t cur = top_t.parent_type;
+	while (cur && is_array(get<SPIRType>(cur)))
+	{
+		const auto &ct = get<SPIRType>(cur);
+		if (is_runtime_size_array(ct) || ct.array.empty() || !ct.array_size_literal.back())
+			return 0u;
+		inner_elems *= std::max<uint32_t>(to_array_size_literal(ct, uint32_t(ct.array.size()) - 1u), 1u);
+		cur = ct.parent_type;
+	}
+	if (!cur)
+		return 0u;
+	const auto &leaf = get<SPIRType>(cur);
+	uint32_t elem_sz = is_pointer(leaf) ? 8u : uint32_t(get_declared_type_size_msl(cur, nullptr, is_packed, row_major));
+	if (!is_pointer(leaf) && leaf.basetype == SPIRType::Struct)
+	{
+		// sizeof(struct) in MSL is rounded up to the struct alignment (e.g. { float4; uint } is 32, not 20).
+		uint32_t salign = std::max<uint32_t>(get_declared_type_alignment_msl(cur, nullptr, is_packed, row_major), 1u);
+		elem_sz = (elem_sz + salign - 1u) / salign * salign;
+	}
+	return elem_sz * inner_elems;
+}
+
+bool CompilerMSL::is_packed_vec3_psb_array_type(uint32_t arr_tid) const
+{
+	if (!arr_tid || !is_array(get<SPIRType>(arr_tid)))
+		return false;
+	bool saw_packed_diff = false;
+	uint32_t cur_tid = arr_tid;
+	while (cur_tid && is_array(get<SPIRType>(cur_tid)))
+	{
+		const auto &at = get<SPIRType>(cur_tid);
+		if (is_runtime_size_array(at) || at.array.empty() || !at.array_size_literal.back())
+			return false;
+		for (size_t d = 0; d < at.array_size_literal.size(); d++)
+		{
+			if (!at.array_size_literal[d] || at.array[d] == 0)
+				return false;
+		}
+		if (!has_decoration(cur_tid, DecorationArrayStride))
+			return false;
+		uint32_t dec_s = get_decoration(cur_tid, DecorationArrayStride);
+		uint32_t packed_s = get_unpadded_psb_array_stride_msl(cur_tid, true, false);
+		uint32_t canon_s = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+		if (!packed_s || !canon_s || dec_s != packed_s)
+			return false;
+		if (dec_s != canon_s)
+			saw_packed_diff = true;
+		cur_tid = at.parent_type;
+	}
+	if (!cur_tid || !saw_packed_diff)
+		return false;
+	const auto &leaf = get<SPIRType>(cur_tid);
+	return !is_pointer(leaf) && !is_matrix(leaf) && leaf.vecsize == 3 &&
+	       leaf.width <= 64 && leaf.basetype != SPIRType::Boolean && leaf.basetype != SPIRType::Double;
+}
+
+// True when `cid` is (a chain over) a PSB pointer that never passes through a pointer to a struct: the root is a function
+// parameter, OpSelect/OpPhi/OpLoad result, or an OpPtrAccessChain over a bare vec3 (array) pointee. Its pointee layout (padding after
+// a vec3) is unknown, so a whole-vec3 store may only touch the 12/6 payload bytes. A chain that passes through a struct pointer keeps
+// its struct-member lvalue lowering (its layout, including the padding after a non-packed float3, is known).
+bool CompilerMSL::is_bare_psb_pointer_chain(uint32_t cid, bool exclude_direct_canonical_root, uint32_t nat_align) const
+{
+	ensure_psb_provenance_cache();
+	uint32_t cur = cid;
+	bool saw_noncanonical_stride = false;
+	for (uint32_t step = 0; step < 64 && cur; step++)
+	{
+		const auto &t = expression_type(cur);
+		if (t.pointer && t.storage == StorageClassPhysicalStorageBuffer && t.parent_type)
+		{
+			const auto &pt = get<SPIRType>(t.parent_type);
+			if (pt.basetype == SPIRType::Struct && pt.array.empty() && !pt.pointer)
+				return false;
+		}
+		auto dit = psb_def_inst.find(cur);
+		if (dit == psb_def_inst.end())
+			return true;
+		const Instruction &dinst = *dit->second;
+		Op dop = static_cast<Op>(dinst.op);
+		if ((dop == OpCopyObject || dop == OpAccessChain || dop == OpInBoundsAccessChain || dop == OpPtrAccessChain ||
+		     dop == OpInBoundsPtrAccessChain) &&
+		    dinst.length >= 3)
+		{
+			if ((dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) && nat_align != 0)
+			{
+				TypeID base_tid = expression_type_id(stream(dinst)[2]);
+				if (!has_decoration(base_tid, DecorationArrayStride) ||
+				    get_decoration(base_tid, DecorationArrayStride) != nat_align)
+					saw_noncanonical_stride = true;
+			}
+			cur = stream(dinst)[2];
+			continue;
+		}
+		if (exclude_direct_canonical_root && !saw_noncanonical_stride)
+		{
+			if (dop == OpLoad && dinst.length >= 3)
+			{
+				const auto &src_t = expression_type(stream(dinst)[2]);
+				if (src_t.pointer &&
+				    (src_t.storage == StorageClassPushConstant || src_t.storage == StorageClassUniform ||
+				     src_t.storage == StorageClassStorageBuffer))
+					return false;
+			}
+			else if (dop == OpBitcast && dinst.length >= 3)
+			{
+				const auto &src_t = expression_type(stream(dinst)[2]);
+				if (!src_t.pointer)
+					return false;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+bool CompilerMSL::is_psb_array_element_chain(uint32_t cid) const
+{
+	ensure_psb_provenance_cache();
+	uint32_t cur = cid;
+	for (uint32_t step = 0; step < 32 && cur; step++)
+	{
+		if (const_cast<CompilerMSL *>(this)->should_dereference(cur))
+		{
+			const auto &ct = expression_type(cur);
+			return is_physical_pointer(ct) && ct.parent_type && is_array(get<SPIRType>(ct.parent_type));
+		}
+		auto dit = psb_def_inst.find(cur);
+		if (dit == psb_def_inst.end())
+			return false;
+		const Instruction &dinst = *dit->second;
+		Op dop = static_cast<Op>(dinst.op);
+		if ((dop == OpCopyObject || dop == OpAccessChain || dop == OpInBoundsAccessChain ||
+		     dop == OpPtrAccessChain || dop == OpInBoundsPtrAccessChain) &&
+		    dinst.length >= 3)
+		{
+			cur = stream(dinst)[2];
+			continue;
+		}
+		return false;
+	}
+	return false;
+}
+
+bool CompilerMSL::can_reinterpret_psb_lvalue_to_canonical_pointer(uint32_t id, const SPIRType &ptr_type) const
+{
+	if (!is_physical_pointer(ptr_type) || !ptr_type.parent_type ||
+	    !expression_is_lvalue(id) || const_cast<CompilerMSL *>(this)->should_dereference(id))
+		return false;
+
+	const auto *e = maybe_get<SPIRExpression>(id);
+	if ((e && e->need_transpose) || has_decoration(id, DecorationRowMajor))
+		return false;
+
+	const bool is_packed = has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
+	const uint32_t phys_id = get_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
+	const bool packed_vec3_arr = is_packed_vec3_psb_array_type(ptr_type.parent_type);
+	if (!is_packed && phys_id == 0 && !packed_vec3_arr)
+		return false;
+
+	const SPIRType *phys_t = phys_id ? &get<SPIRType>(phys_id) : nullptr;
+	if (!is_packed && phys_t && phys_t->vecsize > 4)
+		return false;
+
+	const auto &pointee = get<SPIRType>(ptr_type.parent_type);
+	if (is_array(pointee))
+	{
+		if (is_runtime_size_array(pointee))
+			return false;
+		if (type_is_array_of_pointers(pointee))
+		{
+			uint32_t cur_tid = ptr_type.parent_type;
+			while (cur_tid && type_is_array_of_pointers(get<SPIRType>(cur_tid)))
+			{
+				const auto &cur_t = get<SPIRType>(cur_tid);
+				if (is_runtime_size_array(cur_t) || !cur_t.array_size_literal.back())
+					return false;
+				uint32_t canon_stride = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+				if (!canon_stride)
+					return false;
+				uint32_t inner_elems = canon_stride / 8u;
+				uint32_t phys_stride = has_decoration(cur_tid, DecorationArrayStride)
+				                           ? get_decoration(cur_tid, DecorationArrayStride)
+				                           : (phys_t ? (phys_t->width / 8u) * phys_t->vecsize * inner_elems : canon_stride);
+				if (phys_stride != canon_stride)
+					return false;
+				cur_tid = cur_t.parent_type;
+			}
+			return cur_tid != 0 && is_physical_pointer(get<SPIRType>(cur_tid));
+		}
+
+		if (phys_t)
+		{
+			if (phys_t->array.size() != pointee.array.size())
+				return false;
+			for (size_t di = 0; di < pointee.array.size(); di++)
+			{
+				if (phys_t->array[di] != pointee.array[di])
+					return false;
+			}
+		}
+
+		if (packed_vec3_arr)
+			return true;
+
+		uint32_t cur_tid = ptr_type.parent_type;
+		while (cur_tid && is_array(get<SPIRType>(cur_tid)))
+		{
+			const auto &arr_t = get<SPIRType>(cur_tid);
+			if (is_runtime_size_array(arr_t))
+				return false;
+			uint32_t canon_stride = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+			uint32_t phys_stride = has_decoration(cur_tid, DecorationArrayStride)
+			                           ? get_decoration(cur_tid, DecorationArrayStride)
+			                           : get_unpadded_psb_array_stride_msl(cur_tid, is_packed, false);
+			if (!canon_stride || phys_stride != canon_stride)
+				return false;
+			cur_tid = arr_t.parent_type;
+		}
+		if (!cur_tid)
+			return false;
+		const auto &leaf_t = get<SPIRType>(cur_tid);
+		if (!is_pointer(leaf_t) && is_vector(leaf_t) && !is_matrix(leaf_t))
+		{
+			if (leaf_t.basetype == SPIRType::Boolean || leaf_t.basetype == SPIRType::Double || leaf_t.width > 64)
+				return false;
+			return leaf_t.vecsize == 2 || leaf_t.vecsize == 4 || leaf_t.vecsize == 3;
+		}
+		if (is_matrix(leaf_t))
+		{
+			if (leaf_t.basetype != SPIRType::Float && leaf_t.basetype != SPIRType::Half)
+				return false;
+			SPIRType leaf_phys_storage{ OpTypeVoid };
+			const SPIRType *leaf_phys = phys_t;
+			if (leaf_phys && !leaf_phys->array.empty())
+			{
+				leaf_phys_storage = *leaf_phys;
+				leaf_phys_storage.array.clear();
+				leaf_phys_storage.array_size_literal.clear();
+				leaf_phys = &leaf_phys_storage;
+			}
+			const SPIRType &bt = leaf_phys ? *leaf_phys : leaf_t;
+			if (!is_matrix(bt) || bt.vecsize > 4 || bt.columns != leaf_t.columns)
+				return false;
+			uint32_t canon_col = (leaf_t.width / 8u) * (leaf_t.vecsize == 3 ? 4u : leaf_t.vecsize);
+			uint32_t phys_col = is_packed ? ((bt.width / 8u) * bt.vecsize)
+			                              : ((bt.width / 8u) * (bt.vecsize == 3 ? 4u : bt.vecsize));
+			return phys_col == canon_col;
+		}
+		return false;
+	}
+
+	if (is_physical_pointer(pointee))
+		return true;
+	if (is_vector(pointee) && !is_matrix(pointee))
+	{
+		if (pointee.basetype == SPIRType::Boolean || pointee.basetype == SPIRType::Double || pointee.width > 64)
+			return false;
+		return pointee.vecsize == 2 || pointee.vecsize == 4 || pointee.vecsize == 3;
+	}
+	if (is_matrix(pointee))
+	{
+		if (pointee.basetype != SPIRType::Float && pointee.basetype != SPIRType::Half)
+			return false;
+		const SPIRType &bt = phys_t ? *phys_t : pointee;
+		if (!is_matrix(bt) || bt.vecsize > 4 || bt.columns != pointee.columns)
+			return false;
+		uint32_t canon_col = (pointee.width / 8u) * (pointee.vecsize == 3 ? 4u : pointee.vecsize);
+		uint32_t phys_col = is_packed ? ((bt.width / 8u) * bt.vecsize)
+		                              : ((bt.width / 8u) * (bt.vecsize == 3 ? 4u : bt.vecsize));
+		return phys_col == canon_col;
+	}
+	return false;
+}
+
+std::string CompilerMSL::format_canonical_psb_pointer_type(uint32_t id, const SPIRType &type)
+{
+	std::string outer_as = format_psb_address_space(id, false, false);
+
+	const auto *p_parent_type = &get<SPIRType>(type.parent_type);
+	if (is_pointer(*p_parent_type))
+		return join(type_to_glsl(*p_parent_type, 0), " ", outer_as, "*");
+
+	if (type_is_array_of_pointers(*p_parent_type))
+	{
+		SmallVector<std::string, 4> outer_dim_sizes;
+		const SPIRType *elem_ptr = p_parent_type;
+		while (type_is_array_of_pointers(*elem_ptr))
+		{
+			outer_dim_sizes.push_back(to_array_size(*elem_ptr, uint32_t(elem_ptr->array.size()) - 1));
+			elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
+		}
+		add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+		std::string wrapped = type_to_glsl(*elem_ptr, 0);
+		for (size_t di = outer_dim_sizes.size(); di > 0; di--)
+			wrapped = join("spvUnsafeArray<", wrapped, ", ", outer_dim_sizes[di - 1], ">");
+		return join(outer_as, " ", wrapped, "*");
+	}
+
+	if (is_packed_vec3_psb_array_type(type.parent_type))
+	{
+		add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+		const SPIRType *elem_t = p_parent_type;
+		while (is_array(*elem_t) && elem_t->parent_type)
+			elem_t = &get<SPIRType>(elem_t->parent_type);
+		std::string res;
+		std::string sizes;
+		for (uint32_t i = 0; i < uint32_t(p_parent_type->array.size()); i++)
+		{
+			res += "spvUnsafeArray<";
+			sizes += ", ";
+			sizes += to_array_size(*p_parent_type, i);
+			sizes += ">";
+		}
+		return join(outer_as, " ", res, "packed_", type_to_glsl(*elem_t, 0), sizes, "*");
+	}
+
+	bool old_is_using_builtin_array = is_using_builtin_array;
+	bool old_force_spv_unsafe_array = force_spv_unsafe_array;
+	is_using_builtin_array = false;
+	force_spv_unsafe_array = true;
+	std::string pointee_str = type_to_glsl(*p_parent_type, 0);
+	is_using_builtin_array = old_is_using_builtin_array;
+	force_spv_unsafe_array = old_force_spv_unsafe_array;
+	return join(outer_as, " ", pointee_str, "*");
+}
+
+std::string CompilerMSL::format_psb_native_c_array_ptr_type(uint32_t id, const SPIRType &ptr_type,
+                                                            bool force_const, bool packed_elem)
+{
+	std::string outer_as = format_psb_address_space(id, force_const, false);
+	const auto &pt = get<SPIRType>(ptr_type.parent_type);
+	std::string arr_decl;
+	for (size_t d = pt.array.size(); d > 0; d--)
+		arr_decl += join("[", to_array_size(pt, uint32_t(d - 1)), "]");
+
+	if (type_is_array_of_pointers(pt))
+	{
+		const SPIRType *elem_ptr = &pt;
+		while (type_is_array_of_pointers(*elem_ptr))
+			elem_ptr = &get<SPIRType>(elem_ptr->parent_type);
+		return join(type_to_glsl(*elem_ptr, 0), " ", outer_as, " (*)", arr_decl);
+	}
+
+	const SPIRType *elem_t = &pt;
+	while (is_array(*elem_t) && elem_t->parent_type)
+		elem_t = &get<SPIRType>(elem_t->parent_type);
+	std::string elem_str = type_to_glsl(*elem_t, 0);
+	if (packed_elem && elem_t->vecsize > 1 && !is_matrix(*elem_t))
+		elem_str = join("packed_", elem_str);
+	return join(outer_as, " ", elem_str, " (*)", arr_decl);
+}
+
+std::string CompilerMSL::ptr_chain_stride_cast_expression(uint32_t base, const SPIRType &ptr_type,
+                                                          const SPIRType &pointee_type, const std::string &intptr_expr,
+                                                          bool cast_to_packed_vec, bool &is_packed)
+{
+	std::string outer_as = is_physical_pointer(ptr_type) ? format_psb_address_space(base, false, false)
+	                                                     : get_type_address_space(ptr_type, base);
+	if (cast_to_packed_vec)
+	{
+		is_packed = true;
+		return join("(*reinterpret_cast<", outer_as, " packed_", type_to_glsl(pointee_type), " *>(", intptr_expr, "))");
+	}
+	if (is_physical_pointer(ptr_type) && is_array(pointee_type))
+	{
+		if (is_packed_vec3_psb_array_type(ptr_type.parent_type))
+		{
+			is_packed = true;
+			return join("(*reinterpret_cast<", format_psb_native_c_array_ptr_type(base, ptr_type, false, true),
+			            ">(", intptr_expr, "))");
+		}
+		// A pointer to a vector or pointer array whose ArrayStride differs from the natural MSL stride (other than packed vec3[N]) cannot be
+		// indexed correctly through a canonical array pointer. Unpacked pointer casts fail to compile these (`packed_spvUnsafeArray`), so refuse
+		// them with a pinned message instead of silently stepping by sizeof(elem). Scalar, matrix and struct leaves keep the cast.
+		{
+			uint32_t leaf_tid = ptr_type.parent_type;
+			while (leaf_tid && is_array(get<SPIRType>(leaf_tid)))
+				leaf_tid = get<SPIRType>(leaf_tid).parent_type;
+			if (leaf_tid)
+			{
+				const auto &lt = get<SPIRType>(leaf_tid);
+				if (is_pointer(lt) || (!is_matrix(lt) && lt.vecsize > 1 && lt.basetype != SPIRType::Struct))
+				{
+					for (uint32_t cur_tid = ptr_type.parent_type; cur_tid && is_array(get<SPIRType>(cur_tid));
+					     cur_tid = get<SPIRType>(cur_tid).parent_type)
+					{
+						uint32_t canon_s = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+						if (has_decoration(cur_tid, DecorationArrayStride) &&
+						    (!canon_s || get_decoration(cur_tid, DecorationArrayStride) != canon_s))
+							SPIRV_CROSS_THROW("OpPtrAccessChain on a PhysicalStorageBuffer pointer to a vector array with a "
+							                  "non-canonical ArrayStride is not supported in MSL.");
+					}
+				}
+			}
+		}
+		return join("(*reinterpret_cast<", format_canonical_psb_pointer_type(base, ptr_type), ">(", intptr_expr, "))");
+	}
+	return join("(*reinterpret_cast<",
+	            is_physical_pointer(ptr_type) ? format_canonical_psb_pointer_type(base, ptr_type)
+	                                          : type_to_glsl(ptr_type, base),
+	            ">(", intptr_expr, "))");
+}
+
+void CompilerMSL::dereference_access_chain_base(uint32_t base, const SPIRType &pointee_type,
+                                                std::string &expr, bool &is_packed)
+{
+	const auto &base_t = expression_type(base);
+	if (is_physical_pointer(base_t) && base_t.parent_type && is_packed_vec3_psb_array_type(base_t.parent_type))
+	{
+		expr = join("(*reinterpret_cast<", format_psb_native_c_array_ptr_type(base, base_t, false, true),
+		            ">(", enclose_expression(expr), "))");
+		is_packed = true;
+		return;
+	}
+	expr = join("(", dereference_expression(pointee_type, expr), ")");
+}
+
+bool CompilerMSL::rewrite_psb_unsafe_array_lvalue_to_native_c_array(uint32_t chain_or_base_id, std::string &lval,
+                                                                   bool force_const)
+{
+	if (!chain_or_base_id)
+		return false;
+	ensure_psb_provenance_cache();
+	uint32_t root = chain_or_base_id;
+	uint32_t ptr_chain_root = 0;
+	for (uint32_t step = 0; step < 32 && root; step++)
+	{
+		if (should_dereference(root))
+			break;
+		auto dit = psb_def_inst.find(root);
+		if (dit == psb_def_inst.end())
+			return false;
+		const Instruction &inst = *dit->second;
+		Op op = static_cast<Op>(inst.op);
+		if ((op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) && inst.length >= 3 && !ptr_chain_root)
+		{
+			const auto &rt = expression_type(root);
+			if (is_physical_pointer(rt) && rt.parent_type && is_array(get<SPIRType>(rt.parent_type)) &&
+			    !is_runtime_size_array(get<SPIRType>(rt.parent_type)))
+				ptr_chain_root = root;
+		}
+		if ((op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain ||
+		     op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) &&
+		    inst.length >= 3)
+		{
+			root = stream(inst)[2];
+			continue;
+		}
+		return false;
+	}
+
+	uint32_t arr_ptr_id = 0;
+	bool use_root_prefix = false;
+	if (root && should_dereference(root))
+	{
+		const auto &root_t = expression_type(root);
+		if (is_physical_pointer(root_t) && root_t.parent_type && is_array(get<SPIRType>(root_t.parent_type)) &&
+		    !is_runtime_size_array(get<SPIRType>(root_t.parent_type)))
+		{
+			arr_ptr_id = root;
+			use_root_prefix = true;
+		}
+	}
+	if (!arr_ptr_id && ptr_chain_root)
+		arr_ptr_id = ptr_chain_root;
+	if (!arr_ptr_id)
+		return false;
+
+	const auto &arr_ptr_t = expression_type(arr_ptr_id);
+	const auto &pt = get<SPIRType>(arr_ptr_t.parent_type);
+	bool all_canon = true;
+	bool all_packed_vec3 = is_packed_vec3_psb_array_type(arr_ptr_t.parent_type);
+	if (!type_is_array_of_pointers(pt))
+	{
+		uint32_t cur_tid = arr_ptr_t.parent_type;
+		while (cur_tid && is_array(get<SPIRType>(cur_tid)))
+		{
+			if (has_decoration(cur_tid, DecorationArrayStride))
+			{
+				uint32_t dec_s = get_decoration(cur_tid, DecorationArrayStride);
+				uint32_t canon_s = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+				if (!canon_s || dec_s != canon_s)
+					all_canon = false;
+			}
+			cur_tid = get<SPIRType>(cur_tid).parent_type;
+		}
+		if (!all_canon && !all_packed_vec3)
+			return false;
+	}
+
+	const bool use_packed_vec3 = (!all_canon && all_packed_vec3);
+	if (use_root_prefix)
+	{
+		std::string base_expr = to_enclosed_expression(arr_ptr_id, false);
+		std::string prefix_deref = join("(*", base_expr, ")");
+		std::string prefix_paren_idx = join("(", base_expr, "[");
+		std::string prefix_raw_idx = join(base_expr, "[");
+		if (lval.compare(0, prefix_deref.size(), prefix_deref) == 0 && lval.size() > prefix_deref.size() &&
+		    lval[prefix_deref.size()] == '[')
+		{
+			std::string c_ptr_t = format_psb_native_c_array_ptr_type(arr_ptr_id, arr_ptr_t, force_const, use_packed_vec3);
+			lval = join("(*reinterpret_cast<", c_ptr_t, ">(", base_expr, "))", lval.substr(prefix_deref.size()));
+			return true;
+		}
+		if (!use_packed_vec3 && lval.compare(0, prefix_paren_idx.size(), prefix_paren_idx) == 0)
+		{
+			std::string c_ptr_t = format_psb_native_c_array_ptr_type(arr_ptr_id, arr_ptr_t, force_const, use_packed_vec3);
+			lval = join("(reinterpret_cast<", c_ptr_t, ">(", base_expr, ")[", lval.substr(prefix_paren_idx.size()));
+			return true;
+		}
+		if (!use_packed_vec3 && lval.compare(0, prefix_raw_idx.size(), prefix_raw_idx) == 0)
+		{
+			std::string c_ptr_t = format_psb_native_c_array_ptr_type(arr_ptr_id, arr_ptr_t, force_const, use_packed_vec3);
+			lval = join("reinterpret_cast<", c_ptr_t, ">(", base_expr, ")[", lval.substr(prefix_raw_idx.size()));
+			return true;
+		}
+	}
+
+	const std::string rcast_prefix = "(*reinterpret_cast<";
+	if (lval.compare(0, rcast_prefix.size(), rcast_prefix) == 0)
+	{
+		int angle = 1;
+		size_t i = rcast_prefix.size();
+		for (; i < lval.size() && angle > 0; i++)
+		{
+			if (lval[i] == '<')
+				angle++;
+			else if (lval[i] == '>')
+				angle--;
+		}
+		if (angle == 0 && i < lval.size() && lval[i] == '(')
+		{
+			std::string cast_t = lval.substr(rcast_prefix.size(), (i - 1) - rcast_prefix.size());
+			if (cast_t.find("spvUnsafeArray<") != std::string::npos)
+			{
+				int parens = 1;
+				size_t j = i + 1;
+				for (; j < lval.size() && parens > 0; j++)
+				{
+					if (lval[j] == '(')
+						parens++;
+					else if (lval[j] == ')')
+						parens--;
+				}
+				if (parens == 0 && j + 1 < lval.size() && lval[j] == ')' && lval[j + 1] == '[')
+				{
+					std::string inner_addr = lval.substr(i + 1, (j - 1) - (i + 1));
+					uint32_t cast_id = ptr_chain_root ? ptr_chain_root : arr_ptr_id;
+					const auto &cast_t_spv = expression_type(cast_id);
+					std::string c_ptr_t =
+					    format_psb_native_c_array_ptr_type(cast_id, cast_t_spv, force_const, use_packed_vec3);
+					lval = join("(*reinterpret_cast<", c_ptr_t, ">(", inner_addr, "))", lval.substr(j + 1));
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+void CompilerMSL::emit_psb_unaligned_byte_load(const std::string &dst_lval, const std::string &byte_ptr_expr,
+                                               uint32_t byte_off, const SPIRType &t, uint32_t tid,
+                                               const SPIRType *phys_t, bool m_packed, bool m_tr, bool is_vol,
+                                               const char *src_aq, uint32_t matrix_stride, uint32_t align_bytes,
+                                               bool dst_native_arr, bool in_struct, uint32_t depth)
+{
+	if (depth > 8)
+		SPIRV_CROSS_THROW("Unaligned PSB aggregate load recursion limit exceeded.");
+
+	auto make_byte_at = [&](uint32_t off) -> std::string {
+		return off ? join("(", byte_ptr_expr, " + ", off, "u)") : byte_ptr_expr;
+	};
+
+	if (!t.array.empty())
+	{
+		if (t.array_size_literal.size() != t.array.size() || !t.array_size_literal.back() || t.array.back() == 0)
+			SPIRV_CROSS_THROW("Unaligned PSB array load requires literal constant array extent.");
+		SPIRType elem_t = t;
+		uint32_t len = t.array.back();
+		uint32_t elem_tid = (tid && get<SPIRType>(tid).parent_type) ? uint32_t(get<SPIRType>(tid).parent_type) : 0u;
+		if (elem_tid)
+			elem_t = get<SPIRType>(elem_tid);
+		else
+		{
+			elem_t.array.pop_back();
+			elem_t.array_size_literal.pop_back();
+			elem_t.parent_type = 0;
+		}
+		SPIRType elem_phys_storage{ OpTypeVoid };
+		const SPIRType *elem_phys_t = peel_phys_array_type(phys_t, elem_t, elem_phys_storage);
+		uint32_t stride = 0u;
+		if (tid && has_decoration(tid, DecorationArrayStride))
+			stride = get_decoration(tid, DecorationArrayStride);
+		else if (tid && is_array(get<SPIRType>(tid)))
+			stride = get_unpadded_psb_array_stride_msl(tid, m_packed, m_tr);
+		if (!stride)
+			stride = get_declared_type_array_stride_msl(tid, &t, m_packed, m_tr);
+		uint32_t elem_align = align_bytes;
+		if (stride)
+		{
+			uint32_t a = align_bytes, b = stride;
+			while (b)
+			{
+				uint32_t r = a % b;
+				a = b;
+				b = r;
+			}
+			elem_align = a ? a : 1u;
+		}
+		const bool use_native_arr = dst_native_arr || type_is_array_of_pointers(t);
+		uint32_t pad_s = (in_struct && !elem_t.pointer && elem_t.array.empty())
+		                     ? padded_struct_array_stride(t, tid, phys_t ? phys_t : &t)
+		                     : 0u;
+		for (uint32_t i = 0; i < len; i++)
+		{
+			std::string elem_dst =
+			    use_native_arr ? join("(", dst_lval, ")[", i, "]") : join("(", dst_lval, ").elements[", i, "]");
+			if (pad_s != 0)
+				elem_dst = join("(", elem_dst, ").data");
+			emit_psb_unaligned_byte_load(elem_dst, byte_ptr_expr, byte_off + i * stride, elem_t, elem_tid,
+			                             elem_phys_t, m_packed, m_tr, is_vol, src_aq, matrix_stride, elem_align,
+			                             use_native_arr, in_struct, depth + 1);
+		}
+		return;
+	}
+
+	if (!t.pointer && t.basetype == SPIRType::Struct)
+	{
+		uint32_t running_off = 0;
+		for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+		{
+			uint32_t mbr_off = 0;
+			if (has_member_decoration(t.self, m, DecorationOffset))
+				mbr_off = type_struct_member_offset(t, m);
+			else
+			{
+				uint32_t a = std::max<uint32_t>(get_declared_struct_member_alignment_msl(t, m), 1u);
+				running_off = (running_off + a - 1u) & ~(a - 1u);
+				mbr_off = running_off;
+				running_off += get_declared_struct_member_size_msl(t, m);
+			}
+			const auto &mt = get<SPIRType>(t.member_types[m]);
+			uint32_t mp = get_extended_member_decoration(t.self, m, SPIRVCrossDecorationPhysicalTypeID);
+			const SPIRType *mpt = mp ? &get<SPIRType>(mp) : nullptr;
+			bool mpk = has_extended_member_decoration(t.self, m, SPIRVCrossDecorationPhysicalTypePacked);
+			bool mrow = has_member_decoration(t.self, m, DecorationRowMajor);
+			uint32_t m_mat_stride = has_member_decoration(t.self, m, DecorationMatrixStride)
+			                            ? get_member_decoration(t.self, m, DecorationMatrixStride)
+			                            : 0u;
+			bool mbr_native_arr = msl_options.force_native_arrays ||
+			                      has_member_decoration(t.self, m, DecorationOffset) ||
+			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
+			uint32_t mbr_align = mbr_off ? std::min(align_bytes, mbr_off & (~mbr_off + 1u)) : align_bytes;
+			emit_psb_unaligned_byte_load(join("(", dst_lval, ").", to_member_name(t, m)), byte_ptr_expr,
+			                             byte_off + mbr_off, mt, t.member_types[m], mpt, mpk, mrow, is_vol, src_aq,
+			                             m_mat_stride, mbr_align, mbr_native_arr, true, depth + 1);
+		}
+		return;
+	}
+
+	if (is_matrix(t))
+	{
+		uint32_t mem_cols = m_tr ? t.vecsize : t.columns;
+		uint32_t mem_rows = m_tr ? t.columns : t.vecsize;
+		uint32_t vec_stride =
+		    matrix_stride
+		        ? matrix_stride
+		        : ((tid && has_decoration(tid, DecorationMatrixStride))
+		               ? get_decoration(tid, DecorationMatrixStride)
+		               : ((t.width / 8u) * (m_packed ? mem_rows : (mem_rows == 3 ? 4u : mem_rows))));
+		SPIRType mem_mat_t = t;
+		mem_mat_t.columns = mem_cols;
+		mem_mat_t.vecsize = mem_rows;
+		mem_mat_t.array.clear();
+		mem_mat_t.array_size_literal.clear();
+		SPIRType mem_col_t = mem_mat_t;
+		mem_col_t.columns = 1;
+		std::string mem_mat_glsl = type_to_glsl(mem_mat_t);
+		std::string mem_col_glsl = type_to_glsl(mem_col_t);
+		SPIRType scalar_t = mem_col_t;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+
+		SmallVector<std::string> col_exprs;
+		col_exprs.reserve(mem_cols);
+		for (uint32_t col = 0; col < mem_cols; col++)
+		{
+			std::string c_byte = make_byte_at(byte_off + col * vec_stride);
+			if (mem_rows == 1)
+			{
+				col_exprs.push_back(join("*reinterpret_cast<", src_aq, " ", scalar_glsl, "*>(", c_byte, ")"));
+			}
+			else if (is_vol)
+			{
+				std::string vp = join("spvVMatSrc_", depth, "_", col);
+				add_variable(local_variable_names, block_names, vp);
+				statement(src_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", src_aq, " ",
+				          scalar_glsl, "*>(", c_byte, ");");
+				std::string cv = join(mem_col_glsl, "(");
+				for (uint32_t r = 0; r < mem_rows; r++)
+				{
+					if (r > 0)
+						cv += ", ";
+					cv += join(vp, "[", r, "]");
+				}
+				cv += ")";
+				col_exprs.push_back(std::move(cv));
+			}
+			else
+			{
+				col_exprs.push_back(join(mem_col_glsl, "(*reinterpret_cast<", src_aq, " packed_", mem_col_glsl,
+				                         "*>(", c_byte, "))"));
+			}
+		}
+		if (in_struct && phys_t && !is_matrix(*phys_t) && !phys_t->array.empty())
+		{
+			SPIRType vec_bt = *phys_t;
+			vec_bt.array.clear();
+			vec_bt.array_size_literal.clear();
+			statement("(", dst_lval, ")[0] = ", type_to_glsl(vec_bt), "(", col_exprs[0], ");");
+			return;
+		}
+		if (in_struct && m_packed)
+		{
+			for (uint32_t col = 0; col < mem_cols; col++)
+				statement("(", dst_lval, ")[", col, "] = packed_", mem_col_glsl, "(", col_exprs[col], ");");
+			return;
+		}
+		std::string mat_expr = join(mem_mat_glsl, "(", merge(col_exprs, ", "), ")");
+		if (m_tr)
+			mat_expr = join("transpose(", mat_expr, ")");
+		statement(dst_lval, " = ", mat_expr, ";");
+		return;
+	}
+
+	if (t.vecsize > 1)
+	{
+		std::string vec_glsl = type_to_glsl(t);
+		SPIRType scalar_t = t;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+		std::string byte_at = make_byte_at(byte_off);
+		std::string val_expr;
+		if (t.basetype == SPIRType::Boolean)
+		{
+			std::string remapped_t = in_struct ? join("short", t.vecsize) : vec_glsl;
+			std::string vp = join("spvVBoolSrc_", depth);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " short* ", vp, " = reinterpret_cast<", src_aq, " short*>(", byte_at, ");");
+			val_expr = join(remapped_t, "(");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+			{
+				if (c > 0)
+					val_expr += ", ";
+				val_expr += in_struct ? join(vp, "[", c, "]") : join("bool(", vp, "[", c, "])");
+			}
+			val_expr += ")";
+			statement(dst_lval, " = ", val_expr, ";");
+			return;
+		}
+		if (t.width == 64 && align_bytes < 8u)
+		{
+			std::string vp = join("spvV64Src_", depth);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " uint* ", vp, " = reinterpret_cast<", src_aq, " uint*>(", byte_at, ");");
+			val_expr = join(vec_glsl, "(");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+			{
+				if (c > 0)
+					val_expr += ", ";
+				val_expr += join("as_type<", scalar_glsl, ">(uint2(", vp, "[", c * 2u, "], ", vp, "[", c * 2u + 1u, "]))");
+			}
+			val_expr += ")";
+		}
+		else if (is_vol || t.width == 64)
+		{
+			std::string vp = join("spvVVecSrc_", depth);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", src_aq, " ",
+			          scalar_glsl, "*>(", byte_at, ");");
+			val_expr = join(vec_glsl, "(");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+			{
+				if (c > 0)
+					val_expr += ", ";
+				val_expr += join(vp, "[", c, "]");
+			}
+			val_expr += ")";
+		}
+		else
+		{
+			val_expr = join(vec_glsl, "(*reinterpret_cast<", src_aq, " packed_", vec_glsl, "*>(", byte_at, "))");
+		}
+		if (in_struct && phys_t && phys_t->vecsize > 4)
+			statement("(", dst_lval, ").data = ", val_expr, ";");
+		else if (in_struct && m_packed)
+			statement(dst_lval, " = packed_", vec_glsl, "(", val_expr, ");");
+		else
+			statement(dst_lval, " = ", val_expr, ";");
+		return;
+	}
+
+	std::string scalar_glsl = (in_struct && t.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(t);
+	std::string byte_at = make_byte_at(byte_off);
+	std::string ptr_cast_t = t.pointer ? join(scalar_glsl, " ", src_aq, "*") : join(src_aq, " ", scalar_glsl, "*");
+	std::string val_expr;
+	if ((t.pointer || t.width == 64) && align_bytes < 8u)
+	{
+		std::string u64_expr;
+		if (is_vol)
+		{
+			std::string vp = join("spvVS64Src_", depth);
+			add_variable(local_variable_names, block_names, vp);
+			statement(src_aq, " uint* ", vp, " = reinterpret_cast<", src_aq, " uint*>(", byte_at, ");");
+			u64_expr = join("as_type<ulong>(uint2(", vp, "[0], ", vp, "[1]))");
+		}
+		else
+		{
+			u64_expr = join("as_type<ulong>(*reinterpret_cast<", src_aq, " packed_uint2*>(", byte_at, "))");
+		}
+		if (t.pointer)
+			val_expr = join("((", scalar_glsl, ")(", u64_expr, "))");
+		else if (t.basetype == SPIRType::UInt64)
+			val_expr = std::move(u64_expr);
+		else
+			val_expr = join("as_type<", scalar_glsl, ">(", u64_expr, ")");
+	}
+	else if (in_struct && phys_t && phys_t->vecsize > 4)
+	{
+		statement("(", dst_lval, ").data = (*reinterpret_cast<", ptr_cast_t, ">(", byte_at, "));");
+		return;
+	}
+	else
+	{
+		val_expr = join("(*reinterpret_cast<", ptr_cast_t, ">(", byte_at, "))");
+	}
+	statement(dst_lval, " = ", val_expr, ";");
+}
+
+void CompilerMSL::emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr, uint32_t byte_off,
+                                                const std::string &src_rval, const SPIRType &t, uint32_t tid,
+                                                const SPIRType *phys_t, bool m_packed, bool m_tr, bool is_vol,
+                                                const char *dst_aq, uint32_t matrix_stride, uint32_t align_bytes,
+                                                bool src_native_arr, bool in_struct, uint32_t depth)
+{
+	if (depth > 8)
+		SPIRV_CROSS_THROW("Unaligned PSB aggregate store recursion limit exceeded.");
+
+	auto make_byte_at = [&](uint32_t off) -> std::string {
+		return off ? join("(", byte_ptr_expr, " + ", off, "u)") : byte_ptr_expr;
+	};
+
+	if (!t.array.empty())
+	{
+		if (t.array_size_literal.size() != t.array.size() || !t.array_size_literal.back() || t.array.back() == 0)
+			SPIRV_CROSS_THROW("Unaligned PSB array store requires literal constant array extent.");
+		SPIRType elem_t = t;
+		uint32_t len = t.array.back();
+		uint32_t elem_tid = (tid && get<SPIRType>(tid).parent_type) ? uint32_t(get<SPIRType>(tid).parent_type) : 0u;
+		if (elem_tid)
+			elem_t = get<SPIRType>(elem_tid);
+		else
+		{
+			elem_t.array.pop_back();
+			elem_t.array_size_literal.pop_back();
+			elem_t.parent_type = 0;
+		}
+		SPIRType elem_phys_storage{ OpTypeVoid };
+		const SPIRType *elem_phys_t = peel_phys_array_type(phys_t, elem_t, elem_phys_storage);
+		uint32_t stride = 0u;
+		if (tid && has_decoration(tid, DecorationArrayStride))
+			stride = get_decoration(tid, DecorationArrayStride);
+		else if (tid && is_array(get<SPIRType>(tid)))
+			stride = get_unpadded_psb_array_stride_msl(tid, m_packed, m_tr);
+		if (!stride)
+			stride = get_declared_type_array_stride_msl(tid, &t, m_packed, m_tr);
+		uint32_t elem_align = align_bytes;
+		if (stride)
+		{
+			uint32_t a = align_bytes, b = stride;
+			while (b)
+			{
+				uint32_t r = a % b;
+				a = b;
+				b = r;
+			}
+			elem_align = a ? a : 1u;
+		}
+		const bool use_native_arr = src_native_arr || type_is_array_of_pointers(t);
+		uint32_t pad_s = (in_struct && !elem_t.pointer && elem_t.array.empty())
+		                     ? padded_struct_array_stride(t, tid, phys_t ? phys_t : &t)
+		                     : 0u;
+		for (uint32_t i = 0; i < len; i++)
+		{
+			std::string elem_src =
+			    use_native_arr ? join("(", src_rval, ")[", i, "]") : join("(", src_rval, ").elements[", i, "]");
+			if (pad_s != 0)
+				elem_src = join("(", elem_src, ").data");
+			emit_psb_unaligned_byte_store(byte_ptr_expr, byte_off + i * stride, elem_src, elem_t, elem_tid,
+			                              elem_phys_t, m_packed, m_tr, is_vol, dst_aq, matrix_stride, elem_align,
+			                              use_native_arr, in_struct, depth + 1);
+		}
+		return;
+	}
+
+	if (!t.pointer && t.basetype == SPIRType::Struct)
+	{
+		uint32_t running_off = 0;
+		for (uint32_t m = 0; m < uint32_t(t.member_types.size()); m++)
+		{
+			uint32_t mbr_off = 0;
+			if (has_member_decoration(t.self, m, DecorationOffset))
+				mbr_off = type_struct_member_offset(t, m);
+			else
+			{
+				uint32_t a = std::max<uint32_t>(get_declared_struct_member_alignment_msl(t, m), 1u);
+				running_off = (running_off + a - 1u) & ~(a - 1u);
+				mbr_off = running_off;
+				running_off += get_declared_struct_member_size_msl(t, m);
+			}
+			const auto &mt = get<SPIRType>(t.member_types[m]);
+			uint32_t mp = get_extended_member_decoration(t.self, m, SPIRVCrossDecorationPhysicalTypeID);
+			const SPIRType *mpt = mp ? &get<SPIRType>(mp) : nullptr;
+			bool mpk = has_extended_member_decoration(t.self, m, SPIRVCrossDecorationPhysicalTypePacked);
+			bool mrow = has_member_decoration(t.self, m, DecorationRowMajor);
+			uint32_t m_mat_stride = has_member_decoration(t.self, m, DecorationMatrixStride)
+			                            ? get_member_decoration(t.self, m, DecorationMatrixStride)
+			                            : 0u;
+			bool mbr_native_arr = msl_options.force_native_arrays ||
+			                      has_member_decoration(t.self, m, DecorationOffset) ||
+			                      has_extended_member_decoration(t.self, m, SPIRVCrossDecorationResourceIndexPrimary);
+			uint32_t mbr_align = mbr_off ? std::min(align_bytes, mbr_off & (~mbr_off + 1u)) : align_bytes;
+			emit_psb_unaligned_byte_store(byte_ptr_expr, byte_off + mbr_off,
+			                              join("(", src_rval, ").", to_member_name(t, m)), mt, t.member_types[m], mpt,
+			                              mpk, mrow, is_vol, dst_aq, m_mat_stride, mbr_align, mbr_native_arr, true,
+			                              depth + 1);
+		}
+		return;
+	}
+
+	if (is_matrix(t))
+	{
+		uint32_t mem_cols = m_tr ? t.vecsize : t.columns;
+		uint32_t mem_rows = m_tr ? t.columns : t.vecsize;
+		uint32_t vec_stride =
+		    matrix_stride
+		        ? matrix_stride
+		        : ((tid && has_decoration(tid, DecorationMatrixStride))
+		               ? get_decoration(tid, DecorationMatrixStride)
+		               : ((t.width / 8u) * (m_packed ? mem_rows : (mem_rows == 3 ? 4u : mem_rows))));
+		SPIRType mem_mat_t = t;
+		mem_mat_t.columns = mem_cols;
+		mem_mat_t.vecsize = mem_rows;
+		mem_mat_t.array.clear();
+		mem_mat_t.array_size_literal.clear();
+		SPIRType mem_col_t = mem_mat_t;
+		mem_col_t.columns = 1;
+		std::string mem_mat_glsl = type_to_glsl(mem_mat_t);
+		std::string mem_col_glsl = type_to_glsl(mem_col_t);
+		SPIRType scalar_t = mem_col_t;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+
+		std::string mv = join("spvMByteVal_", depth);
+		add_variable(local_variable_names, block_names, mv);
+		if (in_struct && phys_t && !is_matrix(*phys_t) && !phys_t->array.empty())
+		{
+			std::string c_byte = make_byte_at(byte_off);
+			if (is_vol)
+			{
+				std::string vp = join("spvVMByteDst_", depth);
+				add_variable(local_variable_names, block_names, vp);
+				statement(dst_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", dst_aq, " ", scalar_glsl, "*>(",
+				          c_byte, ");");
+				for (uint32_t r = 0; r < mem_rows; r++)
+					statement(vp, "[", r, "] = ((", src_rval, ")[0])[", r, "];");
+			}
+			else
+			{
+				statement("*reinterpret_cast<", dst_aq, " packed_", mem_col_glsl, "*>(", c_byte, ") = packed_",
+				          mem_col_glsl, "((", src_rval, ")[0]);");
+			}
+			return;
+		}
+		if (in_struct && m_packed)
+		{
+			for (uint32_t col = 0; col < mem_cols; col++)
+			{
+				std::string c_byte = make_byte_at(byte_off + col * vec_stride);
+				if (mem_rows == 1)
+					statement("*reinterpret_cast<", dst_aq, " ", scalar_glsl, "*>(", c_byte, ") = (", src_rval, ")[",
+					          col, "];");
+				else if (is_vol)
+				{
+					std::string vp = join("spvVMByteDst_", depth, "_", col);
+					add_variable(local_variable_names, block_names, vp);
+					statement(dst_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", dst_aq, " ", scalar_glsl,
+					          "*>(", c_byte, ");");
+					for (uint32_t r = 0; r < mem_rows; r++)
+						statement(vp, "[", r, "] = ((", src_rval, ")[", col, "])[", r, "];");
+				}
+				else
+					statement("*reinterpret_cast<", dst_aq, " packed_", mem_col_glsl, "*>(", c_byte, ") = packed_",
+					          mem_col_glsl, "((", src_rval, ")[", col, "]);");
+			}
+			return;
+		}
+		std::string mat_rhs = m_tr ? join("transpose(", src_rval, ")") : src_rval;
+		statement("const ", mem_mat_glsl, " ", mv, " = ", mat_rhs, ";");
+		for (uint32_t col = 0; col < mem_cols; col++)
+		{
+			std::string c_byte = make_byte_at(byte_off + col * vec_stride);
+			if (mem_rows == 1)
+				statement("*reinterpret_cast<", dst_aq, " ", scalar_glsl, "*>(", c_byte, ") = ", mv, "[", col, "];");
+			else if (is_vol)
+			{
+				std::string vp = join("spvVMByteDst_", depth, "_", col);
+				add_variable(local_variable_names, block_names, vp);
+				statement(dst_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", dst_aq, " ", scalar_glsl, "*>(",
+				          c_byte, ");");
+				for (uint32_t r = 0; r < mem_rows; r++)
+					statement(vp, "[", r, "] = ", mv, "[", col, "][", r, "];");
+			}
+			else
+				statement("*reinterpret_cast<", dst_aq, " packed_", mem_col_glsl, "*>(", c_byte, ") = packed_",
+				          mem_col_glsl, "(", mv, "[", col, "]);");
+		}
+		return;
+	}
+
+	std::string src_val = (in_struct && phys_t && phys_t->vecsize > 4) ? join("(", src_rval, ").data") : src_rval;
+	std::string byte_at = make_byte_at(byte_off);
+	if (t.vecsize > 1)
+	{
+		std::string vec_glsl = type_to_glsl(t);
+		SPIRType scalar_t = t;
+		scalar_t.vecsize = 1;
+		std::string scalar_glsl = type_to_glsl(scalar_t);
+		if (t.basetype == SPIRType::Boolean)
+		{
+			std::string rv = join("spvVBoolVal_", depth);
+			std::string vp = join("spvVBoolDst_", depth);
+			add_variable(local_variable_names, block_names, rv);
+			add_variable(local_variable_names, block_names, vp);
+			statement(dst_aq, " short* ", vp, " = reinterpret_cast<", dst_aq, " short*>(", byte_at, ");");
+			statement("const short", t.vecsize, " ", rv, " = short", t.vecsize, "(", src_val, ");");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+				statement(vp, "[", c, "] = ", rv, "[", c, "];");
+			return;
+		}
+		if (t.width == 64 && align_bytes < 8u)
+		{
+			std::string rv = join("spvV64Val_", depth);
+			std::string vp = join("spvV64Dst_", depth);
+			add_variable(local_variable_names, block_names, rv);
+			add_variable(local_variable_names, block_names, vp);
+			statement(dst_aq, " uint* ", vp, " = reinterpret_cast<", dst_aq, " uint*>(", byte_at, ");");
+			statement("const ", vec_glsl, " ", rv, " = ", vec_glsl, "(", src_val, ");");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+			{
+				std::string u2 = join("as_type<uint2>(", rv, "[", c, "])");
+				statement(vp, "[", c * 2u, "] = ", u2, ".x;");
+				statement(vp, "[", c * 2u + 1u, "] = ", u2, ".y;");
+			}
+			return;
+		}
+		if (is_vol || t.width == 64)
+		{
+			std::string rv = join("spvVVecVal_", depth);
+			std::string vp = join("spvVVecDst_", depth);
+			add_variable(local_variable_names, block_names, rv);
+			add_variable(local_variable_names, block_names, vp);
+			statement(dst_aq, " ", scalar_glsl, "* ", vp, " = reinterpret_cast<", dst_aq, " ", scalar_glsl, "*>(",
+			          byte_at, ");");
+			statement("const ", vec_glsl, " ", rv, " = ", vec_glsl, "(", src_val, ");");
+			for (uint32_t c = 0; c < t.vecsize; c++)
+				statement(vp, "[", c, "] = ", rv, "[", c, "];");
+			return;
+		}
+		statement("*reinterpret_cast<", dst_aq, " packed_", vec_glsl, "*>(", byte_at, ") = packed_", vec_glsl, "(",
+		          src_val, ");");
+		return;
+	}
+
+	std::string scalar_glsl = (in_struct && t.basetype == SPIRType::Boolean) ? std::string("short") : type_to_glsl(t);
+	std::string ptr_cast_t = t.pointer ? join(scalar_glsl, " ", dst_aq, "*") : join(dst_aq, " ", scalar_glsl, "*");
+	if ((t.pointer || t.width == 64) && align_bytes < 8u)
+	{
+		std::string u64_src = t.pointer ? join("ulong(", src_val, ")")
+		                                : (t.basetype == SPIRType::UInt64 ? src_val : join("as_type<ulong>(", src_val, ")"));
+		if (is_vol)
+		{
+			std::string rv = join("spvVS64Val_", depth);
+			std::string vp = join("spvVS64Dst_", depth);
+			add_variable(local_variable_names, block_names, rv);
+			add_variable(local_variable_names, block_names, vp);
+			statement(dst_aq, " uint* ", vp, " = reinterpret_cast<", dst_aq, " uint*>(", byte_at, ");");
+			statement("const uint2 ", rv, " = as_type<uint2>(", u64_src, ");");
+			statement(vp, "[0] = ", rv, ".x;");
+			statement(vp, "[1] = ", rv, ".y;");
+		}
+		else
+		{
+			statement("*reinterpret_cast<", dst_aq, " packed_uint2*>(", byte_at, ") = packed_uint2(as_type<uint2>(",
+			          u64_src, "));");
+		}
+		return;
+	}
+	statement("*reinterpret_cast<", ptr_cast_t, ">(", byte_at, ") = ", src_val, ";");
+}
+
+// True when every use of `id` is address-only (OpConvertPtrToU, OpBitcast to a non-pointer, OpPtrEqual/NotEqual/Diff) or flows
+// (OpSelect/OpPhi/OpCopyObject) into values that are themselves address-only. Such a pointer never needs a canonical MSL type, so
+// escaping its packed/RowMajor/non-canonical lvalue must not be refused. Any dereference, store, call argument or return counts as
+// a real use and keeps the refusal.
+bool CompilerMSL::is_psb_address_only_value(uint32_t id)
+{
+	if (!psb_addr_only_ready)
+	{
+		psb_addr_only_ready = true;
+		std::unordered_map<uint32_t, uint32_t> real_uses;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> flows;
+		ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &fn) {
+			for (uint32_t bid : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const auto &phi : blk.phi_variables)
+					flows[phi.local_variable].push_back(phi.function_variable);
+				if (blk.terminator == SPIRBlock::Return && blk.return_value)
+					real_uses[blk.return_value]++;
+				for (const auto &inst : blk.ops)
+				{
+					const uint32_t *iops = stream(inst);
+					Op iop = static_cast<Op>(inst.op);
+					bool has_res = false, has_rt = false;
+					spv::HasResultAndType(iop, &has_res, &has_rt);
+					uint32_t first = (has_res ? 1u : 0u) + (has_rt ? 1u : 0u);
+					if (iop == OpConvertPtrToU || iop == OpPtrEqual || iop == OpPtrNotEqual || iop == OpPtrDiff ||
+					    (iop == OpBitcast && inst.length >= 3 && !is_pointer(get<SPIRType>(iops[0]))))
+						continue;
+					if (iop == OpSelect && inst.length >= 5)
+					{
+						flows[iops[3]].push_back(iops[1]);
+						flows[iops[4]].push_back(iops[1]);
+						continue;
+					}
+					if (iop == OpCopyObject && inst.length >= 3)
+					{
+						flows[iops[2]].push_back(iops[1]);
+						continue;
+					}
+					for (uint32_t k = first; k < inst.length; k++)
+						real_uses[iops[k]]++;
+				}
+			}
+		});
+		for (auto &ru : real_uses)
+			psb_not_addr_only.insert(ru.first);
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (auto &f : flows)
+			{
+				if (psb_not_addr_only.count(f.first))
+					continue;
+				for (uint32_t consumer : f.second)
+					if (psb_not_addr_only.count(consumer))
+					{
+						psb_not_addr_only.insert(f.first);
+						changed = true;
+						break;
+					}
+			}
+		}
+	}
+	return psb_not_addr_only.count(id) == 0;
+}
+
 string CompilerMSL::to_pointer_expression_impl(uint32_t id, bool enclosed, bool register_expression_read)
 {
 	const auto &type = expression_type(id);
+	if (can_reinterpret_psb_lvalue_to_canonical_pointer(id, type))
+	{
+		std::string addr = address_of_expression(to_enclosed_expression(id, register_expression_read));
+		std::string target_ptr = format_canonical_psb_pointer_type(id, type);
+		return join("reinterpret_cast<", target_ptr, ">(", addr, ")");
+	}
+	if (is_physical_pointer(type) && !should_dereference(id))
+	{
+		const auto *pe = maybe_get<SPIRExpression>(id);
+		bool noncanon_psb_arr = false;
+		if (type.parent_type && is_array(get<SPIRType>(type.parent_type)) &&
+		    !is_packed_vec3_psb_array_type(type.parent_type))
+		{
+			uint32_t cur_tid = type.parent_type;
+			while (cur_tid && is_array(get<SPIRType>(cur_tid)))
+			{
+				if (has_decoration(cur_tid, DecorationArrayStride))
+				{
+					uint32_t dec_s = get_decoration(cur_tid, DecorationArrayStride);
+					uint32_t canon_s = get_unpadded_psb_array_stride_msl(cur_tid, false, false);
+					if (!canon_s || dec_s != canon_s)
+					{
+						noncanon_psb_arr = true;
+						break;
+					}
+				}
+				cur_tid = get<SPIRType>(cur_tid).parent_type;
+			}
+		}
+		if (!psb_addr_only_escape && !is_psb_address_only_value(id) &&
+		    (has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked) ||
+		    has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID) ||
+		    has_decoration(id, DecorationRowMajor) ||
+		    (pe && pe->need_transpose) ||
+		    noncanon_psb_arr))
+		{
+			SPIRV_CROSS_THROW(
+			    "Cannot escape packed, transposed (RowMajor), or non-canonically strided "
+			    "PhysicalStorageBuffer member pointer as a canonical MSL pointer value.");
+		}
+	}
 	if (is_physical_pointer(type) && type.parent_type && is_array(get<SPIRType>(type.parent_type)) &&
 	    expression_is_lvalue(id) && !should_dereference(id))
 	{
@@ -22087,6 +28170,8 @@ uint32_t CompilerMSL::get_declared_struct_size_msl(const SPIRType &struct_type) 
 		uint32_t mbr_alignment = get_declared_struct_member_alignment_msl(struct_type, i);
 		alignment = max(alignment, mbr_alignment);
 	}
+	if (has_extended_decoration(struct_type.self, SPIRVCrossDecorationPackedStructAlignment))
+		alignment = max(alignment, get_extended_decoration(struct_type.self, SPIRVCrossDecorationPackedStructAlignment));
 
 	// Last member will always be matched to the final Offset decoration, but size of struct in MSL now depends
 	// on physical size in MSL, and the size of the struct itself is then aligned to struct alignment.
@@ -22101,6 +28186,11 @@ uint32_t CompilerMSL::get_physical_type_id_stride(TypeID type_id) const
 	// This should only be relevant for plain types such as scalars and vectors?
 	// If we're pointing to a struct, it will recursively pick up packed/row-major state.
 	return get_declared_type_size_msl(type_id, nullptr, false, false);
+}
+
+bool CompilerMSL::should_force_ptr_chain_pointer_arith(TypeID pointee_type_id, uint32_t) const
+{
+	return is_packed_vec3_psb_array_type(pointee_type_id);
 }
 
 // Returns the byte size of a struct member.
@@ -22233,6 +28323,8 @@ uint32_t CompilerMSL::get_declared_type_alignment_msl(TypeID type_id, const SPIR
 		uint32_t alignment = 1;
 		for (uint32_t i = 0; i < type.member_types.size(); i++)
 			alignment = max(alignment, uint32_t(get_declared_struct_member_alignment_msl(type, i)));
+		if (has_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment))
+			alignment = max(alignment, get_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment));
 		return alignment;
 	}
 
@@ -22402,7 +28494,10 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		break;
 
 	case OpStore:
-		check_resource_write(args[0]);
+	case OpCopyMemory:
+	case OpCopyMemorySized:
+		if (length >= 1)
+			check_resource_write(args[0]);
 		break;
 
 	// Emulate texture2D atomic operations

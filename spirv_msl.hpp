@@ -906,6 +906,7 @@ protected:
 		SPVFuncImplMulExtended,
 		SPVFuncImplSetMeshOutputsEXT,
 		SPVFuncImplAssume,
+		SPVFuncImplLaunderPtr,
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too
@@ -959,6 +960,11 @@ protected:
 	std::string format_canonical_psb_pointer_type(uint32_t id, const SPIRType &ptr_type);
 	std::string format_psb_native_c_array_ptr_type(uint32_t id, const SPIRType &ptr_type, bool force_const = false,
 	                                               bool packed_elem = false);
+	std::string ptr_chain_stride_cast_expression(uint32_t base, const SPIRType &ptr_type,
+	                                             const SPIRType &pointee_type, const std::string &intptr_expr,
+	                                             bool cast_to_packed_vec, bool &is_packed) override;
+	void dereference_access_chain_base(uint32_t base, const SPIRType &pointee_type, std::string &expr,
+	                                   bool &is_packed) override;
 	uint32_t get_unpadded_psb_array_stride_msl(uint32_t arr_tid, bool is_packed, bool row_major) const;
 	bool is_packed_vec3_psb_array_type(uint32_t arr_tid) const;
 	bool is_psb_array_element_chain(uint32_t cid) const;
@@ -1123,6 +1129,7 @@ protected:
 	std::string to_buffer_size_expression(uint32_t id);
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
+	bool is_ray_tracing_stage() const;
 	bool is_intersection_function_stage() const;
 	bool is_direct_input_builtin(BuiltIn builtin);
 	std::string builtin_qualifier(BuiltIn builtin);
@@ -1144,6 +1151,7 @@ protected:
 	uint32_t get_physical_tess_level_array_size(BuiltIn builtin) const;
 
 	uint32_t get_physical_type_id_stride(TypeID type_id) const override;
+	bool should_force_ptr_chain_pointer_arith(TypeID pointee_type_id, uint32_t requested_stride) const override;
 
 	// MSL packing rules. These compute the effective packing rules as observed by the MSL compiler in the MSL output.
 	// These values can change depending on various extended decorations which control packing rules.
@@ -1170,6 +1178,8 @@ protected:
 
 	std::string to_component_argument(uint32_t id);
 	void align_struct(SPIRType &ib_type, std::unordered_set<uint32_t> &aligned_structs);
+	bool struct_member_overruns_next_offset(const SPIRType &type, uint32_t index, uint32_t spirv_offset,
+	                                        uint32_t spirv_offset_next) const;
 	void mark_scalar_layout_structs(const SPIRType &ib_type);
 	void mark_struct_members_packed(const SPIRType &type);
 	void ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t index);
@@ -1279,6 +1289,15 @@ protected:
 	bool has_propagated_device_pointer_qualifiers(uint32_t id) const;
 	void analyze_physical_storage_buffer_immutability();
 	void analyze_storage_buffer_pointer_qualifiers();
+	void analyze_physical_storage_buffer_alignment();
+	void pack_psb_struct_for_max_alignment(SPIRType &type, uint32_t max_align,
+	                                       std::unordered_map<uint32_t, uint32_t> &visited_align);
+	std::unordered_map<uint32_t, uint32_t> psb_struct_max_align;
+	void analyze_aliased_structs();
+	void mark_struct_may_alias_recursive(uint32_t type_id, std::unordered_set<uint32_t> &visited);
+	std::unordered_set<uint32_t> discrete_aliased_launder_vars;
+	SmallVector<uint32_t> discrete_launder_emitted;
+	std::unordered_set<uint32_t> demoted_device_ubo_ids;
 
 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
 	bool access_chain_target_is_native_c_array(uint32_t base, const SPIRType *type,
@@ -1414,7 +1433,19 @@ protected:
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
+	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
+	std::vector<uint32_t> rt_mutable_load_dependees;
+	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
+	const Instruction *current_store_instruction = nullptr;
+	const Instruction *current_load_instruction = nullptr;
+	std::unordered_map<uint32_t, uint32_t> psb_load_alignment;
+	std::unordered_set<uint32_t> psb_volatile_loads;
+	mutable bool aliased_binding_buffers_computed = false;
+	mutable std::unordered_set<uint32_t> aliased_binding_buffer_vars;
+	bool is_aliased_binding_buffer_var(uint32_t var_id) const;
+	bool try_emit_unaligned_raw_psb_load(const Instruction &instruction);
+	bool try_emit_unaligned_raw_psb_store(const Instruction &instruction);
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
 	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
@@ -1461,9 +1492,17 @@ protected:
 	std::unordered_set<uint32_t> volatile_ssbo_ptr_exprs;
 	std::unordered_set<uint32_t> coherent_ssbo_ptr_exprs;
 	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ssbo_select_branches;
+	std::unordered_set<uint64_t> volatile_ssbo_struct_members;
+	std::unordered_set<uint64_t> coherent_ssbo_struct_members;
 	std::unordered_set<uint64_t> volatile_psb_struct_members;
 	std::unordered_set<uint64_t> coherent_psb_struct_members;
 	std::unordered_set<uint64_t> const_psb_struct_members;
+	// Set while OpConvertPtrToU/OpBitcast take the address of a PSB lvalue only to reinterpret it as a raw integer or
+	// differently typed pointer; layout (packed/RowMajor/non-canonical stride) is irrelevant then, so no escape refusal.
+	bool psb_addr_only_escape = false;
+	bool psb_addr_only_ready = false;
+	std::unordered_set<uint32_t> psb_not_addr_only;
+	bool is_psb_address_only_value(uint32_t id);
 	std::unordered_set<uint32_t> pull_model_inputs;
 	std::unordered_set<uint32_t> recursive_inputs;
 
@@ -1507,6 +1546,7 @@ protected:
 	bool suppress_missing_prototypes = false;
 	bool suppress_incompatible_pointer_types_discard_qualifiers = false;
 	bool suppress_sometimes_unitialized = false;
+	bool suppress_address_of_packed_member = false;
 
 	void add_spv_func_and_recompile(SPVFuncImpl spv_func);
 

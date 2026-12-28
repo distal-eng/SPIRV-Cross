@@ -806,6 +806,12 @@ protected:
 	// Only meaningful on backends with physical pointer support ala MSL.
 	// Relevant for PtrAccessChain / BDA.
 	virtual uint32_t get_physical_type_id_stride(TypeID type_id) const;
+	virtual bool should_force_ptr_chain_pointer_arith(TypeID pointee_type_id, uint32_t requested_stride) const
+	{
+		(void)pointee_type_id;
+		(void)requested_stride;
+		return false;
+	}
 
 	StorageClass get_expression_effective_storage_class(uint32_t ptr);
 	virtual bool access_chain_needs_stage_io_builtin_translation(uint32_t base);
@@ -869,6 +875,11 @@ protected:
 	static bool needs_enclose_expression(const std::string &expr);
 	std::string enclose_expression(const std::string &expr);
 	std::string dereference_expression(const SPIRType &expression_type, const std::string &expr);
+	virtual std::string ptr_chain_stride_cast_expression(uint32_t base, const SPIRType &ptr_type,
+	                                                     const SPIRType &pointee_type, const std::string &intptr_expr,
+	                                                     bool cast_to_packed_vec, bool &is_packed);
+	virtual void dereference_access_chain_base(uint32_t base, const SPIRType &pointee_type, std::string &expr,
+	                                           bool &is_packed);
 	std::string address_of_expression(const std::string &expr);
 	void strip_enclosed_expression(std::string &expr);
 	std::string to_member_name(const SPIRType &type, uint32_t index);

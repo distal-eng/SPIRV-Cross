@@ -5511,6 +5511,23 @@ string CompilerGLSL::dereference_expression(const SPIRType &expr_type, const std
 		return expr;
 }
 
+string CompilerGLSL::ptr_chain_stride_cast_expression(uint32_t, const SPIRType &ptr_type, const SPIRType &pointee_type,
+                                                      const string &intptr_expr, bool cast_to_packed_vec,
+                                                      bool &is_packed)
+{
+	if (cast_to_packed_vec)
+	{
+		is_packed = true;
+		return join("(*reinterpret_cast<device packed_", type_to_glsl(pointee_type), " *>(", intptr_expr, "))");
+	}
+	return join("(*reinterpret_cast<", type_to_glsl(ptr_type), ">(", intptr_expr, "))");
+}
+
+void CompilerGLSL::dereference_access_chain_base(uint32_t, const SPIRType &pointee_type, string &expr, bool &)
+{
+	expr = join("(", dereference_expression(pointee_type, expr), ")");
+}
+
 string CompilerGLSL::address_of_expression(const std::string &expr)
 {
 	if (expr.size() > 3 && expr[0] == '(' && expr[1] == '*' && expr.back() == ')')
@@ -5556,8 +5573,12 @@ string CompilerGLSL::to_unpacked_expression(uint32_t id, bool register_expressio
 
 	if (!need_transpose && (is_remapped || is_packed))
 	{
+		const auto &expr_t = expression_type(id);
+		const auto &target_t = (is_pointer(expr_t) && !should_dereference(id))
+		                           ? get_pointee_type(expression_type_id(id))
+		                           : expr_t;
 		return unpack_expression_type(to_expression(id, register_expression_read),
-		                              get_pointee_type(expression_type_id(id)),
+		                              target_t,
 		                              get_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID),
 		                              has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked), false);
 	}
@@ -10883,6 +10904,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 	    (((flags & ACCESS_CHAIN_FORCE_COMPOSITE_BIT) || !is_pointer(get<SPIRType>(type_id))) ?
 	     &get<SPIRType>(type_id) : &get_pointee_type(type_id));
 
+	bool base_is_packed = false;
 	if (!backend.native_pointers)
 	{
 		if (ptr_chain)
@@ -10894,7 +10916,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			expr = dereference_expression(get<SPIRType>(type_id), expr);
 	}
 	else if (should_dereference(base) && (type->basetype != SPIRType::Struct || is_array(*type)) && !ptr_chain)
-		expr = join("(", dereference_expression(*type, expr), ")");
+		dereference_access_chain_base(base, *type, expr, base_is_packed);
 
 	bool access_chain_is_arrayed = expr.find_first_of('[') != string::npos;
 	// A pointer loaded from memory is a new pointer, so an OpPtrAccessChain on it
@@ -10906,7 +10928,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			access_chain_is_arrayed = false;
 	}
 	bool row_major_matrix_needs_conversion = is_non_native_row_major_matrix(base);
-	bool is_packed = has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
+	bool is_packed = base_is_packed || has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
 	uint32_t physical_type = get_extended_decoration(base, SPIRVCrossDecorationPhysicalTypeID);
 	bool is_invariant = has_decoration(base, DecorationInvariant);
 	bool relaxed_precision = has_decoration(base, DecorationRelaxedPrecision);
@@ -10934,7 +10956,10 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		access_chain_internal_append_index(expr, base, type, mod_flags, access_chain_is_arrayed, index,
 		                                   offset_member, deref_base);
 		if (check_physical_type_cast(expr, type, physical_type))
+		{
 			physical_type = 0;
+			is_packed = false;
+		}
 	};
 
 	for (uint32_t i = 0; i < count; i++)
@@ -11038,6 +11063,10 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					{
 						expr = join("*reinterpret_cast<", type_to_glsl(ptr_type), ">(", intptr_expr, ")");
 					}
+
+					expr = ptr_chain_stride_cast_expression(base, ptr_type, pointee_type, intptr_expr,
+					                                        (flags & ACCESS_CHAIN_PTR_CHAIN_CAST_TO_SCALAR_BIT) != 0,
+					                                        is_packed);
 				}
 				else
 					append_index(index, is_literal, true);
@@ -11566,10 +11595,13 @@ string CompilerGLSL::access_chain(uint32_t base, const uint32_t *indices, uint32
 				TypeID pointee_type_id = get_pointee_type_id(type_id);
 				uint32_t physical_stride = get_physical_type_id_stride(pointee_type_id);
 				uint32_t requested_stride = get_decoration(type_id, DecorationArrayStride);
-				if (physical_stride != requested_stride)
+				if (physical_stride != requested_stride ||
+				    should_force_ptr_chain_pointer_arith(pointee_type_id, requested_stride))
 				{
 					flags |= ACCESS_CHAIN_PTR_CHAIN_POINTER_ARITH_BIT;
-					if (is_vector(get<SPIRType>(pointee_type_id)))
+					const auto &pointee_t = get<SPIRType>(pointee_type_id);
+					if (!is_array(pointee_t) && is_vector(pointee_t) && !is_matrix(pointee_t) &&
+					    pointee_t.width <= 32 && pointee_t.basetype != SPIRType::Boolean)
 						flags |= ACCESS_CHAIN_PTR_CHAIN_CAST_TO_SCALAR_BIT;
 				}
 			}
@@ -12199,7 +12231,9 @@ void CompilerGLSL::emit_variable_temporary_copies(const SPIRVariable &var)
 	{
 		auto &type = get<SPIRType>(var.basetype);
 		auto &flags = get_decoration_bitset(var.self);
-		statement(flags_to_qualifiers_glsl(type, var.self, flags), variable_decl(type, join("_", var.self, "_copy")), ";");
+		uint32_t decl_id = (is_physical_pointer(type) || type_is_array_of_pointers(type)) ? uint32_t(var.self) : 0u;
+		statement(flags_to_qualifiers_glsl(type, var.self, flags),
+		          variable_decl(type, join("_", var.self, "_copy"), decl_id), ";");
 		flushed_phi_variables.insert(var.self);
 	}
 }
@@ -13738,7 +13772,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 			auto chain = access_chain_internal(composite, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT,
 			                                   nullptr, nullptr);
-			statement(chain, " = ", to_unpacked_expression(obj), ";");
+			statement(chain, " = ",
+			          (expression_type(obj).pointer ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
 			set<SPIRExpression>(id, to_expression(composite), result_type, true);
 			invalid_expressions.insert(composite);
 			composite_insert_overwritten.insert(composite);
@@ -13749,6 +13784,29 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			{
 				emit_uninitialized_temporary_expression(result_type, id);
 			}
+			else if (expression_is_non_value_type_array(result_type, composite))
+			{
+				if (hoisted_temporaries.count(id) || (!block_temporary_hoisting && current_continue_block))
+				{
+					emit_uninitialized_temporary_expression(result_type, id);
+					emit_array_copy(nullptr, id, composite, StorageClassFunction,
+					                get_expression_effective_storage_class(composite));
+				}
+				else if (maybe_get<SPIRConstant>(composite) != nullptr)
+				{
+					statement(declare_temporary(result_type, id), to_expression(composite), ";");
+					set<SPIRExpression>(id, to_name(id), result_type, true);
+				}
+				else
+				{
+					statement(declare_temporary(result_type, id),
+					          to_rerolled_array_expression(get<SPIRType>(result_type),
+					                                       to_enclosed_expression(composite),
+					                                       get<SPIRType>(result_type)),
+					          ";");
+					set<SPIRExpression>(id, to_name(id), result_type, true);
+				}
+			}
 			else
 			{
 				// Make a copy, then use access chain to store the variable.
@@ -13757,7 +13815,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			}
 
 			auto chain = access_chain_internal(id, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr, nullptr);
-			statement(chain, " = ", to_unpacked_expression(obj), ";");
+			statement(chain, " = ",
+			          (expression_type(obj).pointer ? to_pointer_expression(obj) : to_unpacked_expression(obj)), ";");
 		}
 
 		break;
@@ -13776,15 +13835,55 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 			EmbeddedInstruction fake_load, fake_store;
 			fake_load.op = OpLoad;
-			fake_load.length = 3;
 			fake_load.ops.push_back(tmp_type_id);
 			fake_load.ops.push_back(tmp_id);
 			fake_load.ops.push_back(rhs);
 
 			fake_store.op = OpStore;
-			fake_store.length = 2;
 			fake_store.ops.push_back(lhs);
 			fake_store.ops.push_back(tmp_id);
+
+			if (instruction.length > 2)
+			{
+				auto parse_mem_access_span = [&](uint32_t &word_idx, uint32_t &out_start, uint32_t &out_end) {
+					out_start = word_idx;
+					uint32_t mask = ops[word_idx++];
+					if ((mask & MemoryAccessAlignedMask) != 0 && word_idx < instruction.length)
+						word_idx++;
+					if ((mask & MemoryAccessMakePointerAvailableMask) != 0 && word_idx < instruction.length)
+						word_idx++;
+					if ((mask & MemoryAccessMakePointerVisibleMask) != 0 && word_idx < instruction.length)
+						word_idx++;
+					if ((mask & MemoryAccessAliasScopeINTELMaskMask) != 0 && word_idx < instruction.length)
+						word_idx++;
+					if ((mask & MemoryAccessNoAliasINTELMaskMask) != 0 && word_idx < instruction.length)
+						word_idx++;
+					out_end = word_idx;
+				};
+
+				uint32_t word_idx = 2;
+				uint32_t dst_start = 0, dst_end = 0;
+				parse_mem_access_span(word_idx, dst_start, dst_end);
+
+				// SPIR-V <= 1.3 has a single MemoryAccess mask shared by dst and src;
+				// SPIR-V 1.4+ allows a second MemoryAccess mask for src.
+				uint32_t src_start = dst_start, src_end = dst_end;
+				if (word_idx < instruction.length)
+					parse_mem_access_span(word_idx, src_start, src_end);
+
+				if (ops[dst_start] != 0)
+				{
+					for (uint32_t w = dst_start; w < dst_end; w++)
+						fake_store.ops.push_back(ops[w]);
+				}
+				if (ops[src_start] != 0)
+				{
+					for (uint32_t w = src_start; w < src_end; w++)
+						fake_load.ops.push_back(ops[w]);
+				}
+			}
+			fake_load.length = uint16_t(fake_load.ops.size());
+			fake_store.length = uint16_t(fake_store.ops.size());
 
 			// Load and Store do a *lot* of workarounds, and we'd like to reuse them as much as possible.
 			// Synthesize a fake Load and Store pair for CopyMemory.
@@ -18853,8 +18952,12 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		{
 			uint32_t mirror_id = mirrored_precision_itr->second;
 			auto &mirror_flags = get_decoration_bitset(mirror_id);
+			uint32_t mirror_decl_id = (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
+			                           is_physical_pointer(type) || type_is_array_of_pointers(type))
+			                              ? mirror_id
+			                              : 0u;
 			statement(flags_to_qualifiers_glsl(type, mirror_id, mirror_flags),
-			          variable_decl(type, to_name(mirror_id)),
+			          variable_decl(type, to_name(mirror_id), mirror_decl_id),
 			          initializer, ";");
 			// The temporary might be read from before it's assigned, set up the expression now.
 			set<SPIRExpression>(mirror_id, to_name(mirror_id), tmp.first, true);
