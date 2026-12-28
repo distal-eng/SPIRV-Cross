@@ -2850,6 +2850,13 @@ void CompilerMSL::preprocess_op_codes()
 		capture_output_to_buffer = true;
 	}
 
+	// Candidates never consumed anywhere are lowerable 64-bit min/max
+	// (unreachable functions are neither scanned nor emitted, so the sets agree).
+	atomic64_result_unused.clear();
+	for (uint32_t candidate : preproc.atomic64_minmax_candidates)
+		if (preproc.seen_arg_ids.count(candidate) == 0)
+			atomic64_result_unused.insert(candidate);
+
 	if (preproc.needs_local_invocation_index)
 		needs_local_invocation_index = true;
 	if (preproc.needs_subgroup_invocation_id)
@@ -26048,7 +26055,69 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		use_native_image_atomic = false;
 
 	if (type.width == 64)
-		SPIRV_CROSS_THROW("MSL currently does not support 64-bit atomics.");
+	{
+		// Metal's entire 64-bit atomic surface is void-returning UNSIGNED
+		// min/max on device memory, relaxed order only (MSL spec 6.16.4.6, Table 6.28;
+		// Apple9 hardware: every other 64-bit builtin,
+		// including load/store/exchange/CAS/fetch-arith, is rejected by the frontend).
+		// Lower exactly that shape: OpAtomicUMin/UMax on a device-family pointer whose
+		// result no instruction consumes (the HLSL InterlockedMax-without-return idiom
+		// engines actually emit). Everything else keeps a structured reject.
+		bool is_unsigned_minmax = opcode == OpAtomicUMax || opcode == OpAtomicUMin;
+		bool is_device_family_ptr = ptr_type.storage == StorageClassStorageBuffer ||
+		                            ptr_type.storage == StorageClassPhysicalStorageBuffer ||
+		                            ptr_type.storage == StorageClassUniform;
+
+		// Full 64-bit atomic emulation through the driver's lock table
+		if (msl_options.supports_device_atomic64_min_max && is_unsigned_minmax && is_device_family_ptr &&
+		    atomic64_result_unused.count(result_id) != 0)
+		{
+			// Same helper-invocation guard the 32-bit RMW paths get (check_discard is
+			// declared further down; for this shape it reduces to the frag-discard check),
+			// plus robustBufferAccess2's bounds predicate when one applies.
+			string minmax_cond;
+			if (needs_frag_discard_checks())
+				minmax_cond = join("!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput));
+			bool guard_discard = !minmax_cond.empty();
+			if (guard_discard)
+			{
+				statement("if (", minmax_cond, ")");
+				begin_scope();
+			}
+			statement("atomic_", opcode == OpAtomicUMax ? "max" : "min", "_explicit((volatile device atomic_ulong*)",
+			          to_enclosed_pointer_expression(obj), ", ",
+			          bitcast_expression(SPIRType::UInt64, op1), ", ", get_memory_order(mem_order_1), ");");
+			if (guard_discard)
+				end_scope();
+			// The result id must still resolve; it is unused by construction, so the
+			// forwarded dummy never materializes in the output.
+			emit_op(result_type, result_id, "0ul", true);
+			flush_all_atomic_capable_variables();
+			return;
+		}
+		std::string shape;
+		if (!msl_options.supports_device_atomic64_min_max)
+			shape = "target GPU family lacks 64-bit atomics";
+		else if (!is_unsigned_minmax)
+			shape = "op family unsupported (only unsigned min/max exist)";
+		else if (!is_device_family_ptr)
+			shape = "non-device storage";
+		else
+			shape = "result is consumed (Metal's min/max return void)";
+		SPIRV_CROSS_THROW("MSL 64-bit atomics: Metal supports only void-returning unsigned min/max on device "
+		                  "memory (Apple9). Unsupported shape at opcode " +
+		                  std::to_string(uint32_t(opcode)) + ": " + shape + ".");
+	}
+
+	// Metal's atomic functions accept only the device and threadgroup address spaces —
+	// object_data is categorically rejected by overload resolution (verified against the Metal compiler's
+	// overload diagnostics). Vulkan task-payload atomics would need
+	// lowering through a threadgroup shadow of the payload (copy to the real object_data
+	// payload before EmitMeshTasks); reject with a clear signature until that exists.
+	if (ptr_type.storage == StorageClassTaskPayloadWorkgroupEXT && !task_payload_shadow_active)
+		SPIRV_CROSS_THROW("MSL: atomics on TaskPayloadWorkgroupEXT (object_data) memory are not supported: "
+		                  "Metal atomics accept only device and threadgroup address spaces; needs "
+		                  "threadgroup-shadow lowering of the payload.");
 
 	auto remapped_type = type;
 	remapped_type.basetype = expected_type;
@@ -50208,6 +50277,22 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	{
 		self.spv_function_implementations.insert(spv_func);
 		suppress_missing_prototypes = true;
+	}
+
+	// 64-bit min/max usage scan (see the member doc). Result/type slots are
+	// skipped at each def so a candidate only enters seen_arg_ids through a genuine use.
+	if (scan_atomic64_usage)
+	{
+		uint32_t scan_result_type = 0, scan_result_id = 0;
+		bool has_result = Compiler::instruction_to_result_type(scan_result_type, scan_result_id, opcode, args, length);
+		if (has_result && (opcode == OpAtomicUMax || opcode == OpAtomicUMin))
+		{
+			auto *result_type = self.maybe_get<SPIRType>(scan_result_type);
+			if (result_type && result_type->width == 64)
+				atomic64_minmax_candidates.insert(scan_result_id);
+		}
+		for (uint32_t i = has_result ? 2 : 0; i < length; i++)
+			seen_arg_ids.insert(args[i]);
 	}
 
 	switch (opcode)

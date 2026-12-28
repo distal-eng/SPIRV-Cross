@@ -657,6 +657,15 @@ public:
 		// transformed.
 		bool agx_manual_cube_grad_fixup = false;
 
+		// The target GPU supports Metal's 64-bit atomic surface — which is
+		// ONLY void-returning unsigned min/max on device memory, relaxed order (MSL spec
+		// 6.16.4.6, Table 6.28; Apple9/M3+; the Feature Set Tables' "full set of 64-bit
+		// atomic operations" footnote refers to this min/max set being on all platforms,
+		// NOT to the 32-bit op list — every other 64-bit atomic builtin
+		// rejects ulong). Enables lowering 64-bit OpAtomicUMin/UMax with UNUSED results
+		// to atomic_min/max_explicit; every other 64-bit atomic shape keeps its
+		// structured reject.
+		bool supports_device_atomic64_min_max = false;
 
 		// Demote every 64-bit float in the module to 32-bit before
 		// emission. MSL has no double type at any language version on any Metal
@@ -1718,6 +1727,14 @@ protected:
 	bool ray_query_param_needs_shadow(const SPIRFunction::Parameter &arg) const;
 	std::string ray_query_flags_shadow(uint32_t query_ptr_id, const char *op);
 	bool ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const;
+
+
+	// Result ids of 64-bit OpAtomicUMin/UMax instructions whose result no
+	// other instruction consumes (populated during preprocessing). Metal's whole 64-bit
+	// atomic surface is void-returning unsigned min/max on device memory (MSL spec
+	// 6.16.4.6, Table 6.28 — Apple9), so exactly this shape can be lowered; a used
+	// result would need the old value, which Metal cannot return.
+	std::unordered_set<uint32_t> atomic64_result_unused;
 
 	std::string image_type_glsl(const SPIRType &type, uint32_t id, bool member) override;
 	std::string sampler_type(const SPIRType &type, uint32_t id, bool member);
@@ -3056,6 +3073,11 @@ protected:
 		    : OpcodeHandler(compiler_), self(compiler_)
 		{
 			enable_result_types = true;
+			// The 64-bit min/max usage scan costs an insert per operand of
+			// every instruction — only pay it for modules that can contain the ops.
+			for (spv::Capability cap : compiler_.get_declared_capabilities())
+				if (cap == spv::CapabilityInt64Atomics)
+					scan_atomic64_usage = true;
 		}
 
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
@@ -3064,6 +3086,15 @@ protected:
 
 		CompilerMSL &self;
 		std::unordered_map<uint32_t, uint32_t> image_pointers_emulated; // Emulate texture2D atomic operations
+		// 64-bit min/max usage scan (feeds CompilerMSL::atomic64_result_unused).
+		// candidates = result ids of 64-bit OpAtomicUMin/UMax; seen_arg_ids = every id any
+		// instruction consumes (result/type slots excluded at the defs), so candidates
+		// absent from it have provably unused results. SSA id uniqueness makes the blanket
+		// scan safe; forward references (OpPhi) are covered because the sets are only
+		// compared after the whole traversal.
+		std::unordered_set<uint32_t> atomic64_minmax_candidates;
+		std::unordered_set<uint32_t> seen_arg_ids;
+		bool scan_atomic64_usage = false;
 		bool suppress_missing_prototypes = false;
 		bool uses_atomics = false;
 		bool uses_image_write = false;
