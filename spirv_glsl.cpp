@@ -371,6 +371,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	suppressed_usage_tracking.clear();
 	buffer_pointer_variables.clear();
 	physical_storage_buffer_dependees.clear();
+	reset_psb_provenance_cache();
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
 	flushed_phi_variables.clear();
@@ -11480,6 +11481,12 @@ bool CompilerGLSL::prepare_access_chain_for_scalar_access(std::string &, const S
 	return false;
 }
 
+bool CompilerGLSL::prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type,
+                                                          StorageClass storage, bool &is_packed, uint32_t, bool, bool)
+{
+	return prepare_access_chain_for_scalar_access(expr, type, storage, is_packed);
+}
+
 string CompilerGLSL::to_flattened_struct_member(const string &basename, const SPIRType &type, uint32_t index)
 {
 	auto ret = join(basename, "_", to_member_name(type, index));
@@ -12935,6 +12942,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	auto opcode = static_cast<Op>(instruction.op);
 	uint32_t length = instruction.length;
 
+	if ((opcode == OpBeginInvocationInterlockEXT || opcode == OpEndInvocationInterlockEXT) && interlocked_is_complex)
+	{
+		flush_all_active_variables();
+		flush_physical_storage_buffer_dependees();
+	}
+
 #define GLSL_BOP(op) emit_binary_op(ops[0], ops[1], ops[2], ops[3], #op)
 #define GLSL_BOP_CAST(op, type) \
 	emit_binary_op_cast(ops[0], ops[1], ops[2], ops[3], #op, type, \
@@ -13441,6 +13454,9 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		}
 		else
 			statement(funexpr, ";");
+
+		if (psb_function_flushes_all_psb(func))
+			flush_physical_storage_buffer_dependees();
 
 		if (control_dependent)
 			register_control_dependent_expression(id);
@@ -14842,6 +14858,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		        join(op, "(",
 		             to_atomic_ptr_expression(ops[2]), ", ", increment, ")"), false);
 		flush_all_atomic_capable_variables();
+		flush_physical_storage_buffer_dependees();
 
 		if (type.basetype == SPIRType::UInt64 || type.basetype == SPIRType::Int64)
 			require_extension_internal("GL_EXT_shader_atomic_int64");
@@ -15603,7 +15620,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			// Control shaders only have barriers, and it implies memory barriers.
 			if (opcode == OpControlBarrier)
+			{
 				statement("barrier();");
+				flush_physical_storage_buffer_dependees();
+			}
 			break;
 		}
 
@@ -15654,6 +15674,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			assert(current_emitting_block);
 			flush_control_dependent_expressions(current_emitting_block->self);
 			flush_all_active_variables();
+			if (semantics & (MemorySemanticsUniformMemoryMask | MemorySemanticsCrossWorkgroupMemoryMask))
+				flush_physical_storage_buffer_dependees();
 		}
 
 		if (memory == ScopeWorkgroup) // Only need to consider memory within a group
@@ -16352,6 +16374,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			statement("SPIRV_Cross_beginInvocationInterlock();");
 			flush_all_active_variables();
+			flush_physical_storage_buffer_dependees();
 			// Make sure forwarding doesn't propagate outside interlock region.
 		}
 		break;
@@ -16362,6 +16385,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			statement("SPIRV_Cross_endInvocationInterlock();");
 			flush_all_active_variables();
+			flush_physical_storage_buffer_dependees();
 			// Make sure forwarding doesn't propagate outside interlock region.
 		}
 		break;

@@ -949,6 +949,33 @@ protected:
 	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true) override;
 	std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true) override;
 	std::string to_pointer_expression_impl(uint32_t id, bool enclosed, bool register_expression_read);
+	bool access_chain_base_requires_volatile_device(uint32_t id) const;
+	bool access_chain_base_requires_coherent_device(uint32_t id) const;
+	bool access_chain_base_has_psb_qualifier(uint32_t id, bool check_vol, bool check_coh) const;
+	bool access_chain_psb_member_has_qualifiers(const Instruction &inst, const SPIRType *base_ptr_type,
+	                                            bool check_vol, bool check_coh) const;
+	std::string format_psb_address_space(uint32_t id, bool force_const, bool force_vol, bool force_coh = false) const;
+	bool can_reinterpret_psb_lvalue_to_canonical_pointer(uint32_t id, const SPIRType &ptr_type) const;
+	std::string format_canonical_psb_pointer_type(uint32_t id, const SPIRType &ptr_type);
+	std::string format_psb_native_c_array_ptr_type(uint32_t id, const SPIRType &ptr_type, bool force_const = false,
+	                                               bool packed_elem = false);
+	uint32_t get_unpadded_psb_array_stride_msl(uint32_t arr_tid, bool is_packed, bool row_major) const;
+	bool is_packed_vec3_psb_array_type(uint32_t arr_tid) const;
+	bool is_psb_array_element_chain(uint32_t cid) const;
+	bool is_bare_psb_pointer_chain(uint32_t cid, bool exclude_direct_canonical_root = false,
+	                               uint32_t nat_align = 0) const;
+	bool rewrite_psb_unsafe_array_lvalue_to_native_c_array(uint32_t chain_or_base_id, std::string &lval,
+	                                                       bool force_const = false);
+	void emit_psb_unaligned_byte_load(const std::string &dst_lval, const std::string &byte_ptr_expr,
+	                                  uint32_t byte_off, const SPIRType &t, uint32_t tid,
+	                                  const SPIRType *phys_t, bool m_packed, bool m_tr, bool is_vol,
+	                                  const char *src_aq, uint32_t matrix_stride, uint32_t align_bytes,
+	                                  bool dst_native_arr, bool in_struct, uint32_t depth = 0);
+	void emit_psb_unaligned_byte_store(const std::string &byte_ptr_expr, uint32_t byte_off,
+	                                   const std::string &src_rval, const SPIRType &t, uint32_t tid,
+	                                   const SPIRType *phys_t, bool m_packed, bool m_tr, bool is_vol,
+	                                   const char *dst_aq, uint32_t matrix_stride, uint32_t align_bytes,
+	                                   bool src_native_arr, bool in_struct, uint32_t depth = 0);
 	std::string constant_op_expression(const SPIRConstantOp &cop) override;
 
 	bool variable_decl_is_remapped_storage(const SPIRVariable &variable, StorageClass storage) const override;
@@ -1096,6 +1123,7 @@ protected:
 	std::string to_buffer_size_expression(uint32_t id);
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
+	bool is_intersection_function_stage() const;
 	bool is_direct_input_builtin(BuiltIn builtin);
 	std::string builtin_qualifier(BuiltIn builtin);
 	std::string builtin_type_decl(BuiltIn builtin, uint32_t id = 0);
@@ -1217,13 +1245,52 @@ protected:
 
 	void analyze_sampled_image_usage();
 	void analyze_workgroup_variables();
+	enum class DevicePointerQualifier : uint8_t
+	{
+		Volatile,
+		Coherent,
+		NonWritable
+	};
+
+	struct DevicePointerAnalysisContext
+	{
+		SmallVector<uint32_t> target_funcs;
+		std::unordered_map<uint32_t, uint32_t> ssa_type_id;
+		std::unordered_map<uint32_t, const Instruction *> def_inst;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> fn_return_values;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> phi_incoming;
+	};
+
+	void build_device_pointer_analysis_context(DevicePointerAnalysisContext &ctx, bool include_all_functions) const;
+	uint32_t resolve_analyzed_id_type_id(const DevicePointerAnalysisContext &ctx, uint32_t id) const;
+	const SPIRType *resolve_analyzed_id_type(const DevicePointerAnalysisContext &ctx, uint32_t id) const;
+	bool is_target_device_ptr_or_array_type(const SPIRType *t, StorageClass target_sc) const;
+	bool is_target_device_holder_type(const SPIRType *t, StorageClass target_sc) const;
+	void propagate_device_pointer_qualifier(const DevicePointerAnalysisContext &ctx,
+	                                        StorageClass target_sc,
+	                                        DevicePointerQualifier qual,
+	                                        const std::unordered_set<uint32_t> &seed_only_ids,
+	                                        std::unordered_set<uint32_t> &derived_ids,
+	                                        std::unordered_set<uint64_t> &struct_member_keys,
+	                                        const std::unordered_set<uint32_t> *forbid_ids = nullptr,
+	                                        const std::unordered_set<uint64_t> *forbid_mbrs = nullptr,
+	                                        bool enable_holder_call_and_copymem = true,
+	                                        bool resolve_extract_by_type_id = true);
 	bool has_propagated_device_pointer_qualifiers(uint32_t id) const;
+	void analyze_physical_storage_buffer_immutability();
+	void analyze_storage_buffer_pointer_qualifiers();
 
 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
 	bool access_chain_target_is_native_c_array(uint32_t base, const SPIRType *type,
 	                                           bool offset_member, bool deref_base) const override;
+	bool access_chain_base_requires_const_device(uint32_t base, StorageClass effective_storage) const;
+	bool prepare_access_chain_for_scalar_access_impl(std::string &expr, const SPIRType &type,
+	                                                 bool &is_packed, const std::string &addr_space);
 	bool prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type, StorageClass storage,
 	                                            bool &is_packed) override;
+	bool prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type, StorageClass storage,
+	                                            bool &is_packed, uint32_t base, bool member_volatile = false,
+	                                            bool member_coherent = false) override;
 	void fix_up_interpolant_access_chain(const uint32_t *ops, uint32_t length);
 	bool check_physical_type_cast(std::string &expr, const SPIRType *type, uint32_t physical_type) override;
 
@@ -1342,6 +1409,8 @@ protected:
 	std::string post_pointer_var_qualifiers(uint32_t id) const;
 	std::string format_pointer_to_native_array_decl(const SPIRType &type, const std::string &declarator_inner,
 	                                                uint32_t id, bool emit_post_var_quals = true);
+	bool ssbo_expr_decl_has_qual(uint32_t pid, const char *qual, uint32_t depth = 0);
+	bool ssbo_ptr_expr_has_msl_volatile_decl(uint32_t pid, const SPIRType &ptype);
 	bool is_psb_spv_unsafe_array_expr(uint32_t id, bool allow_ptr_array = false) const;
 	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
 	uint32_t resolve_undef_opaque_id(uint32_t id) const;
@@ -1351,6 +1420,8 @@ protected:
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
 	std::unordered_set<uint32_t> suppressed_buffer_size_var_ids;
 	bool in_buffer_size_fixup_hook = false;
+	const char *resolve_volatile_addr_qual(uint32_t ptr, const SPIRType &access_type, bool is_volatile,
+	                                       bool for_store = false);
 	std::string narrow_lval_vec_expr(const std::string &elem_lval, const SPIRType &elem_t,
 	                                 const char *addr_qual, bool is_volatile_load);
 	std::string volatile_mat_col_lval_expr(const std::string &mat_lval, const SPIRType &bmat_t,
@@ -1362,8 +1433,37 @@ protected:
 	bool workgroup_pointer_targets_explicit_layout_block(uint32_t id, uint32_t arr_type_id) const;
 	const SPIRType *peel_phys_array_type(const SPIRType *phys_t, const SPIRType &elem_t,
 	                                     SPIRType &out_storage) const;
+	std::string materialize_volatile_value_expr(const std::string &lval, const SPIRType &t,
+	                                            const SPIRType *m_phys_t, bool m_packed, bool m_tr,
+	                                            bool relaxed, uint32_t self_vecsize,
+	                                            const char *addr_qual, bool is_volatile_load,
+	                                            bool rhs_builtin_arr, bool lhs_builtin_arr,
+	                                            uint32_t rhs_pad_stride, uint32_t lhs_pad_stride,
+	                                            bool in_phys_struct, bool &vol_mat_ok,
+	                                            uint32_t depth = 0);
+	void emit_volatile_store_statements(const std::string &dst_lval, const std::string &src_rval,
+	                                    const SPIRType &t, const SPIRType *m_phys_t,
+	                                    bool m_packed, bool m_tr,
+	                                    const char *dst_addr_qual,
+	                                    bool dst_builtin_arr, bool src_builtin_arr,
+	                                    uint32_t dst_pad_stride, uint32_t src_pad_stride,
+	                                    bool src_in_phys_struct, uint32_t depth = 0,
+	                                    bool dst_bool_as_short = false);
+	bool type_has_volatile_or_coherent_member(const SPIRType &type, uint32_t depth = 0) const;
+	bool buffer_var_has_block_flag(const SPIRVariable &var, spv::Decoration flag) const;
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
+	std::unordered_set<uint32_t> writable_psb_types;
+	std::unordered_set<uint32_t> const_device_psb_exprs;
+	std::unordered_set<uint32_t> volatile_device_psb_exprs;
+	std::unordered_set<uint32_t> coherent_device_psb_exprs;
+	// Derived (phi/select/parameter/return/holder) StorageBuffer pointer ids that point into a Volatile/Coherent buffer.
+	std::unordered_set<uint32_t> volatile_ssbo_ptr_exprs;
+	std::unordered_set<uint32_t> coherent_ssbo_ptr_exprs;
+	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ssbo_select_branches;
+	std::unordered_set<uint64_t> volatile_psb_struct_members;
+	std::unordered_set<uint64_t> coherent_psb_struct_members;
+	std::unordered_set<uint64_t> const_psb_struct_members;
 	std::unordered_set<uint32_t> pull_model_inputs;
 	std::unordered_set<uint32_t> recursive_inputs;
 
