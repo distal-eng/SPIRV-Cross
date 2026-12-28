@@ -199,6 +199,11 @@ struct CLIParser
 		return next_string();
 	}
 
+	const char *peek_string() const
+	{
+		return argc ? *argv : nullptr;
+	}
+
 	const char *next_string()
 	{
 		if (!argc)
@@ -755,6 +760,14 @@ struct CLIArguments
 		uint32_t byte_extent = 0;
 	};
 	SmallVector<MSLInlineUniformBlockExtentArg> msl_inline_uniform_block_extents;
+	SmallVector<uint32_t> msl_argument_buffer_planes_element_major_sets;
+	struct MSLConstexprSamplerYCbCrArg
+	{
+		uint32_t desc_set = 0;
+		uint32_t binding = 0;
+		MSLConstexprSampler sampler;
+	};
+	SmallVector<MSLConstexprSamplerYCbCrArg> msl_constexpr_sampler_ycbcrs;
 	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
 	SmallVector<pair<uint32_t, uint32_t>> msl_frag_output_color_maps;
 	bool msl_emulate_sampler_reduction = false;
@@ -977,6 +990,8 @@ static void print_help_msl()
 	                "\t\tUseful for argument buffers where it is non-trivial to apply dynamic offset otherwise.\n"
 	                "\t[--msl-inline-uniform-block <set index> <binding>]:\n\t\tIn argument buffers, mark an UBO as being an inline uniform block which is embedded into the argument buffer itself.\n"
 	                "\t[--msl-inline-uniform-block-extent <set index> <binding> <byte extent>]:\n\t\tIn argument buffers, mark an UBO as a 16-byte-aligned inline uniform block with explicit descriptor byte extent (> 0).\n"
+	                "\t[--msl-argument-buffer-planes-element-major <set index>]:\n\t\tPack multi-planar YCbCr argument-buffer bindings in element-major [N*P] layout for the given descriptor set.\n"
+	                "\t[--msl-constexpr-sampler-ycbcr <set> <binding> <planes> [420|422|444] [bt709|bt601|bt2020]]:\n\t\tBind a YCbCr constexpr sampler to (set, binding) with the given plane count, chroma subsampling, and color model.\n"
 	                "\t[--msl-emulate-sampler-reduction]:\n\t\tEmulate sampler min/max reduction for bindings given by the two options below.\n"
 	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
 	                "\t[--msl-emulate-sampler-lod-bias]:\n\t\tEmulate VkSamplerCreateInfo::mipLodBias using sampler records.\n"
@@ -1470,6 +1485,10 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			msl_comp->add_inline_uniform_block(v.first, v.second);
 		for (auto &v : args.msl_inline_uniform_block_extents)
 			msl_comp->add_inline_uniform_block(v.desc_set, v.binding, v.byte_extent);
+		for (auto v : args.msl_argument_buffer_planes_element_major_sets)
+			msl_comp->set_argument_buffer_planes_element_major(v, true);
+		for (auto &v : args.msl_constexpr_sampler_ycbcrs)
+			msl_comp->remap_constexpr_sampler_by_binding(v.desc_set, v.binding, v.sampler);
 		for (auto &v : args.msl_subpass_input_color_maps)
 			msl_comp->add_msl_subpass_input_color_attachment_mapping(v.first, v.second);
 		for (auto &v : args.msl_frag_output_color_maps)
@@ -1974,6 +1993,65 @@ static int main_inner(int argc, char *argv[])
 		iub_arg.binding = parser.next_uint();
 		iub_arg.byte_extent = parser.next_uint();
 		args.msl_inline_uniform_block_extents.push_back(iub_arg);
+	});
+	cbs.add("--msl-argument-buffer-planes-element-major", [&args](CLIParser &parser) {
+		args.msl_argument_buffers = true;
+		args.msl_argument_buffer_planes_element_major_sets.push_back(parser.next_uint());
+	});
+	cbs.add("--msl-constexpr-sampler-ycbcr", [&args](CLIParser &parser) {
+		CLIArguments::MSLConstexprSamplerYCbCrArg ycbcr_arg;
+		ycbcr_arg.desc_set = parser.next_uint();
+		ycbcr_arg.binding = parser.next_uint();
+		uint32_t planes = parser.next_uint();
+		if (planes < 1u || planes > 3u)
+			THROW("--msl-constexpr-sampler-ycbcr planes must be 1, 2, or 3");
+		MSLConstexprSampler &s = ycbcr_arg.sampler;
+		s.ycbcr_conversion_enable = true;
+		s.planes = planes;
+		s.resolution = (planes == 1u) ? MSL_FORMAT_RESOLUTION_422 : MSL_FORMAT_RESOLUTION_420;
+		s.chroma_filter = MSL_SAMPLER_FILTER_LINEAR;
+		s.x_chroma_offset = MSL_CHROMA_LOCATION_MIDPOINT;
+		s.y_chroma_offset = MSL_CHROMA_LOCATION_MIDPOINT;
+		s.ycbcr_model = MSL_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_BT_709;
+		s.ycbcr_range = MSL_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+		s.bpc = 8;
+		if (const char *peek = parser.peek_string())
+		{
+			if (strcmp(peek, "420") == 0)
+			{
+				parser.next_string();
+				s.resolution = MSL_FORMAT_RESOLUTION_420;
+			}
+			else if (strcmp(peek, "422") == 0)
+			{
+				parser.next_string();
+				s.resolution = MSL_FORMAT_RESOLUTION_422;
+			}
+			else if (strcmp(peek, "444") == 0)
+			{
+				parser.next_string();
+				s.resolution = MSL_FORMAT_RESOLUTION_444;
+			}
+		}
+		if (const char *peek = parser.peek_string())
+		{
+			if (strcmp(peek, "bt709") == 0)
+			{
+				parser.next_string();
+				s.ycbcr_model = MSL_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_BT_709;
+			}
+			else if (strcmp(peek, "bt601") == 0)
+			{
+				parser.next_string();
+				s.ycbcr_model = MSL_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_BT_601;
+			}
+			else if (strcmp(peek, "bt2020") == 0)
+			{
+				parser.next_string();
+				s.ycbcr_model = MSL_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_BT_2020;
+			}
+		}
+		args.msl_constexpr_sampler_ycbcrs.push_back(ycbcr_arg);
 	});
 	cbs.add("--msl-emulate-sampler-reduction", [&args](CLIParser &) { args.msl_emulate_sampler_reduction = true; });
 	cbs.add("--msl-emulate-sampler-lod-bias", [&args](CLIParser &) { args.msl_emulate_sampler_lod_bias = true; });

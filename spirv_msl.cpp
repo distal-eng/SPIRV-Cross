@@ -255,6 +255,17 @@ void CompilerMSL::set_argument_buffer_sized_buffer_descriptors(uint32_t desc_set
 	}
 }
 
+void CompilerMSL::set_argument_buffer_planes_element_major(uint32_t desc_set, bool enable)
+{
+	if (desc_set < kMaxArgumentBuffers)
+	{
+		if (enable)
+			argument_buffer_planes_element_major_mask |= 1u << desc_set;
+		else
+			argument_buffer_planes_element_major_mask &= ~(1u << desc_set);
+	}
+}
+
 bool CompilerMSL::is_sized_buffer_descriptor_set(uint32_t desc_set) const
 {
 	return msl_options.argument_buffers &&
@@ -2784,8 +2795,11 @@ void CompilerMSL::emit_entry_point_declarations()
 				break;
 			case SPIRType::SampledImage:
 				statement("spvDescriptorArray<", type_to_glsl(buffer_type, var.self), "> ", name, " {", resource_name, "};");
-				// Unsupported with argument buffer for now.
-				statement("spvDescriptorArray<sampler> ", name, "Smplr {", resource_name, "Smplr};");
+				if (!find_constexpr_sampler(var.self))
+				{
+					// Unsupported with argument buffer for now.
+					statement("spvDescriptorArray<sampler> ", name, "Smplr {", resource_name, "Smplr};");
+				}
 				break;
 			case SPIRType::Struct:
 				if (is_sized_buffer_descriptor_var(var))
@@ -3333,6 +3347,7 @@ string CompilerMSL::compile()
 
 	analyze_sized_buffer_array_callee_params();
 	propagate_const_device_iub_callee_params();
+	analyze_element_major_planar_callee_params();
 
 	analyze_aliased_structs();
 
@@ -23484,6 +23499,414 @@ void CompilerMSL::analyze_large_ubo_device_demotion()
 	}
 }
 
+static bool parse_simple_uint_literal(const string &s, uint64_t &out_val)
+{
+	size_t n = s.size();
+	if (n == 0)
+		return false;
+	size_t end_pos = n;
+	while (end_pos > 0 && (s[end_pos - 1] == 'u' || s[end_pos - 1] == 'U' ||
+	                       s[end_pos - 1] == 'l' || s[end_pos - 1] == 'L'))
+		end_pos--;
+	if (end_pos == 0)
+		return false;
+	uint64_t v = 0;
+	for (size_t i = 0; i < end_pos; i++)
+	{
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+		if (v > (UINT64_MAX - 9u) / 10u)
+			return false;
+		v = v * 10u + uint64_t(s[i] - '0');
+	}
+	out_val = v;
+	return true;
+}
+
+bool CompilerMSL::is_element_major_planar_set(uint32_t desc_set) const
+{
+	return msl_options.argument_buffers && desc_set < kMaxArgumentBuffers &&
+	       (argument_buffer_planes_element_major_mask & (1u << desc_set)) != 0 &&
+	       descriptor_set_is_argument_buffer(desc_set);
+}
+
+bool CompilerMSL::is_element_major_planar_argbuf_var(const SPIRVariable &var, uint32_t *out_planes) const
+{
+	if (var.storage != StorageClassUniformConstant || var.parameter != nullptr)
+		return false;
+	const auto &type = get_variable_data_type(var);
+	if (type.basetype != SPIRType::SampledImage)
+		return false;
+	uint32_t desc_set = get_decoration(var.self, DecorationDescriptorSet);
+	if (!is_element_major_planar_set(desc_set))
+		return false;
+	const MSLConstexprSampler *cs = find_constexpr_sampler(var.self);
+	if (!cs || !cs->ycbcr_conversion_enable || cs->planes <= 1)
+		return false;
+	if (out_planes)
+		*out_planes = cs->planes;
+	return true;
+}
+
+bool CompilerMSL::is_element_major_planar_param_or_var(const SPIRFunction::Parameter &arg, uint32_t *out_planes) const
+{
+	auto it = element_major_planar_param_planes.find(arg.id);
+	if (it != end(element_major_planar_param_planes) && it->second > 1)
+	{
+		if (out_planes)
+			*out_planes = it->second;
+		return true;
+	}
+	if (auto *var = maybe_get<SPIRVariable>(arg.id))
+	{
+		if (arg.alias_global_variable && var->basevariable)
+		{
+			if (auto *gvar = maybe_get<SPIRVariable>(var->basevariable))
+				return is_element_major_planar_argbuf_var(*gvar, out_planes);
+		}
+	}
+	return false;
+}
+
+bool CompilerMSL::is_element_major_planar_expr(uint32_t id, uint32_t *out_planes, bool *out_is_array)
+{
+	// Only SampledImage expressions need element-major plane indexing; OpImage results
+	// (SPIRType::Image) have already been rewritten to plane 0.
+	if (expression_type(id).basetype != SPIRType::SampledImage)
+		return false;
+
+	const auto *var = maybe_get_backing_variable(id);
+	if (!var)
+		return false;
+
+	uint32_t vid = var->basevariable ? uint32_t(var->basevariable) : uint32_t(var->self);
+
+	// Check if this backing variable corresponds to a parameter of the *currently emitting* function
+	// (not a callee's alias_global_variable shadow passed at a call site).
+	if (current_function && current_function->self != ir.default_entry_point)
+	{
+		for (const auto &param : current_function->arguments)
+		{
+			const auto *pvar = maybe_get<SPIRVariable>(param.id);
+			uint32_t pbase = (pvar && pvar->basevariable) ? uint32_t(pvar->basevariable) : uint32_t(param.id);
+			if (param.id == var->self || (param.alias_global_variable && pbase == vid))
+			{
+				const auto &param_type = get<SPIRType>(param.type);
+				// Scalar helper parameters already receive unpacked individual plane texture2d arguments.
+				if (param_type.array.empty())
+					return false;
+				auto it = element_major_planar_param_planes.find(param.id);
+				if (it != end(element_major_planar_param_planes) && it->second > 1)
+				{
+					if (out_planes)
+						*out_planes = it->second;
+					if (out_is_array)
+						*out_is_array = true;
+					return true;
+				}
+				if (const auto *gvar = maybe_get<SPIRVariable>(vid))
+				{
+					if (is_element_major_planar_argbuf_var(*gvar, out_planes))
+					{
+						if (out_is_array)
+							*out_is_array = true;
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+	}
+
+	const auto *gvar = maybe_get<SPIRVariable>(vid);
+	if (!gvar || !is_element_major_planar_argbuf_var(*gvar, out_planes))
+		return false;
+	if (out_is_array)
+		*out_is_array = !get_variable_data_type(*gvar).array.empty();
+	return true;
+}
+
+static bool msl_ycbcr_samplers_compatible(const MSLConstexprSampler &a, const MSLConstexprSampler &b)
+{
+	return a.ycbcr_conversion_enable == b.ycbcr_conversion_enable &&
+	       a.planes == b.planes &&
+	       a.resolution == b.resolution &&
+	       a.chroma_filter == b.chroma_filter &&
+	       a.x_chroma_offset == b.x_chroma_offset &&
+	       a.y_chroma_offset == b.y_chroma_offset &&
+	       a.ycbcr_model == b.ycbcr_model &&
+	       a.ycbcr_range == b.ycbcr_range &&
+	       a.bpc == b.bpc &&
+	       a.swizzle[0] == b.swizzle[0] &&
+	       a.swizzle[1] == b.swizzle[1] &&
+	       a.swizzle[2] == b.swizzle[2] &&
+	       a.swizzle[3] == b.swizzle[3];
+}
+
+void CompilerMSL::analyze_element_major_planar_callee_params()
+{
+	element_major_planar_param_planes.clear();
+	element_major_planar_param_samplers.clear();
+	constexpr_sampler_callee_params.clear();
+	if (constexpr_samplers_by_id.empty() && constexpr_samplers_by_binding.empty())
+		return;
+
+	auto reachable_funcs = collect_reachable_functions();
+
+	// Fast early-out: skip call-graph scan unless a reachable function has a SampledImage array param.
+	bool has_sampled_image_array_param = false;
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &func = get<SPIRFunction>(fn_id);
+		for (const auto &arg : func.arguments)
+		{
+			const auto &arg_type = get<SPIRType>(arg.type);
+			if (arg_type.basetype == SPIRType::SampledImage && !arg_type.array.empty())
+			{
+				has_sampled_image_array_param = true;
+				break;
+			}
+		}
+		if (has_sampled_image_array_param)
+			break;
+	}
+	if (!has_sampled_image_array_param)
+		return;
+
+	// Seed alias parameters directly from their backing globals (reachable functions only).
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &func = get<SPIRFunction>(fn_id);
+		for (const auto &arg : func.arguments)
+		{
+			const auto &arg_type = get<SPIRType>(arg.type);
+			if (arg_type.basetype != SPIRType::SampledImage || arg_type.array.empty())
+				continue;
+			if (!arg.alias_global_variable)
+				continue;
+			const auto *pvar = maybe_get<SPIRVariable>(arg.id);
+			uint32_t base_id = (pvar && pvar->basevariable) ? uint32_t(pvar->basevariable) : uint32_t(arg.id);
+			if (find_constexpr_sampler(base_id) != nullptr)
+				constexpr_sampler_callee_params.insert(arg.id);
+			uint32_t planes = 1;
+			if (const auto *gvar = maybe_get<SPIRVariable>(base_id))
+			{
+				if (is_element_major_planar_argbuf_var(*gvar, &planes))
+					element_major_planar_param_planes[arg.id] = planes;
+			}
+		}
+	}
+
+	auto resolve_call_arg_root = [&](const std::unordered_map<uint32_t, uint32_t> &ptr_root, uint32_t actual) -> uint32_t {
+		auto it = ptr_root.find(actual);
+		uint32_t root_id = (it != end(ptr_root)) ? it->second : actual;
+		if (const auto *rv = maybe_get<SPIRVariable>(root_id))
+			if (rv->basevariable)
+				root_id = rv->basevariable;
+		return root_id;
+	};
+
+	auto build_ptr_roots = [&](const SPIRFunction &func) -> std::unordered_map<uint32_t, uint32_t> {
+		std::unordered_map<uint32_t, uint32_t> ptr_root;
+		for (uint32_t blk_id : func.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(blk_id);
+			for (const auto &instr : blk.ops)
+			{
+				auto op = static_cast<Op>(instr.op);
+				const uint32_t *ops = stream(instr);
+				if ((op == OpLoad || op == OpCopyObject || op == OpAccessChain || op == OpInBoundsAccessChain) &&
+				    instr.length >= 3)
+				{
+					uint32_t src = ops[2];
+					auto it = ptr_root.find(src);
+					ptr_root[ops[1]] = (it != end(ptr_root)) ? it->second : src;
+				}
+			}
+		}
+		return ptr_root;
+	};
+
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &func = get<SPIRFunction>(fn_id);
+			auto ptr_root = build_ptr_roots(func);
+			for (uint32_t blk_id : func.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(blk_id);
+				for (const auto &instr : blk.ops)
+				{
+					if (static_cast<Op>(instr.op) != OpFunctionCall || instr.length < 3)
+						continue;
+					const uint32_t *ops = stream(instr);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t n_args = std::min<size_t>(callee->arguments.size(), size_t(instr.length - 3));
+					for (size_t i = 0; i < n_args; i++)
+					{
+						const auto &param = callee->arguments[i];
+						const auto &param_type = get<SPIRType>(param.type);
+						if (param_type.basetype != SPIRType::SampledImage || param_type.array.empty())
+							continue;
+
+						uint32_t root_id = resolve_call_arg_root(ptr_root, ops[3 + i]);
+
+						const MSLConstexprSampler *cs = find_constexpr_sampler(root_id);
+						if (cs != nullptr || constexpr_sampler_callee_params.count(root_id) != 0)
+						{
+							if (constexpr_sampler_callee_params.insert(param.id).second)
+								changed = true;
+						}
+
+						// Propagate & validate YCbCr/swizzle constexpr sampler for ALL non-alias array params
+						// including P == 1 packed-422/1-plane YCbCr and swizzled constexpr samplers.
+						if (!param.alias_global_variable && cs != nullptr)
+						{
+							auto sit = element_major_planar_param_samplers.find(param.id);
+							if (sit != end(element_major_planar_param_samplers))
+							{
+								if (!msl_ycbcr_samplers_compatible(sit->second, *cs))
+									SPIRV_CROSS_THROW("Helper parameter receives incompatible YCbCr constexpr samplers.");
+							}
+							else
+							{
+								element_major_planar_param_samplers[param.id] = *cs;
+								changed = true;
+							}
+						}
+
+						uint32_t planes = 1;
+						bool is_em = false;
+						auto pit = element_major_planar_param_planes.find(root_id);
+						if (pit != end(element_major_planar_param_planes) && pit->second > 1)
+						{
+							planes = pit->second;
+							is_em = true;
+						}
+						else if (const auto *gv = maybe_get<SPIRVariable>(root_id))
+						{
+							is_em = is_element_major_planar_argbuf_var(*gv, &planes);
+						}
+
+						if (is_em)
+						{
+							auto existing = element_major_planar_param_planes.find(param.id);
+							if (existing != end(element_major_planar_param_planes))
+							{
+								if (existing->second != planes)
+									SPIRV_CROSS_THROW("Helper parameter receives element-major planar arrays with mismatched plane counts.");
+							}
+							else
+							{
+								element_major_planar_param_planes[param.id] = planes;
+								changed = true;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Post-convergence mismatch validation strictly after while (changed) so multi-level helper
+	// chains (h1 -> h2 declared before main) cannot be falsely poisoned on iteration 1.
+	if (!element_major_planar_param_planes.empty() || !constexpr_sampler_callee_params.empty())
+	{
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &func = get<SPIRFunction>(fn_id);
+			auto ptr_root = build_ptr_roots(func);
+			for (uint32_t blk_id : func.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(blk_id);
+				for (const auto &instr : blk.ops)
+				{
+					if (static_cast<Op>(instr.op) != OpFunctionCall || instr.length < 3)
+						continue;
+					const uint32_t *ops = stream(instr);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t n_args = std::min<size_t>(callee->arguments.size(), size_t(instr.length - 3));
+					for (size_t i = 0; i < n_args; i++)
+					{
+						const auto &param = callee->arguments[i];
+						const auto &param_type = get<SPIRType>(param.type);
+						if (param_type.basetype != SPIRType::SampledImage || param_type.array.empty())
+							continue;
+						uint32_t root_id = resolve_call_arg_root(ptr_root, ops[3 + i]);
+						if (element_major_planar_param_planes.count(param.id) != 0)
+						{
+							bool root_is_em = element_major_planar_param_planes.count(root_id) != 0;
+							if (!root_is_em)
+								if (const auto *gv = maybe_get<SPIRVariable>(root_id))
+									root_is_em = is_element_major_planar_argbuf_var(*gv);
+							if (!root_is_em)
+								SPIRV_CROSS_THROW("Helper parameter receives both element-major planar and non-planar texture arrays.");
+						}
+						if (constexpr_sampler_callee_params.count(param.id) != 0)
+						{
+							bool root_is_cs = (find_constexpr_sampler(root_id) != nullptr) ||
+							                  (constexpr_sampler_callee_params.count(root_id) != 0);
+							if (!root_is_cs)
+								SPIRV_CROSS_THROW("Helper parameter receives both constexpr-sampler and dynamic-sampler texture arrays.");
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+string CompilerMSL::to_element_major_plane_expr(uint32_t img_id, uint32_t plane, uint32_t plane_count,
+                                                const string *hoisted_base)
+{
+	uint32_t em_planes = 1;
+	bool is_array = false;
+	is_element_major_planar_expr(img_id, &em_planes, &is_array);
+	uint32_t expr_id = img_id;
+	if (const auto *v = maybe_get<SPIRVariable>(img_id))
+	{
+		if (v->basevariable)
+		{
+			bool is_cur_param = false;
+			if (current_function && current_function->self != ir.default_entry_point)
+			{
+				for (const auto &p : current_function->arguments)
+				{
+					if (p.id == v->self)
+					{
+						is_cur_param = true;
+						break;
+					}
+				}
+			}
+			if (!is_cur_param)
+				expr_id = v->basevariable;
+		}
+	}
+	string expr = to_expression(expr_id);
+	if (!is_array)
+		return join(expr, "[", plane, "]");
+
+	size_t lb = expr.find('[');
+	if (lb == string::npos || expr.back() != ']')
+		return join(expr, "[", plane, "]");
+	string base_tex = expr.substr(0, lb);
+	string idx_expr = expr.substr(lb + 1, expr.size() - lb - 2);
+	if (hoisted_base != nullptr && !hoisted_base->empty())
+		return join(base_tex, "[", *hoisted_base, " + ", plane, "ul]");
+	uint64_t lit_idx = 0;
+	if (parse_simple_uint_literal(idx_expr, lit_idx))
+		return join(base_tex, "[", lit_idx * uint64_t(plane_count) + uint64_t(plane), "]");
+	return join(base_tex, "[size_t(", idx_expr, ") * ", plane_count, "ul + ", plane, "ul]");
+}
+
 void CompilerMSL::propagate_const_device_iub_callee_params()
 {
 	const_device_uniform_callee_params.clear();
@@ -26868,7 +27291,14 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		std::string coord_expr = to_expression(coord_id);
 		auto sampler_expr = to_sampler_expression(image_id);
 		auto *combined = maybe_get<SPIRCombinedImageSampler>(image_id);
-		auto image_expr = combined ? to_expression(combined->image) : to_expression(image_id);
+		uint32_t em_planes = 1;
+		string image_expr;
+		if (combined)
+			image_expr = to_expression(combined->image);
+		else if (is_element_major_planar_expr(image_id, &em_planes))
+			image_expr = to_element_major_plane_expr(image_id, 0, em_planes);
+		else
+			image_expr = to_expression(image_id);
 		const SPIRType &image_type = expression_type(image_id);
 		const SPIRType &coord_type = expression_type(coord_id);
 
@@ -26983,8 +27413,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		{
 			auto *var = maybe_get_backing_variable(ops[2]);
 			SPIRExpression *e;
+			uint32_t em_planes = 1;
 			if (var && has_extended_decoration(var->self, SPIRVCrossDecorationDynamicImageSampler))
 				e = &emit_op(result_type, id, join(to_expression(ops[2]), ".plane0"), true, true);
+			else if (is_element_major_planar_expr(ops[2], &em_planes))
+				e = &emit_op(result_type, id, to_element_major_plane_expr(ops[2], 0, em_planes), true, true);
 			else
 				e = &emit_op(result_type, id, to_expression(ops[2]), true, true);
 			if (var)
@@ -32080,18 +32513,33 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		auto &arg_type = get<SPIRType>(arg.type);
 		if (arg_type.basetype == SPIRType::SampledImage && !is_dynamic_img_sampler)
 		{
-			// Manufacture automatic plane args for multiplanar texture
+			// Manufacture automatic plane args for multiplanar texture.
+			// Whole-array element-major planar helpers omit separate `_plane1`/`_plane2` parameters
+			// (planes are packed into the single `[N * P]` texture array); scalar/element helpers
+			// still declare separate plane parameters matching caller arguments.
 			uint32_t planes = 1;
-			if (auto *constexpr_sampler = find_constexpr_sampler(name_id))
-				if (constexpr_sampler->ycbcr_conversion_enable)
-					planes = constexpr_sampler->planes;
-			for (uint32_t i = 1; i < planes; i++)
-				decl += join(", ", argument_decl(arg), plane_name_suffix, i);
+			bool suppress_extra_planes = !arg_type.array.empty() && is_element_major_planar_param_or_var(arg, &planes);
+			if (!suppress_extra_planes)
+			{
+				if (auto *constexpr_sampler = find_constexpr_sampler(name_id))
+					if (constexpr_sampler->ycbcr_conversion_enable)
+						planes = constexpr_sampler->planes;
+				for (uint32_t i = 1; i < planes; i++)
+					decl += join(", ", argument_decl(arg), plane_name_suffix, i);
+			}
 
 			// Manufacture automatic sampler arg for SampledImage texture
 			if (arg_type.image.dim != DimBuffer)
 			{
-				if (arg_type.array.empty() || (var ? is_var_runtime_size_array(*var) : is_runtime_size_array(arg_type)))
+				if (find_constexpr_sampler(name_id) != nullptr ||
+				    element_major_planar_param_planes.count(arg.id) != 0 ||
+				    constexpr_sampler_callee_params.count(arg.id) != 0)
+				{
+					// Constexpr/immutable samplers are always a single scalar `sampler` (never
+					// `array<sampler, N>` or `spvDescriptorArray<sampler>`), for both P > 1 and P == 1.
+					decl += join(", sampler ", to_sampler_expression(name_id));
+				}
+				else if (arg_type.array.empty() || (var ? is_var_runtime_size_array(*var) : is_runtime_size_array(arg_type)))
 				{
 					decl += join(", ", sampler_type(arg_type, arg.id, false), " ", to_sampler_expression(name_id));
 				}
@@ -32118,7 +32566,9 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		// Manufacture automatic sampler record arg.
 		if (uses_sampler_records() && !is_dynamic_img_sampler && type_has_sampler_record(arg_type))
 		{
-			bool param_active = active_sampler_record_params.count(arg.id) != 0;
+			bool param_active = active_sampler_record_params.count(arg.id) != 0 &&
+			                    constexpr_sampler_callee_params.count(arg.id) == 0 &&
+			                    find_constexpr_sampler(name_id) == nullptr;
 			if (param_active)
 			{
 				auto kind = get_sampler_record_source(arg.id, func.self).kind;
@@ -32281,7 +32731,7 @@ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
 
 	// Texture reference
 	string fname;
-	if (needs_chroma_reconstruction(constexpr_sampler) && !is_dynamic_img_sampler)
+	if (needs_chroma_reconstruction(constexpr_sampler) && !is_dynamic_img_sampler && !args.base.is_fetch)
 	{
 		if (constexpr_sampler->planes != 2 && constexpr_sampler->planes != 3)
 			SPIRV_CROSS_THROW("Unhandled number of color image planes!");
@@ -32464,12 +32914,76 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 	if (!is_dynamic_img_sampler)
 	{
 		// Texture reference (for some cases)
-		if (needs_chroma_reconstruction(constexpr_sampler))
+		if (needs_chroma_reconstruction(constexpr_sampler) && !args.base.is_fetch)
 		{
 			// Multiplanar images need two or three textures.
-			farg_str += to_expression(img);
-			for (uint32_t i = 1; i < constexpr_sampler->planes; i++)
-				farg_str += join(", ", to_expression(img), plane_name_suffix, i);
+			uint32_t em_planes = 1;
+			bool em_is_array = false;
+			if (is_element_major_planar_expr(img, &em_planes, &em_is_array))
+			{
+				if (em_is_array)
+				{
+					string expr = to_expression(img);
+					size_t lb = expr.find('[');
+					if (lb != string::npos && expr.back() == ']')
+					{
+						string base_tex = expr.substr(0, lb);
+						string idx_expr = expr.substr(lb + 1, expr.size() - lb - 2);
+						uint64_t lit_idx = 0;
+						if (parse_simple_uint_literal(idx_expr, lit_idx))
+						{
+							for (uint32_t i = 0; i < em_planes; i++)
+							{
+								if (i > 0)
+									farg_str += ", ";
+								farg_str += join(base_tex, "[", lit_idx * uint64_t(em_planes) + uint64_t(i), "]");
+							}
+						}
+						else
+						{
+							// Hoist dynamic `size_t(idx) * P` once before spvChromaReconstruct*
+							// to eliminate duplicate index evaluation and save 2 AIR instructions/sample.
+							string base_var = join("_spvYuvBase_", img);
+							if (yuv_base_temp_counter > 0)
+								base_var += join("_", yuv_base_temp_counter);
+							yuv_base_temp_counter++;
+							statement("const size_t ", base_var, " = size_t(", idx_expr, ") * ", em_planes, "ul;");
+							forward = false;
+							for (uint32_t i = 0; i < em_planes; i++)
+							{
+								if (i > 0)
+									farg_str += ", ";
+								farg_str += join(base_tex, "[", base_var, " + ", i, "ul]");
+							}
+						}
+					}
+					else
+					{
+						for (uint32_t i = 0; i < em_planes; i++)
+						{
+							if (i > 0)
+								farg_str += ", ";
+							farg_str += join(expr, "[", i, "]");
+						}
+					}
+				}
+				else
+				{
+					string expr = to_expression(img);
+					for (uint32_t i = 0; i < em_planes; i++)
+					{
+						if (i > 0)
+							farg_str += ", ";
+						farg_str += join(expr, "[", i, "]");
+					}
+				}
+			}
+			else
+			{
+				farg_str += to_expression(img);
+				for (uint32_t i = 1; i < constexpr_sampler->planes; i++)
+					farg_str += join(", ", to_expression(img), plane_name_suffix, i);
+			}
 		}
 		else if (reduce)
 		{
@@ -33550,6 +34064,17 @@ CompilerMSL::SamplerReduceSite CompilerMSL::get_sampler_reduce_site(const Instru
 
 	auto *ops = stream(i);
 	uint32_t img = ops[2];
+	// Defense-in-depth: multi-planar YCbCr images use spvChromaReconstruct*
+	// and never enter sampler-reduction or mip0-gather lowering (VUID-01646).
+	if (needs_chroma_reconstruction(find_constexpr_sampler(img)))
+		return site;
+	if (auto *backing_var = maybe_get_backing_variable(img))
+	{
+		uint32_t vid = backing_var->basevariable ? uint32_t(backing_var->basevariable) : uint32_t(backing_var->self);
+		if (needs_chroma_reconstruction(find_constexpr_sampler(vid)) ||
+		    has_extended_decoration(backing_var->self, SPIRVCrossDecorationDynamicImageSampler))
+			return site;
+	}
 	auto &imgtype = get<SPIRType>(expression_type(img).self);
 	bool is_proj = op == OpImageSampleProjImplicitLod || op == OpImageSampleProjExplicitLod;
 	bool dim_is_lowered = imgtype.image.dim == Dim2D || imgtype.image.dim == Dim3D ||
@@ -33689,6 +34214,16 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 	bool has_robust_call_bound = robust_buffer_param_needs_bound(arg);
 	if (has_robust_call_bound)
 		robust_call_bound = robust_buffer_call_bound_expression(id);
+
+	uint32_t em_call_planes = 1;
+	bool em_call_is_array = false;
+	const bool is_em_call_elem = type.basetype == SPIRType::SampledImage && type.array.empty() &&
+	                             !arg_is_dynamic_img_sampler &&
+	                             is_element_major_planar_expr(id, &em_call_planes, &em_call_is_array);
+	const bool is_em_call_whole_arr = type.basetype == SPIRType::SampledImage && !type.array.empty() &&
+	                                  !arg_is_dynamic_img_sampler &&
+	                                  is_element_major_planar_expr(id, &em_call_planes, &em_call_is_array);
+
 	auto *c = maybe_get<SPIRConstant>(id);
 	if (c && is_array(get<SPIRType>(c->constant_type)) &&
 	    (msl_options.force_native_arrays || type_is_array_of_pointers(get<SPIRType>(c->constant_type))))
@@ -33721,6 +34256,8 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 				pass_id = v->basevariable;
 		arg_str += to_unpacked_expression(pass_id);
 	}
+	else if (is_em_call_elem)
+		arg_str += to_element_major_plane_expr(id, 0, em_call_planes);
 	else if (should_dereference_caller_param(id))
 		arg_str += dereference_expression(type, CompilerGLSL::to_func_call_arg(arg, id));
 	else if (has_robust_call_bound && robust_call_bound == "0u" && !is_dynamic_img_sampler)
@@ -33739,7 +34276,10 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 
 	if (!arg_is_dynamic_img_sampler)
 	{
-		auto *constexpr_sampler = find_constexpr_sampler(var_id ? var_id : id);
+		uint32_t cs_id = var_id ? var_id : id;
+		if (auto *bvar = maybe_get_backing_variable(id))
+			cs_id = bvar->basevariable ? uint32_t(bvar->basevariable) : uint32_t(bvar->self);
+		auto *constexpr_sampler = find_constexpr_sampler(cs_id);
 		if (type.basetype == SPIRType::SampledImage)
 		{
 			// Manufacture automatic plane args for multiplanar texture
@@ -33752,11 +34292,23 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 				// to use it for *every* non-alias parameter, in case a combined
 				// image-sampler with a Y'CbCr conversion is passed. Hopefully, this
 				// pathological case is so rare that it should never be hit in practice.
-				if (!arg.alias_global_variable)
+				if (!arg.alias_global_variable && type.array.empty())
 					add_spv_func_and_recompile(SPVFuncImplDynamicImageSampler);
 			}
-			for (uint32_t i = 1; i < planes; i++)
-				arg_str += join(", ", CompilerGLSL::to_func_call_arg(arg, id), plane_name_suffix, i);
+			if (is_em_call_whole_arr)
+			{
+				// Whole-array element-major planar helpers receive the single `[N * P]` texture array once.
+			}
+			else if (is_em_call_elem)
+			{
+				for (uint32_t i = 1; i < em_call_planes; i++)
+					arg_str += join(", ", to_element_major_plane_expr(id, i, em_call_planes));
+			}
+			else
+			{
+				for (uint32_t i = 1; i < planes; i++)
+					arg_str += join(", ", CompilerGLSL::to_func_call_arg(arg, id), plane_name_suffix, i);
+			}
 			// Manufacture automatic sampler arg if the arg is a SampledImage texture.
 			if (type.image.dim != DimBuffer)
 				arg_str += ", " + to_sampler_expression(var_id ? var_id : id);
@@ -33826,7 +34378,9 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 		// Manufacture automatic sampler record arg.
 		if (uses_sampler_records() && !is_dynamic_img_sampler && type_has_sampler_record(type))
 		{
-			bool callee_wants_record = active_sampler_record_params.count(arg.id) != 0;
+			bool callee_wants_record = active_sampler_record_params.count(arg.id) != 0 &&
+			                           constexpr_sampler_callee_params.count(arg.id) == 0 &&
+			                           find_constexpr_sampler(arg.id) == nullptr;
 			if (callee_wants_record)
 			{
 				uint32_t record_id = var_id ? var_id : id;
@@ -34023,8 +34577,10 @@ string CompilerMSL::to_sampler_expression(uint32_t id)
 	// so exclude any qualifier names on the image expression.
 	if (auto *var = maybe_get_backing_variable(expr_id))
 	{
-		uint32_t img_id =  var->basevariable ? var->basevariable : VariableID(var->self);
-		if (find_constexpr_sampler(img_id))
+		uint32_t img_id = var->basevariable ? var->basevariable : VariableID(var->self);
+		if (find_constexpr_sampler(img_id) ||
+		    element_major_planar_param_planes.count(var->self) != 0 ||
+		    constexpr_sampler_callee_params.count(var->self) != 0)
 			return Compiler::to_name(img_id) + sampler_name_suffix;
 	}
 
@@ -36773,6 +37329,7 @@ void CompilerMSL::reset(uint32_t iteration_count)
 	block_rem_eligible_load_ids.clear();
 	block_robust_rem_uid = 0;
 	robust_store_batch_uid = 0;
+	yuv_base_temp_counter = 0;
 	current_image_hazard_state.clear();
 	bb_fenced_ssa_clean.clear();
 	bb_fenced_ssa_atomic_clean.clear();
@@ -57417,14 +57974,27 @@ const MSLConstexprSampler *CompilerMSL::find_constexpr_sampler(uint32_t id) cons
 			return &itr->second;
 	}
 
-	// Try by binding.
+	// Try propagated helper parameter sampler (never emitted as entry-point constexpr sampler).
 	{
-		uint32_t desc_set = get_decoration(id, DecorationDescriptorSet);
-		uint32_t binding = get_decoration(id, DecorationBinding);
-
-		auto itr = constexpr_samplers_by_binding.find({ desc_set, binding });
-		if (itr != end(constexpr_samplers_by_binding))
+		auto itr = element_major_planar_param_samplers.find(id);
+		if (itr != end(element_major_planar_param_samplers))
 			return &itr->second;
+	}
+
+	// Try by binding (strictly on binding-decorated non-parameter resources so undecorated
+	// helper parameters or temporaries never falsely inherit binding (0, 0)).
+	if (has_decoration(id, DecorationBinding))
+	{
+		const auto *var = maybe_get<SPIRVariable>(id);
+		if (!var || !var->parameter)
+		{
+			uint32_t desc_set = get_decoration(id, DecorationDescriptorSet);
+			uint32_t binding = get_decoration(id, DecorationBinding);
+
+			auto itr = constexpr_samplers_by_binding.find({ desc_set, binding });
+			if (itr != end(constexpr_samplers_by_binding))
+				return &itr->second;
+		}
 	}
 
 	return nullptr;
@@ -58699,8 +59269,11 @@ uint32_t CompilerMSL::get_metal_resource_index(SPIRVariable &var, SPIRType::Base
 		else
 		{
 			resource_index = next_metal_resource_ids[var_desc_set];
+			uint32_t em_planes = 1;
 			if (is_sized_buffer_descriptor_var(var))
 				next_metal_resource_ids[var_desc_set] += 2u * std::max<uint32_t>(1u, binding_stride);
+			else if (is_element_major_planar_argbuf_var(var, &em_planes))
+				next_metal_resource_ids[var_desc_set] += em_planes * std::max<uint32_t>(1u, binding_stride);
 			else
 				next_metal_resource_ids[var_desc_set] += binding_stride;
 		}
@@ -59345,7 +59918,8 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	// for a global, then we need to emit a "dynamic" combined image-sampler.
 	// Unfortunately, this is necessary to properly support passing around
 	// combined image-samplers with Y'CbCr conversions on them.
-	bool is_dynamic_img_sampler = !arg.alias_global_variable && type.basetype == SPIRType::SampledImage &&
+	bool is_dynamic_img_sampler = !arg.alias_global_variable && type.array.empty() &&
+	                              type.basetype == SPIRType::SampledImage &&
 	                              type.image.dim == Dim2D && type_is_floating_point(get<SPIRType>(type.image.type)) &&
 	                              spv_function_implementations.count(SPVFuncImplDynamicImageSampler);
 
@@ -63402,6 +63976,7 @@ std::string CompilerMSL::sampler_type(const SPIRType &type, uint32_t id, bool me
 // Returns an MSL string describing the SPIR-V image type
 string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool member)
 {
+	uint32_t orig_id = id;
 	auto *var = maybe_get<SPIRVariable>(id);
 	if (var && var->basevariable)
 	{
@@ -63434,6 +64009,24 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 		auto &parent = get<SPIRType>(get_pointee_type(type).parent_type);
 		uint32_t array_size = get_resource_array_size(type, id);
 
+		uint32_t elem_major_planes = 1;
+		const SPIRVariable *em_var = maybe_get<SPIRVariable>(id);
+		const bool is_em_var = em_var && is_element_major_planar_argbuf_var(*em_var, &elem_major_planes);
+		if (is_em_var)
+		{
+			// Single-scaled N * P: clamp scalar-on-array to 1 before scaling by P so
+			// descriptor-layout count > 1 cannot inflate a scalar shader var past its P slots.
+			if (get_variable_data_type(*em_var).array.empty())
+				array_size = 1u;
+			array_size *= elem_major_planes;
+		}
+		else
+		{
+			auto em_it = element_major_planar_param_planes.find(orig_id);
+			if (em_it != end(element_major_planar_param_planes) && em_it->second > 1)
+				array_size *= em_it->second;
+		}
+
 		if (array_size == 0)
 		{
 			add_spv_func_and_recompile(SPVFuncImplVariableDescriptor);
@@ -63444,7 +64037,10 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
 				descriptor_wrapper = "spvDescriptor";
 				// This requires a specialized wrapper type that packs image and sampler side by side.
 				// It is possible in theory.
-				if (type.basetype == SPIRType::SampledImage)
+				// Element-major planar YCbCr / constexpr-sampler combined image-samplers omit the
+				// runtime sampler array, so only the texture descriptor array lives in the argument buffer.
+				if (type.basetype == SPIRType::SampledImage &&
+				    !(is_em_var || (em_var && find_constexpr_sampler(em_var->self) != nullptr)))
 					SPIRV_CROSS_THROW("Argument buffer runtime array currently not supported for combined image sampler.");
 			}
 			return join(descriptor_wrapper, "<", image_type_glsl(parent, id, false), ">",
@@ -70490,12 +71086,21 @@ void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &al
 
 	if (aliased_var.storage == StorageClassUniformConstant)
 	{
+		uint32_t em_planes = 1;
 		if (is_var_runtime_size_array(aliased_var))
 		{
 			// This becomes a plain pointer to spvDescriptor.
 			name = join("reinterpret_cast<", descriptor_storage, " ",
 			            type_to_glsl(get_variable_data_type(aliased_var), aliased_var.self, true), ">(&",
 			            unqualified_name, ")");
+		}
+		else if (is_element_major_planar_argbuf_var(aliased_var, &em_planes) && data_type.array.empty())
+		{
+			// Scalar element-major planar YCbCr lives inside the argument buffer as `array<texture2d<T>, P>`,
+			// even though `aliased_var.basetype` stays scalar.
+			name = join("reinterpret_cast<", descriptor_storage, " array<",
+			            type_to_glsl(data_type, aliased_var.self, false), ", ", em_planes, "> &>(",
+			            unqualified_name, ");");
 		}
 		else
 		{
@@ -70679,11 +71284,20 @@ void CompilerMSL::analyze_argument_buffers()
 				if (constexpr_sampler && constexpr_sampler->ycbcr_conversion_enable)
 					plane_count = constexpr_sampler->planes;
 
-				for (uint32_t i = 0; i < plane_count; i++)
+				if (is_element_major_planar_argbuf_var(var, &plane_count))
 				{
-					uint32_t image_resource_index = get_metal_resource_index(var, SPIRType::Image, i);
+					uint32_t image_resource_index = get_metal_resource_index(var, SPIRType::Image, 0);
 					resources_in_set[desc_set].push_back(
-					    { &var, to_name(var_id), SPIRType::Image, image_resource_index, plane_count, i, 0 });
+					    { &var, to_name(var_id), SPIRType::Image, image_resource_index, plane_count, 0, 0 });
+				}
+				else
+				{
+					for (uint32_t i = 0; i < plane_count; i++)
+					{
+						uint32_t image_resource_index = get_metal_resource_index(var, SPIRType::Image, i);
+						resources_in_set[desc_set].push_back(
+						    { &var, to_name(var_id), SPIRType::Image, image_resource_index, plane_count, i, 0 });
+					}
 				}
 
 				if (type.image.dim != DimBuffer && !constexpr_sampler)
@@ -71249,11 +71863,39 @@ void CompilerMSL::analyze_argument_buffers()
 						add_argument_buffer_padding_sampler_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
 						break;
 					case SPIRType::SampledImage:
+					{
+						MSLResourceBinding pad_rb = rez_bind;
+						if (is_element_major_planar_set(desc_set))
+						{
+							uint32_t cs_planes = 1;
+							auto cs_it = constexpr_samplers_by_binding.find({ desc_set, rez_bind.binding });
+							if (cs_it != end(constexpr_samplers_by_binding) &&
+							    cs_it->second.ycbcr_conversion_enable && cs_it->second.planes > 1)
+							{
+								cs_planes = cs_it->second.planes;
+							}
+							else
+							{
+								for (const auto &kv : constexpr_samplers_by_id)
+								{
+									if (kv.second.ycbcr_conversion_enable && kv.second.planes > 1 &&
+									    get_decoration(kv.first, DecorationDescriptorSet) == desc_set &&
+									    get_decoration(kv.first, DecorationBinding) == rez_bind.binding)
+									{
+										cs_planes = kv.second.planes;
+										break;
+									}
+								}
+							}
+							if (cs_planes > 1)
+								pad_rb.count = rez_bind.count * cs_planes;
+						}
 						if (next_arg_buff_index == rez_bind.msl_sampler)
-							add_argument_buffer_padding_sampler_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
+							add_argument_buffer_padding_sampler_type(buffer_type, member_index, next_arg_buff_index, pad_rb);
 						else
-							add_argument_buffer_padding_image_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
+							add_argument_buffer_padding_image_type(buffer_type, member_index, next_arg_buff_index, pad_rb);
 						break;
+					}
 					case SPIRType::AccelerationStructure:
 						// An unused acceleration structure consumes one 8-byte buffer slot; pad it positionally like a buffer.
 						rez_bind.basetype = SPIRType::Void;
@@ -71347,7 +71989,24 @@ void CompilerMSL::analyze_argument_buffers()
 				    resource.basetype == SPIRType::SampledImage || resource.basetype == SPIRType::AccelerationStructure)
 				{
 					// Drop pointer information when we emit the resources into a struct.
-					buffer_type.member_types.push_back(get_variable_data_type_id(var));
+					if (resource.basetype == SPIRType::Image && is_element_major_planar_argbuf_var(var) &&
+					    type.array.empty())
+					{
+						// Synthesize a 1D OpTypeArray of length 1 for scalar element-major planar vars;
+						// image_type_glsl() multiplies array_size by plane_count P exactly once.
+						uint32_t data_type_id = get_variable_data_type_id(var);
+						uint32_t arr_type_id = ir.increase_bound_by(1);
+						auto &arr_type = set<SPIRType>(arr_type_id, get<SPIRType>(data_type_id));
+						arr_type.op = OpTypeArray;
+						arr_type.array.push_back(1u);
+						arr_type.array_size_literal.push_back(true);
+						arr_type.parent_type = data_type_id;
+						buffer_type.member_types.push_back(arr_type_id);
+					}
+					else
+					{
+						buffer_type.member_types.push_back(get_variable_data_type_id(var));
+					}
 					if (has_extended_decoration(var.self, SPIRVCrossDecorationOverlappingBinding))
 					{
 						if (!msl_options.supports_msl_version(3, 0))

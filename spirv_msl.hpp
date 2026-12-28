@@ -1398,6 +1398,12 @@ public:
 	// entries carrying their byte length inline, leaving other sets in
 	// mixed pipelines on classic 8-byte pointer + spvBufferSizeConstants layout.
 	void set_argument_buffer_sized_buffer_descriptors(uint32_t desc_set, bool enable);
+
+	// Opt-in on a per descriptor-set basis to pack multi-planar YCbCr combined image-sampler bindings
+	// inside the argument buffer struct in element-major `[N * P]` layout (plane p of element i at
+	// index `i * P + p`), omitting separate `_plane1`/`_plane2` members.
+	void set_argument_buffer_planes_element_major(uint32_t desc_set, bool enable);
+
 	// Query after compilation is done. This allows you to check if an input location was used by the shader.
 	bool is_msl_shader_input_used(uint32_t location);
 
@@ -3776,11 +3782,15 @@ protected:
 	uint32_t argument_buffer_discrete_mask = 0;
 	uint32_t argument_buffer_device_storage_mask = 0;
 	uint32_t argument_buffer_sized_buffer_mask = 0;
+	uint32_t argument_buffer_planes_element_major_mask = 0;
 	std::unordered_set<uint32_t> argument_buffer_struct_type_ids;
 	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
 	static constexpr uint32_t kMixedArgbufAddrSpace = ~0u;
 	std::unordered_map<uint32_t, uint32_t> sized_buffer_array_callee_param_set;
+	std::unordered_map<uint32_t, uint32_t> element_major_planar_param_planes;
+	std::unordered_map<uint32_t, MSLConstexprSampler> element_major_planar_param_samplers;
 	std::unordered_set<uint32_t> constexpr_sampler_callee_params;
+	uint32_t yuv_base_temp_counter = 0;
 
 	bool is_sized_buffer_descriptor_set(uint32_t desc_set) const;
 	bool is_sized_buffer_descriptor_var(const SPIRVariable &var) const;
@@ -3789,6 +3799,13 @@ protected:
 	bool is_fixed_sized_buffer_array_elem_expr(uint32_t id) const;
 	void propagate_sized_buffer_array_length_to_callers();
 	void analyze_sized_buffer_array_callee_params();
+	bool is_element_major_planar_set(uint32_t desc_set) const;
+	bool is_element_major_planar_argbuf_var(const SPIRVariable &var, uint32_t *out_planes = nullptr) const;
+	bool is_element_major_planar_param_or_var(const SPIRFunction::Parameter &arg, uint32_t *out_planes = nullptr) const;
+	bool is_element_major_planar_expr(uint32_t id, uint32_t *out_planes = nullptr, bool *out_is_array = nullptr);
+	void analyze_element_major_planar_callee_params();
+	std::string to_element_major_plane_expr(uint32_t img_id, uint32_t plane, uint32_t plane_count,
+	                                        const std::string *hoisted_base = nullptr);
 	bool should_dereference(uint32_t id) override;
 	std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true) override;
 
