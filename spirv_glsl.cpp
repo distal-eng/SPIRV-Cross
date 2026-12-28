@@ -12864,7 +12864,24 @@ std::pair<std::string, uint32_t> CompilerGLSL::flattened_access_chain_offset(
 		std::string idx_expr = to_expression(idx_id, reg_read);
 		if (is_signed_int_type(it))
 		{
-			if (is_ptr_elem && !stride)
+			uint64_t idx_max = 0;
+			if (prove_non_negative_signed_index(idx_id, idx_max))
+			{
+				if (!stride)
+				{
+					expr += "0ul + ";
+				}
+				else if (it.width <= 32 && idx_max <= UINT32_MAX && uint64_t(stride) <= (1ULL << 16))
+				{
+					expr += join("ulong(uint(", idx_expr, ")) * ", convert_to_string(stride), "ul + ");
+				}
+				else
+				{
+					expr += join("min(ulong(", idx_expr, "), ", convert_to_string(max_idx), "ul) * ",
+					             convert_to_string(stride), "ul + ");
+				}
+			}
+			else if (is_ptr_elem && !stride)
 			{
 				expr += "0ul + ";
 			}
@@ -20700,6 +20717,10 @@ void CompilerGLSL::emit_block_chain(SPIRBlock &block)
 	ValueSaver<BlockID> chain_block_saver(active_chain_block_id);
 	active_lifetime_close_blocks = &close_blocks;
 	active_chain_block_id = block.self;
+
+	const bool outer_entry_chain = processing_entry_point && current_function &&
+	                               block.self == current_function->entry_block;
+
 	SmallVector<BlockID> cleanup_stack;
 	BlockID next_block = emit_block_chain_inner(block);
 	while (!close_blocks.empty() && close_blocks.back() == block.self)
@@ -20713,6 +20734,8 @@ void CompilerGLSL::emit_block_chain(SPIRBlock &block)
 		cleanup_stack.push_back(next_block);
 		active_chain_block_id = next_block;
 		BlockID current_block_id = next_block;
+		if (outer_entry_chain && close_blocks.empty())
+			emit_entry_spine_block_prologue(get<SPIRBlock>(current_block_id));
 		next_block = emit_block_chain_inner(get<SPIRBlock>(current_block_id));
 		while (!close_blocks.empty() && close_blocks.back() == current_block_id)
 		{

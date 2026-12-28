@@ -298,6 +298,11 @@ static const uint32_t kArgumentBufferBinding = ~(3u);
 // VERTEX-INPUT BOUNDS table (Options::vertex_bounds_buffer_index).  It never matches a real
 // Vulkan set, exactly like kSwizzleBufferBinding and kBufferSizeBufferBinding above.
 static const uint32_t kVertexBoundsBufferBinding = ~(4u);
+
+// Special constant used as the pseudo descriptor set for the
+// device-resident 128B zero fallback buffer (Options::robust_zero_buffer_index).
+static const uint32_t kRobustZeroBufferBinding = ~(8u);
+
 static const uint32_t kMaxArgumentBuffers = 8;
 
 // The [[function_constant]] index gating the mesh slab-dispatch payload
@@ -944,6 +949,10 @@ public:
 		// Enables fragment shader PerVertexKHR stage inputs lowered via Metal 4 vertex_value<T> (requires MSL 4.0+).
 		bool enable_per_vertex_inputs = false;
 
+		// Binds a device-resident 128B zero buffer for branchless device SSBO robustBufferAccess loads <= 128B.
+		bool enable_device_robust_zero = false;
+		uint32_t robust_zero_buffer_index = 15;
+
 		// Narrows SubgroupBallot masks/locals to 32-bit uint when max subgroup width <= 32.
 		bool subgroup_ballot_32bit = false;
 
@@ -1137,6 +1146,14 @@ public:
 	bool emulated_int64_atomics_min_max_only() const
 	{
 		return uses_emulated_atomic64 && !emulated_atomic64_beyond_min_max;
+	}
+
+	// Provide feedback to calling API to allow it to bind the 128B device zero buffer
+	// for branchless device SSBO robustBufferAccess loads (spvRobustZeroBuf).
+	// Only meaningful after compile().
+	bool needs_robust_zero_buffer() const
+	{
+		return used_robust_zero_buffer;
 	}
 
 	// Provide feedback to calling API to determine if the vertex shader writes
@@ -1536,6 +1553,7 @@ protected:
 	void emit_spv_amd_shader_trinary_minmax_op(uint32_t result_type, uint32_t result_id, uint32_t op,
 	                                           const uint32_t *args, uint32_t count) override;
 	void reset(uint32_t iteration_count) override;
+	void on_memory_barrier_flush() override;
 	void emit_block_instructions(SPIRBlock &block) override;
 	void emit_header() override;
 	void emit_function_prototype(SPIRFunction &func, const Bitset &return_flags) override;
@@ -2684,6 +2702,8 @@ protected:
 
 	static constexpr uint32_t kMaxHoistedEntryPointers = 8;
 	static constexpr uint32_t kMaxHoistedArgbufPointers = 24;
+	static constexpr uint32_t kMaxHoistedConstUboLoads = 32;
+	static constexpr uint32_t kMaxHoistedConstUboLoadsWithBarrierOrRQ = 16;
 	struct HoistedUniformBDAPtr
 	{
 		uint32_t result_type = 0;
@@ -2696,9 +2716,19 @@ protected:
 	std::unordered_set<uint32_t> overlapping_argbuf_target_vars;
 	std::unordered_set<uint32_t> func_blocks_pointer_hoist;
 	std::unordered_set<uint32_t> func_blocks_argbuf_ptr_hoist;
+	std::unordered_set<uint32_t> func_has_barrier;
+	std::unordered_set<uint32_t> func_may_hard_abort;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_caller_edges;
+	std::unordered_set<uint32_t> functions_needing_robust_zero_buf;
 	std::unordered_set<uint32_t> written_descriptor_vars;
 	std::unordered_set<uint64_t> written_descriptor_set_bindings;
 	std::unordered_set<uint32_t> entry_unconditional_blocks;
+	std::unordered_set<uint32_t> entry_unconditional_sets;
+	SmallVector<uint32_t> entry_spine_blocks;
+	std::unordered_map<uint32_t, uint32_t> set_hoist_spine_idx;
+	std::unordered_map<uint32_t, uint32_t> entry_var_min_spine_idx;
+	std::unordered_map<uint32_t, uint32_t> post_guard_buffer_size_block;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> post_guard_buffer_size_vars_by_block;
 	struct PostGuardArgbufHoist
 	{
 		uint32_t var_id = 0;
@@ -2716,9 +2746,24 @@ protected:
 	bool pending_bda_hoist_recompile = false;
 	uint32_t hoisted_argbuf_count = 0;
 	const SPIRVariable *maybe_get_backing_variable_const(uint32_t chain) const;
+	uint32_t resolve_canonical_descriptor_var_id(uint32_t vid) const;
 	void collect_static_root_vars(uint32_t id, const std::unordered_map<uint32_t, const Instruction *> &defs,
 	                              SmallVector<uint32_t> &out_vars, bool &out_unresolved,
 	                              const std::unordered_map<uint32_t, SmallVector<uint32_t>> *phi_defs = nullptr) const;
+	bool block_has_early_abort(const SPIRBlock &blk) const;
+	bool region_cleanly_reaches_merge(const CFG &cfg, uint32_t header_id, uint32_t merge_id) const;
+	bool must_access_set_from_block(uint32_t start_block, uint64_t token,
+	                                const std::unordered_map<uint32_t, std::unordered_set<uint64_t>> &block_must_tokens,
+	                                const std::unordered_map<uint32_t, bool> &block_hard_inblock_exit) const;
+	void build_entry_spine_blocks(std::unordered_map<uint32_t, uint32_t> &out_block_spine_idx);
+	bool should_scalarize_buffer_size(uint32_t id) const;
+	void analyze_occupancy_pointer_hoist_safety();
+	void emit_entry_spine_block_prologue(SPIRBlock &block) override;
+	void emit_scalar_buffer_size_decl_or_inline(uint32_t var_id);
+	bool is_uniform_immutable_bda_def(uint32_t val_id, uint32_t load_depth,
+	                                  const std::unordered_map<uint32_t, const Instruction *> &defs,
+	                                  std::unordered_set<uint32_t> &visiting,
+	                                  bool allow_nonwritable_ssbo, bool &out_uses_descriptor) const;
 	void emit_hoisted_uniform_bda_declarations();
 	bool try_capture_uniform_bda_hoist(uint32_t result_type, uint32_t result_id,
 	                                   const std::string &init_expr, std::string &out_ptr_name,
@@ -2818,6 +2863,8 @@ protected:
 	std::vector<HoistedConstUboLoad> hoisted_const_ubo_inits;
 	bool pending_const_ubo_hoist_recompile = false;
 	bool is_entry_const_ubo_hoist_var_eligible(uint32_t var_id) const;
+	void finalize_entry_const_ubo_hoist_candidates();
+	void emit_hoisted_const_ubo_declarations();
 	bool try_capture_const_ubo_hoist(const ConstUboHoistKey &key, uint32_t result_type, uint32_t result_id,
 	                                 const std::string &init_expr, std::string &out_var_name,
 	                                 bool expr_is_dummy = false);
@@ -2837,6 +2884,7 @@ protected:
 	std::vector<uint32_t> rt_mutable_load_dependees;
 	bool rt_function_reads_only_immutable(uint32_t func_id, std::unordered_set<uint32_t> &visiting);
 	void track_rt_mutable_load(uint32_t id, uint32_t ptr);
+	void invalidate_immutable_load_cache_for_store(uint32_t dst_ptr_id);
 	uint32_t find_cached_immutable_robust_load(const ImmutableRobustLoadKey &key, bool is_persistent) const;
 	void record_immutable_robust_load(const ImmutableRobustLoadKey &key, uint32_t id, bool is_persistent,
 	                                  uint32_t bytes);
@@ -2902,15 +2950,27 @@ protected:
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_phi_defs;
 	bool prove_non_negative_signed_index(uint32_t id, uint64_t &out_max) const override;
 	bool prove_non_negative_upper_bound(uint32_t id, uint64_t &out_max, uint32_t depth = 0) const;
+	struct EmittedBufferSizeHoist
+	{
+		uint32_t var_id;
+		std::string decl_needle;
+		std::string expr_name;
+	};
 	std::unordered_set<uint32_t> emitted_buffer_size_var_ids;
 	std::unordered_set<uint32_t> used_buffer_size_var_ids;
 	std::unordered_set<uint32_t> suppressed_buffer_size_var_ids;
+	std::unordered_set<uint32_t> pinned_hoist_buffer_size_var_ids;
+	std::unordered_set<uint32_t> inlined_buffer_size_var_ids;
+	std::unordered_map<uint32_t, std::string> inlined_buffer_size_rhs_for_pass;
+	SmallVector<EmittedBufferSizeHoist> emitted_buffer_size_hoists;
 	bool in_buffer_size_fixup_hook = false;
+	bool in_callee_arg_buffer_size = false;
 	struct EmittedArgbufHoist
 	{
 		uint32_t var_id;
 		std::string decl_needle;
 		std::string ptr_name;
+		bool in_loop;
 	};
 	SmallVector<EmittedArgbufHoist> emitted_argbuf_hoists;
 	std::unordered_set<uint32_t> suppressed_argbuf_hoist_var_ids;
@@ -3033,9 +3093,12 @@ protected:
 	bool can_use_branchless_device_ssbo_load(uint32_t ptr, const SPIRType &type, const MSLRobustBufferBound &bound,
 	                                         uint32_t access_bytes, bool is_volatile);
 	bool can_use_struct_copy_fusion_walk(const SPIRType &pt, const SPIRType &lt, uint32_t depth) const;
+	bool can_use_struct_copy_fusion_dev_zero(uint32_t ptr, const SPIRType &phys_type, const SPIRType &log_type,
+	                                         const MSLRobustBufferBound &bound, uint32_t bytes, bool is_volatile);
 	std::string build_branchless_device_ssbo_load_expr(uint32_t ptr, const SPIRType &type,
 	                                                   const MSLRobustBufferBound &bound, uint32_t access_bytes,
 	                                                   const std::string &robust_guard);
+	bool used_robust_zero_buffer = false;
 	bool ballot_vars_narrowed = false;
 	void narrow_local_ballot_vars_pass();
 	// False when `ptr` is not a bounded buffer access; otherwise `out` is the MSL predicate that
@@ -3477,7 +3540,11 @@ protected:
 	uint32_t argument_buffer_ids[kMaxArgumentBuffers];
 	uint32_t argument_buffer_discrete_mask = 0;
 	uint32_t argument_buffer_device_storage_mask = 0;
+	uint32_t argument_buffer_sized_buffer_mask = 0;
 	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
+
+	bool is_sized_buffer_descriptor_set(uint32_t desc_set) const;
+	bool is_sized_buffer_descriptor_var(const SPIRVariable &var) const;
 
 	void emit_argument_buffer_aliased_descriptor(const SPIRVariable &aliased_var,
 	                                             const SPIRVariable &base_var);

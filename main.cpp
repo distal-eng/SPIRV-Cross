@@ -736,6 +736,8 @@ struct CLIArguments
 	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
 	SmallVector<pair<uint32_t, uint32_t>> msl_frag_output_color_maps;
 	bool msl_enable_per_vertex_inputs = false;
+	bool msl_device_robust_zero = false;
+	uint32_t msl_robust_zero_buffer_index = 15;
 	bool msl_subgroup_ballot_32bit = false;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_inputs;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_outputs;
@@ -1396,6 +1398,8 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
 		msl_opts.default_point_size = args.msl_default_point_size;
 		msl_opts.enable_per_vertex_inputs = args.msl_enable_per_vertex_inputs;
+		msl_opts.enable_device_robust_zero = args.msl_device_robust_zero;
+		msl_opts.robust_zero_buffer_index = args.msl_robust_zero_buffer_index;
 		msl_opts.subgroup_ballot_32bit = args.msl_subgroup_ballot_32bit;
 		msl_comp->set_msl_options(msl_opts);
 		for (auto &v : args.msl_discrete_descriptor_sets)
@@ -1896,6 +1900,9 @@ static int main_inner(int argc, char *argv[])
 		args.msl_inline_uniform_blocks.push_back(make_pair(desc_set, binding));
 	});
 	cbs.add("--msl-enable-per-vertex-inputs", [&args](CLIParser &) { args.msl_enable_per_vertex_inputs = true; });
+	cbs.add("--msl-device-robust-zero", [&args](CLIParser &) { args.msl_device_robust_zero = true; });
+	cbs.add("--msl-robust-zero-buffer-index",
+	        [&args](CLIParser &parser) { args.msl_robust_zero_buffer_index = parser.next_uint(); });
 	cbs.add("--msl-subgroup-ballot-32bit", [&args](CLIParser &) { args.msl_subgroup_ballot_32bit = true; });
 	cbs.add("--msl-force-native-arrays", [&args](CLIParser &) { args.msl_force_native_arrays = true; });
 	cbs.add("--msl-disable-frag-depth-builtin", [&args](CLIParser &) { args.msl_enable_frag_depth_builtin = false; });
