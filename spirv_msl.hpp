@@ -1655,6 +1655,7 @@ protected:
 		SPVFuncImplTailTrimmedArray,
 		SPVFuncImplReduceAdd,
 		SPVFuncImplImageFence,
+		SPVFuncImplDemoteCorrelatedBranch,
 		SPVFuncImplTextureCast,
 		SPVFuncImplMulExtended,
 		SPVFuncImplSetMeshOutputsEXT,
@@ -1670,6 +1671,7 @@ protected:
 		SPVFuncImplRayTraceRayPlainFold,
 		SPVFuncImplRayTraceRaySkipChit,
 		SPVFuncImplRayTraceRayIFBSkipChit,
+		SPVFuncImplRayExecuteCallable,
 		SPVFuncImplGetVertexValue,
 		SPVFuncImplSanitizeInfPositionW,
 	};
@@ -3687,6 +3689,9 @@ protected:
 	bool any_non_restrict_atomic_image_read = false;
 
 	void analyze_image_write_and_alias_usage();
+	std::unordered_set<uint32_t> selection_blocks_needing_branch_demote;
+	void analyze_correlated_branch_demotion();
+	std::string to_selection_condition_expression(const SPIRBlock &from_block, uint32_t cond, bool invert) override;
 	uint32_t canonical_image_var_id(uint32_t var_id) const;
 	uint32_t unwrap_combined_image_id(uint32_t expr_id) const;
 	uint32_t unwrap_texel_ptr_image_id(uint32_t expr_id) const;

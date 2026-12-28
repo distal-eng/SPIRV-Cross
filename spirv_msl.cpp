@@ -3325,6 +3325,10 @@ string CompilerMSL::compile()
 
 	// Analyze reachable image writes and (set, binding) aliases for spvImageFence elision.
 	analyze_image_write_and_alias_usage();
+	// In high-PBE/TPU ubershaders (>= 64 image/texture ops), break long-range GVN i1 predicate
+	// correlation across MergeSelection headers guarding PBE/TPU ops to prevent AGX backend
+	// exponential tail-cloning and interface-register allocation overflow.
+	analyze_correlated_branch_demotion();
 
 	if (uses_sampler_records())
 	{
@@ -17166,6 +17170,12 @@ void CompilerMSL::emit_custom_functions()
 			emit_rt_trace_ray_func(true, "spvTraceRayIFBSkipChit", false, true);
 			break;
 
+		case SPVFuncImplRayExecuteCallable:
+			// On-demand spvExecuteCallable for rt_monolithic_stage, dispatching
+			// statically through ::spvDispatchCallable instead of ctx.stages[...].
+			emit_rt_execute_callable_func(true);
+			break;
+
 		case SPVFuncImplVariableDescriptor:
 			statement("template<typename T>");
 			statement("struct spvDescriptor");
@@ -17410,7 +17420,23 @@ void CompilerMSL::emit_custom_functions()
 
 		case SPVFuncImplImageFence:
 			statement("template <typename ImageT>");
-			statement("void spvImageFence(ImageT img) { img.fence(); }");
+			if (is_ray_tracing_stage() || is_intersection_function_stage() || msl_options.rt_monolithic_stage)
+			{
+				statement("static inline __attribute__((always_inline)) void spvImageFence(ImageT img) { img.fence(); }");
+				statement("template <typename ImageT>");
+				statement("static inline __attribute__((always_inline)) ImageT spvFencedImage(ImageT img) { img.fence(); return img; }");
+			}
+			else
+				statement("void spvImageFence(ImageT img) { img.fence(); }");
+			statement("");
+			break;
+
+		case SPVFuncImplDemoteCorrelatedBranch:
+			statement("static inline __attribute__((always_inline)) bool spvDemoteCorrelatedBranch(bool c)");
+			begin_scope();
+			statement("volatile bool v = c;");
+			statement("return v;");
+			end_scope();
 			statement("");
 			break;
 
@@ -27050,14 +27076,66 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				did_read_dev_fence = need_dev_fence && msl_options.supports_msl_version(3, 2);
 				if (did_read_dev_fence)
 					statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+				if ((is_ray_tracing_stage() || is_intersection_function_stage() || msl_options.rt_monolithic_stage) &&
+				    !(msl_options.use_framebuffer_fetch_subpasses && type.image.dim == DimSubpassData &&
+				      id_is_msl_framebuffer_fetch(img_id)))
+				{
+					// Fold RT image fence into spvFencedImage(expr).read(...) so the texture
+					// handle is loaded once rather than twice across @air.fence_texture_*. Force
+					// materialization of ops[1] so spvFencedImage() is evaluated exactly once.
+					fold_next_rt_image_fence = true;
+					forced_temporaries.insert(ops[1]);
+				}
+				else
+				{
 					// Need to wrap this with a value type,
 					// since the Metal headers are broken and do not consider case when the image is a reference.
 					statement("spvImageFence(", to_expression(img_id), ");");
+				}
 				did_read_fence = true;
 			}
 		}
 
 		emit_texture_op(instruction, false);
+		fold_next_rt_image_fence = false;
+		{
+			uint32_t read_id = ops[1];
+			inherit_expression_dependencies(read_id, img_id);
+			if (type.image.dim != DimSubpassData)
+			{
+				if (auto *read_expr = maybe_get<SPIRExpression>(read_id))
+				{
+					if (read_expr->loaded_from == 0)
+					{
+						if (p_var)
+						{
+							read_expr->loaded_from = p_var->self;
+						}
+						else
+						{
+							auto pit = image_provenance_defs.find(img_id);
+							if (pit != image_provenance_defs.end() && !pit->second.empty())
+								read_expr->loaded_from = *pit->second.begin();
+						}
+					}
+				}
+				if (expression_is_forwarded(read_id))
+				{
+					SmallVector<uint32_t, 8> seen_vids;
+					if (p_var)
+						add_image_dependee(p_var->self, read_id, seen_vids);
+					auto pit = image_provenance_defs.find(img_id);
+					if (pit != image_provenance_defs.end())
+						for (uint32_t vid : pit->second)
+							add_image_dependee(vid, read_id, seen_vids);
+					if (is_ray_tracing_stage() && type.image.sampled == 2 && seen_vids.empty())
+						rt_mutable_load_dependees.push_back(read_id);
+				}
+				if (!image_hazard_slots.empty())
+					apply_emit_image_read_t(read_hazard_slots, read_dyn_key, read_has_dyn_key,
+					                        did_read_fence, did_read_dev_fence);
+			}
+		}
 		break;
 	}
 
@@ -28123,8 +28201,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	case OpExecuteCallableKHR:
 	{
-		if (msl_options.rt_monolithic_stage)
-			SPIRV_CROSS_THROW("OpExecuteCallableKHR is not supported in rt_monolithic_stage mode.");
+		if (msl_options.rt_monolithic_stage && get_execution_model() == ExecutionModelCallableKHR)
+			SPIRV_CROSS_THROW("Recursive OpExecuteCallableKHR from a callable stage is not supported in rt_monolithic_stage mode.");
 		switch (get_execution_model())
 		{
 		case ExecutionModelRayGenerationKHR:
@@ -28138,6 +28216,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		rt_stage_control_require_entry("OpExecuteCallableKHR");
 		flush_variable_declaration(ops[1]);
 		add_spv_func_and_recompile(SPVFuncImplRayDispatchContext);
+		if (msl_options.rt_monolithic_stage)
+			add_spv_func_and_recompile(SPVFuncImplRayExecuteCallable);
 		statement("spvExecuteCallable(spvCtx, ", to_expression(ops[0]), ", &", to_expression(ops[1]), ");");
 		// The dispatched callable stage writes the callable-data variable
 		// through the context; invalidate any forwarded loads of it.
@@ -32837,7 +32917,13 @@ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
 	}
 	else
 	{
-		fname = to_expression(combined ? combined->image : img) + ".";
+		string tex_expr = to_expression(combined ? combined->image : img);
+		if (fold_next_rt_image_fence)
+		{
+			tex_expr = join("spvFencedImage(", tex_expr, ")");
+			fold_next_rt_image_fence = false;
+		}
+		fname = tex_expr + ".";
 
 		// Texture function and sampler
 		if (args.base.is_fetch)
@@ -37333,6 +37419,7 @@ void CompilerMSL::reset(uint32_t iteration_count)
 	current_image_hazard_state.clear();
 	bb_fenced_ssa_clean.clear();
 	bb_fenced_ssa_atomic_clean.clear();
+	fold_next_rt_image_fence = false;
 	pending_image_dependee_vars.clear();
 	analyzed_fusion_func_id = 0;
 	func_id_use_counts.clear();
@@ -37436,6 +37523,233 @@ bool CompilerMSL::type_has_image(const SPIRType &type, uint32_t depth) const
 		}
 	}
 	return false;
+}
+
+void CompilerMSL::analyze_correlated_branch_demotion()
+{
+	selection_blocks_needing_branch_demote.clear();
+
+	static constexpr uint32_t kAGXCorrelatedBranchImageOpThreshold = 64u;
+
+	auto is_pbe_tpu_image_op = [](Op op) -> bool {
+		if ((op >= OpImageSampleImplicitLod && op <= OpImageSampleProjDrefExplicitLod) ||
+		    (op >= OpImageSparseSampleImplicitLod && op <= OpImageSparseDrefGather))
+			return true;
+		switch (op)
+		{
+		case OpImageRead:
+		case OpImageWrite:
+		case OpImageFetch:
+		case OpImageGather:
+		case OpImageDrefGather:
+		case OpImageTexelPointer:
+		case OpImageQueryFormat:
+		case OpImageQueryOrder:
+		case OpImageQuerySizeLod:
+		case OpImageQuerySize:
+		case OpImageQueryLod:
+		case OpImageQueryLevels:
+		case OpImageQuerySamples:
+		case OpImageSparseRead:
+			return true;
+		default:
+			return false;
+		}
+	};
+
+	auto is_convergence_sensitive_op = [](Op op) -> bool {
+		if (op >= OpGroupNonUniformElect && op <= OpGroupNonUniformQuadSwap)
+			return true;
+		switch (op)
+		{
+		case OpControlBarrier:
+		case OpBeginInvocationInterlockEXT:
+		case OpEndInvocationInterlockEXT:
+		case OpEmitMeshTasksEXT:
+		case OpSetMeshOutputsEXT:
+		case OpGroupNonUniformRotateKHR:
+		case OpGroupNonUniformQuadAllKHR:
+		case OpGroupNonUniformQuadAnyKHR:
+		case OpGroupNonUniformPartitionEXT:
+		case OpSubgroupBallotKHR:
+		case OpSubgroupFirstInvocationKHR:
+		case OpSubgroupAllKHR:
+		case OpSubgroupAnyKHR:
+		case OpSubgroupAllEqualKHR:
+		case OpSubgroupReadInvocationKHR:
+		case OpDPdx:
+		case OpDPdy:
+		case OpFwidth:
+		case OpDPdxFine:
+		case OpDPdyFine:
+		case OpFwidthFine:
+		case OpDPdxCoarse:
+		case OpDPdyCoarse:
+		case OpFwidthCoarse:
+			return true;
+		default:
+			return false;
+		}
+	};
+
+	auto reachable_funcs = collect_reachable_functions();
+	std::unordered_set<uint32_t> func_has_pbe_tpu;
+	std::unordered_set<uint32_t> func_has_convergence;
+	std::unordered_map<uint32_t, uint32_t> func_direct_pbe_tpu_count;
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		uint32_t direct_ops = 0;
+		for (auto block_id : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				Op op = static_cast<Op>(inst.op);
+				if (is_pbe_tpu_image_op(op))
+				{
+					direct_ops++;
+					func_has_pbe_tpu.insert(fn_id);
+				}
+				if (is_convergence_sensitive_op(op))
+					func_has_convergence.insert(fn_id);
+			}
+		}
+		func_direct_pbe_tpu_count[fn_id] = direct_ops;
+	}
+
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fn_id);
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+						continue;
+					uint32_t callee_id = stream(inst)[2];
+					if (func_has_pbe_tpu.count(callee_id) && func_has_pbe_tpu.insert(fn_id).second)
+						changed = true;
+					if (func_has_convergence.count(callee_id) && func_has_convergence.insert(fn_id).second)
+						changed = true;
+				}
+			}
+		}
+	}
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		uint32_t fn_pbe_tpu_ops = func_direct_pbe_tpu_count[fn_id];
+		if (fn_pbe_tpu_ops < kAGXCorrelatedBranchImageOpThreshold)
+		{
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) == OpFunctionCall && inst.length >= 3 &&
+					    func_has_pbe_tpu.count(stream(inst)[2]))
+						fn_pbe_tpu_ops++;
+				}
+			}
+		}
+		if (fn_pbe_tpu_ops < kAGXCorrelatedBranchImageOpThreshold)
+			continue;
+
+		CFG cfg(*this, fn);
+		auto is_dominated_by = [&](uint32_t node, uint32_t dom) -> bool {
+			uint32_t cur = node;
+			while (cur != 0)
+			{
+				if (cur == dom)
+					return true;
+				uint32_t idom = cfg.get_immediate_dominator(cur);
+				if (idom == cur)
+					break;
+				cur = idom;
+			}
+			return false;
+		};
+
+		for (auto block_id : fn.blocks)
+		{
+			if (!cfg.is_reachable(block_id))
+				continue;
+			const auto &b = get<SPIRBlock>(block_id);
+			if (b.terminator != SPIRBlock::Select || b.merge != SPIRBlock::MergeSelection || b.next_block == 0)
+				continue;
+
+			SmallVector<uint32_t> worklist;
+			std::unordered_set<uint32_t> visited;
+			visited.insert(b.self);
+			visited.insert(b.next_block);
+			auto enqueue = [&](uint32_t target) {
+				if (target != 0 && !visited.count(target) && cfg.is_reachable(target) &&
+				    is_dominated_by(target, b.self))
+				{
+					visited.insert(target);
+					worklist.push_back(target);
+				}
+			};
+			enqueue(b.true_block);
+			enqueue(b.false_block);
+
+			bool has_pbe_tpu = false;
+			bool has_convergence = false;
+			while (!worklist.empty())
+			{
+				uint32_t cur_id = worklist.back();
+				worklist.pop_back();
+				const auto *cur = maybe_get<SPIRBlock>(cur_id);
+				if (!cur)
+					continue;
+				for (const auto &inst : cur->ops)
+				{
+					Op op = static_cast<Op>(inst.op);
+					if (is_pbe_tpu_image_op(op))
+						has_pbe_tpu = true;
+					if (is_convergence_sensitive_op(op))
+						has_convergence = true;
+					if (op == OpFunctionCall && inst.length >= 3)
+					{
+						uint32_t callee_id = stream(inst)[2];
+						if (func_has_pbe_tpu.count(callee_id))
+							has_pbe_tpu = true;
+						if (func_has_convergence.count(callee_id))
+							has_convergence = true;
+					}
+				}
+				if (has_convergence)
+					break;
+				for (uint32_t succ : cfg.get_succeeding_edges(cur_id))
+					enqueue(succ);
+			}
+
+			if (has_pbe_tpu && !has_convergence)
+				selection_blocks_needing_branch_demote.insert(b.self);
+		}
+	}
+
+	if (!selection_blocks_needing_branch_demote.empty())
+		spv_function_implementations.insert(SPVFuncImplDemoteCorrelatedBranch);
+}
+
+string CompilerMSL::to_selection_condition_expression(const SPIRBlock &from_block, uint32_t cond, bool invert)
+{
+	string expr = CompilerGLSL::to_selection_condition_expression(from_block, cond, invert);
+	if (selection_blocks_needing_branch_demote.count(from_block.self))
+	{
+		add_spv_func_and_recompile(SPVFuncImplDemoteCorrelatedBranch);
+		return join("spvDemoteCorrelatedBranch(", expr, ")");
+	}
+	return expr;
 }
 
 void CompilerMSL::analyze_image_write_and_alias_usage()
@@ -40278,6 +40592,8 @@ void CompilerMSL::apply_emit_image_read_t(const SmallVector<uint32_t, 4> &target
                                           const DynamicSSAFenceKey &dyn_key, bool has_dyn_key,
                                           bool did_fence, bool did_dev_fence)
 {
+	if (did_dev_fence)
+		current_image_hazard_state.clear_all_slots_mask(kImgHazDevFenceBeforeReadT | kImgHazDevFenceBeforeWriteT);
 	if (did_fence && target_slots.size() == 1u)
 	{
 		uint32_t s = target_slots[0];
@@ -40324,6 +40640,8 @@ void CompilerMSL::query_emit_image_write_t_fence(uint32_t img_id, bool &need_fen
 void CompilerMSL::apply_emit_image_write_t(const SmallVector<uint32_t, 4> &target_slots,
                                            bool is_predicated, bool did_fence, bool did_dev_fence)
 {
+	if (did_dev_fence && !is_predicated)
+		current_image_hazard_state.clear_all_slots_mask(kImgHazDevFenceBeforeReadT | kImgHazDevFenceBeforeWriteT);
 	if (did_fence && !is_predicated && target_slots.size() == 1u)
 	{
 		uint32_t s = target_slots[0];
@@ -40422,6 +40740,7 @@ void CompilerMSL::apply_emit_image_barrier(uint32_t id_mem_sem)
 	current_image_hazard_state.join_from(image_hazard_barrier_dirty_mask);
 	bb_fenced_ssa_clean.clear();
 	bb_fenced_ssa_atomic_clean.clear();
+	fold_next_rt_image_fence = false;
 }
 
 void CompilerMSL::apply_emit_rt_cross_stage_dirty()
@@ -40431,6 +40750,7 @@ void CompilerMSL::apply_emit_rt_cross_stage_dirty()
 	current_image_hazard_state.join_from(image_hazard_rt_dirty_mask);
 	bb_fenced_ssa_clean.clear();
 	bb_fenced_ssa_atomic_clean.clear();
+	fold_next_rt_image_fence = false;
 }
 
 void CompilerMSL::apply_emit_image_func_call(uint32_t callee_id, const uint32_t *call_args, uint32_t num_args)
@@ -66117,7 +66437,11 @@ std::string CompilerMSL::struct_decl_attribute(const SPIRType &type)
 				attrs.push_back(join("aligned(", align, ")"));
 		}
 	}
-	if (has_extended_decoration(type.self, SPIRVCrossDecorationMayAliasStruct))
+	// Monolithic / Hybrid RT concatenates multiple stages wrapped in distinct
+	// spvRTStageNS_<i> C++ namespaces into one translation unit. Different stages may
+	// access the same buffer binding through distinct namespace-scoped SPIR-V block structs;
+	// mark structs __may_alias__ so Clang -O2 C++ TBAA never CSEs loads across inlined stages.
+	if (msl_options.rt_monolithic_stage || has_extended_decoration(type.self, SPIRVCrossDecorationMayAliasStruct))
 		attrs.push_back("__may_alias__");
 	if (attrs.empty())
 		return "";

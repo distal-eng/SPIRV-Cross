@@ -748,6 +748,7 @@ protected:
 
 	void branch(BlockID from, BlockID to);
 	void branch_to_continue(BlockID from, BlockID to);
+	virtual std::string to_selection_condition_expression(const SPIRBlock &from_block, uint32_t cond, bool invert);
 	void branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block);
 	void flush_phi(BlockID from, BlockID to);
 	void flush_variable_declaration(uint32_t id);

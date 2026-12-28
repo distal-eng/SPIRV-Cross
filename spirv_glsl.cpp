@@ -20218,6 +20218,11 @@ void CompilerGLSL::branch(BlockID from, BlockID to)
 	// Inner scope always takes precedence.
 }
 
+string CompilerGLSL::to_selection_condition_expression(const SPIRBlock &, uint32_t cond, bool invert)
+{
+	return invert ? join("!", to_enclosed_expression(cond)) : to_expression(cond);
+}
+
 void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, BlockID false_block)
 {
 	auto &from_block = get<SPIRBlock>(from);
@@ -20237,7 +20242,7 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 
 	if (true_block_needs_code)
 	{
-		statement("if (", to_expression(cond), ")");
+		statement("if (", to_selection_condition_expression(from_block, cond, false), ")");
 		begin_scope();
 		branch(from, true_block);
 		end_scope();
@@ -20253,7 +20258,7 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 	else if (false_block_needs_code)
 	{
 		// Only need false path, use negative conditional.
-		statement("if (!", to_enclosed_expression(cond), ")");
+		statement("if (", to_selection_condition_expression(from_block, cond, true), ")");
 		begin_scope();
 		branch(from, false_block);
 		end_scope();
