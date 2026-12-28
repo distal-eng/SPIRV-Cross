@@ -1794,8 +1794,13 @@ void CompilerMSL::emit_entry_point_declarations()
 	}
 
 	// Holds SetMeshOutputsEXT information. Threadgroup since first thread wins.
-	if (processing_entry_point && is_mesh_shader())
+	if (processing_entry_point && is_mesh_shader() && !mesh_direct_plan.direct_sizes)
 		statement("threadgroup uint2 spvMeshSizes;");
+	if (processing_entry_point && is_mesh_shader() && mesh_direct_plan.direct_sizes_conditional)
+		statement("bool spvDidSetMeshOutputs = false;");
+	if (processing_entry_point && is_mesh_shader() && mesh_direct_plan.direct_sizes &&
+	    mesh_direct_plan.emit_default_prim_epilogue)
+		statement("uint spvDirectPrimCount = 0u;");
 }
 
 string CompilerMSL::compile()
@@ -1954,6 +1959,7 @@ string CompilerMSL::compile()
 	{
 		mesh_out_per_vertex = add_meshlet_block(false);
 		mesh_out_per_primitive = add_meshlet_block(true);
+		analyze_mesh_output_direct_emission();
 	}
 
 	// Metal vertex functions that define no output must disable rasterization and return void.
@@ -2006,6 +2012,7 @@ string CompilerMSL::compile()
 
 		// Move constructor for this type is broken on GCC 4.9 ...
 		buffer.reset();
+		clear_direct_mesh_emit_state();
 
 		emit_header();
 		emit_custom_templates();
@@ -2131,7 +2138,8 @@ void CompilerMSL::localize_global_variables()
 		}
 		else if (var.storage == StorageClassOutput && is_mesh_shader())
 		{
-			entry_func.add_local_variable(v_id);
+			if (!mesh_direct_plan.is_direct_output_var(v_id, builtin_mesh_primitive_indices_id))
+				entry_func.add_local_variable(v_id);
 			iter = global_variables.erase(iter);
 		}
 		else
@@ -2170,9 +2178,12 @@ void CompilerMSL::extract_global_variables_from_functions()
 			}
 		}
 
-		if (var.storage == StorageClassInput || var.storage == StorageClassOutput ||
-		    var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
-		    var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer)
+		if (var.self != builtin_mesh_object_id &&
+		    (var.storage == StorageClassInput ||
+		     (var.storage == StorageClassOutput &&
+		      !mesh_direct_plan.is_direct_output_var(var.self, builtin_mesh_primitive_indices_id)) ||
+		     var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
+		     var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer))
 		{
 			global_var_ids.insert(var.self);
 		}
@@ -2288,6 +2299,8 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 					if (msl_options.input_attachment_is_ds_attachment && base_id == builtin_frag_depth_id)
 						writes_to_depth = true;
 				}
+				if (builtin_mesh_object_id != 0 && mesh_direct_plan.is_direct_store_offset(i.offset))
+					added_arg_ids.insert(builtin_mesh_object_id);
 
 				uint32_t rvalue_id = ops[1];
 				if (global_var_ids.find(rvalue_id) != global_var_ids.end())
@@ -2586,10 +2599,24 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 
 			case OpSetMeshOutputsEXT:
 			{
-				if (builtin_local_invocation_index_id != 0)
-					added_arg_ids.insert(builtin_local_invocation_index_id);
-				if (builtin_mesh_sizes_id != 0)
-					added_arg_ids.insert(builtin_mesh_sizes_id);
+				if (mesh_direct_plan.direct_sizes)
+				{
+					if (builtin_local_invocation_index_id != 0)
+						added_arg_ids.insert(builtin_local_invocation_index_id);
+					if (builtin_mesh_object_id != 0)
+						added_arg_ids.insert(builtin_mesh_object_id);
+					if (builtin_mesh_did_set_outputs_id != 0)
+						added_arg_ids.insert(builtin_mesh_did_set_outputs_id);
+					if (builtin_mesh_direct_prim_count_id != 0)
+						added_arg_ids.insert(builtin_mesh_direct_prim_count_id);
+				}
+				else
+				{
+					if (builtin_local_invocation_index_id != 0)
+						added_arg_ids.insert(builtin_local_invocation_index_id);
+					if (builtin_mesh_sizes_id != 0)
+						added_arg_ids.insert(builtin_mesh_sizes_id);
+				}
 				break;
 			}
 
@@ -6412,6 +6439,28 @@ void CompilerMSL::ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t in
 
 void CompilerMSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_expression)
 {
+	if (mesh_direct_plan.tg_indices_packed_u16)
+	{
+		if (auto *bv = maybe_get_backing_variable(lhs_expression))
+		{
+			if (bv->self == builtin_mesh_primitive_indices_id ||
+			    bv->basevariable == builtin_mesh_primitive_indices_id)
+			{
+				const auto &lhs_pt = get_pointee_type(expression_type(lhs_expression));
+				if (lhs_pt.array.empty())
+				{
+					const char *cast_t = (lhs_pt.vecsize == 3) ? "packed_ushort3" :
+					                     (lhs_pt.vecsize == 2) ? "ushort2" :
+					                                             "ushort";
+					string lhs_str = to_expression(lhs_expression);
+					string rhs_str = to_unpacked_expression(rhs_expression);
+					statement(lhs_str, " = ", cast_t, "(", rhs_str, ");");
+					register_write(lhs_expression);
+					return;
+				}
+			}
+		}
+	}
 	auto &type = expression_type(rhs_expression);
 
 	bool lhs_remapped_type = has_extended_decoration(lhs_expression, SPIRVCrossDecorationPhysicalTypeID);
@@ -16619,6 +16668,27 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	{
 		uint32_t id = ops[1];
 		uint32_t ptr = ops[2];
+		if (mesh_direct_plan.tg_indices_packed_u16)
+		{
+			if (auto *bv = maybe_get_backing_variable(ptr))
+			{
+				if (bv->self == builtin_mesh_primitive_indices_id ||
+				    bv->basevariable == builtin_mesh_primitive_indices_id)
+				{
+					const auto &res_t = get<SPIRType>(ops[0]);
+					if (res_t.array.empty())
+					{
+						const char *cast_t = (res_t.vecsize == 3) ? "uint3" :
+						                     (res_t.vecsize == 2) ? "uint2" :
+						                                            "uint";
+						bool forward = should_forward(ptr) && !options.force_temporary;
+						emit_op(ops[0], id, join(cast_t, "(", to_expression(ptr), ")"), forward);
+						register_read(id, ptr, forward);
+						break;
+					}
+				}
+			}
+		}
 		if (try_emit_unaligned_raw_psb_load(instruction))
 		{
 			if (is_ray_tracing_stage())
@@ -17296,6 +17366,9 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	case OpStore:
 	{
+		if (try_emit_direct_mesh_store(instruction))
+			break;
+
 		const auto &type = expression_type(ops[0]);
 
 		if (is_out_of_bounds_tessellation_level(ops[0]))
@@ -17893,7 +17966,32 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	case OpSetMeshOutputsEXT:
 	{
-		flush_variable_declaration(builtin_mesh_primitive_indices_id);
+		if (mesh_direct_plan.direct_sizes)
+		{
+			require_non_simple_continue_block();
+			if (!maybe_get<SPIRConstant>(ops[0]) && !maybe_get<SPIRUndef>(ops[0]))
+				statement("(void)(", to_unpacked_expression(ops[0]), ");");
+			std::string prim_expr = to_unpacked_expression(ops[1]);
+			if (mesh_direct_plan.direct_sizes_conditional)
+				statement("spvDidSetMeshOutputs = true;");
+			if (mesh_direct_plan.emit_default_prim_epilogue)
+			{
+				if (!maybe_get<SPIRConstant>(ops[1]))
+				{
+					std::string pcnt_var = join("spvSetPrimCnt_", mesh_direct_tmp_counter++);
+					statement("const uint ", pcnt_var, " = uint(", prim_expr, ");");
+					prim_expr = pcnt_var;
+				}
+				statement("spvDirectPrimCount = uint(", prim_expr, ");");
+			}
+			statement("if (gl_LocalInvocationIndex == 0)");
+			begin_scope();
+			statement("spvMesh.set_primitive_count(", prim_expr, ");");
+			end_scope();
+			break;
+		}
+		if (!mesh_direct_plan.direct_indices && builtin_mesh_primitive_indices_id != 0)
+			flush_variable_declaration(builtin_mesh_primitive_indices_id);
 		add_spv_func_and_recompile(SPVFuncImplSetMeshOutputsEXT);
 		statement("spvSetMeshOutputsEXT(gl_LocalInvocationIndex, spvMeshSizes, ", to_unpacked_expression(ops[0]), ", ", to_unpacked_expression(ops[1]), ");");
 		break;
@@ -21896,6 +21994,27 @@ static string create_swizzle(MSLComponentSwizzle swizzle)
 // Manufacture automatic sampler arg for SampledImage texture.
 string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_t id)
 {
+	if (builtin_mesh_object_id != 0)
+	{
+		auto *mesh_var = maybe_get<SPIRVariable>(id);
+		if (id == builtin_mesh_object_id || (mesh_var && mesh_var->basevariable == builtin_mesh_object_id))
+			return "spvMesh";
+	}
+	if (builtin_mesh_did_set_outputs_id != 0)
+	{
+		auto *dso_var = maybe_get<SPIRVariable>(id);
+		if (id == builtin_mesh_did_set_outputs_id ||
+		    (dso_var && dso_var->basevariable == builtin_mesh_did_set_outputs_id))
+			return "spvDidSetMeshOutputs";
+	}
+	if (builtin_mesh_direct_prim_count_id != 0)
+	{
+		auto *dpc_var = maybe_get<SPIRVariable>(id);
+		if (id == builtin_mesh_direct_prim_count_id ||
+		    (dpc_var && dpc_var->basevariable == builtin_mesh_direct_prim_count_id))
+			return "spvDirectPrimCount";
+	}
+
 	string arg_str;
 
 	auto &type = expression_type(id);
@@ -24367,11 +24486,11 @@ void CompilerMSL::emit_struct_member(const SPIRType &type, uint32_t member_type_
 		bool synthetic_default_position =
 		    mesh_out_per_vertex != 0 && type.self == ID(mesh_out_per_vertex) && builtin == BuiltInPosition &&
 		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
-		// Per-primitive twin: synthesized zero-default Layer / ViewportIndex members
-		// (add_meshlet_block) likewise exist BECAUSE the module never writes the builtin.
+		// Per-primitive twin: synthesized zero-default Layer / ViewportIndex / CullPrimitiveEXT
+		// members (add_meshlet_block) likewise exist BECAUSE the module never writes the builtin.
 		bool synthetic_default_prim_builtin =
 		    mesh_out_per_primitive != 0 && type.self == ID(mesh_out_per_primitive) &&
-		    (builtin == BuiltInLayer || builtin == BuiltInViewportIndex) &&
+		    (builtin == BuiltInLayer || builtin == BuiltInViewportIndex || builtin == BuiltInCullPrimitiveEXT) &&
 		    !has_extended_member_decoration(type.self, index, SPIRVCrossDecorationInterfaceOrigID);
 		if (!synthetic_default_point_size && !synthetic_default_position && !synthetic_default_prim_builtin &&
 		    !has_active_builtin(builtin, StorageClassOutput) && !has_active_builtin(builtin, StorageClassInput))
@@ -24987,6 +25106,178 @@ bool CompilerMSL::is_tese_shader() const
 bool CompilerMSL::is_mesh_shader() const
 {
 	return get_execution_model() == ExecutionModelMeshEXT;
+}
+
+
+bool CompilerMSL::type_contains_array_with_min_elems(const SPIRType &type, uint32_t min_elems, uint32_t depth) const
+{
+	if (depth > 16u)
+		return false;
+	if (!type.array.empty())
+	{
+		uint32_t dim_idx = uint32_t(type.array.size()) - 1u;
+		if (!type.array_size_literal[dim_idx] || to_array_size_literal(type, dim_idx) >= min_elems)
+			return true;
+		if (type.parent_type)
+			return type_contains_array_with_min_elems(get<SPIRType>(type.parent_type), min_elems, depth + 1u);
+		return false;
+	}
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t mtid : type.member_types)
+		{
+			if (type_contains_array_with_min_elems(get<SPIRType>(mtid), min_elems, depth + 1u))
+				return true;
+		}
+	}
+	return false;
+}
+
+bool CompilerMSL::struct_has_explicit_layout_decorations(uint32_t type_id, const SPIRType &type, uint32_t depth) const
+{
+	if (depth > 16u)
+		return false;
+	if (type.pointer && type.parent_type)
+		return struct_has_explicit_layout_decorations(type.parent_type, get<SPIRType>(type.parent_type), depth + 1u);
+	if (!type.array.empty())
+	{
+		if (type_id && has_decoration(type_id, DecorationArrayStride))
+			return true;
+		if (type.parent_type)
+			return struct_has_explicit_layout_decorations(type.parent_type, get<SPIRType>(type.parent_type), depth + 1u);
+		return false;
+	}
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t i = 0; i < uint32_t(type.member_types.size()); ++i)
+		{
+			if (has_member_decoration(type.self, i, DecorationOffset) ||
+			    has_member_decoration(type.self, i, DecorationMatrixStride))
+				return true;
+			uint32_t mtid = type.member_types[i];
+			if (struct_has_explicit_layout_decorations(mtid, get<SPIRType>(mtid), depth + 1u))
+				return true;
+		}
+	}
+	return false;
+}
+
+void CompilerMSL::emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
+                                                const std::string &src_expr, uint32_t depth, bool parallel_outer)
+{
+	if (!type.array.empty())
+	{
+		uint32_t dim_idx = uint32_t(type.array.size()) - 1u;
+		string dim_str = to_array_size(type, dim_idx);
+		bool is_lit = type.array_size_literal[dim_idx];
+		uint32_t lit_n = is_lit ? to_array_size_literal(type, dim_idx) : 4u;
+		uint32_t elem_tid = type.parent_type;
+		const auto &elem_t = get<SPIRType>(elem_tid);
+		string iv = join("spvCI_", depth);
+		const bool is_padded_elem =
+		    elem_t.array.empty() && elem_t.basetype == SPIRType::Struct && type_id &&
+		    has_decoration(type_id, DecorationArrayStride) &&
+		    padded_struct_array_stride(type, type_id, &type) != 0;
+		string elem_suffix = is_padded_elem ? ".data" : "";
+		if (parallel_outer && (!is_lit || lit_n >= 4u))
+		{
+			statement("for (uint ", iv, " = ", to_expression(builtin_local_invocation_index_id), "; ", iv, " < ",
+			          dim_str, "; ", iv, " += spvWGFlatSize)");
+			begin_scope();
+			emit_task_payload_shadow_copy(elem_tid, elem_t, join(dst_expr, "[", iv, "]", elem_suffix),
+			                              join(src_expr, "[", iv, "]", elem_suffix), depth + 1u, false);
+			end_scope();
+		}
+		else if (parallel_outer)
+		{
+			if (type_contains_array_with_min_elems(elem_t, 4u))
+			{
+				statement("for (uint ", iv, " = 0u; ", iv, " < ", dim_str, "; ++", iv, ")");
+				begin_scope();
+				emit_task_payload_shadow_copy(elem_tid, elem_t, join(dst_expr, "[", iv, "]", elem_suffix),
+				                              join(src_expr, "[", iv, "]", elem_suffix), depth + 1u, true);
+				end_scope();
+			}
+			else
+			{
+				statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+				begin_scope();
+				statement("for (uint ", iv, " = 0u; ", iv, " < ", dim_str, "; ++", iv, ")");
+				begin_scope();
+				emit_task_payload_shadow_copy(elem_tid, elem_t, join(dst_expr, "[", iv, "]", elem_suffix),
+				                              join(src_expr, "[", iv, "]", elem_suffix), depth + 1u, false);
+				end_scope();
+				end_scope();
+			}
+		}
+		else
+		{
+			statement("for (uint ", iv, " = 0u; ", iv, " < ", dim_str, "; ++", iv, ")");
+			begin_scope();
+			emit_task_payload_shadow_copy(elem_tid, elem_t, join(dst_expr, "[", iv, "]", elem_suffix),
+			                              join(src_expr, "[", iv, "]", elem_suffix), depth + 1u, false);
+			end_scope();
+		}
+		return;
+	}
+	if (type.basetype == SPIRType::Struct)
+	{
+		if (parallel_outer)
+		{
+			SmallVector<uint32_t> scalar_members;
+			SmallVector<uint32_t> parallel_members;
+			for (uint32_t m = 0; m < uint32_t(type.member_types.size()); ++m)
+			{
+				const auto &mt = get<SPIRType>(type.member_types[m]);
+				if (type_contains_array_with_min_elems(mt, 4u))
+					parallel_members.push_back(m);
+				else
+					scalar_members.push_back(m);
+			}
+			if (!scalar_members.empty())
+			{
+				statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+				begin_scope();
+				for (uint32_t m : scalar_members)
+				{
+					uint32_t mtid = type.member_types[m];
+					string mname = to_member_name(type, m);
+					emit_task_payload_shadow_copy(mtid, get<SPIRType>(mtid), join(dst_expr, ".", mname),
+					                              join(src_expr, ".", mname), depth, false);
+				}
+				end_scope();
+			}
+			for (uint32_t m : parallel_members)
+			{
+				uint32_t mtid = type.member_types[m];
+				string mname = to_member_name(type, m);
+				emit_task_payload_shadow_copy(mtid, get<SPIRType>(mtid), join(dst_expr, ".", mname),
+				                              join(src_expr, ".", mname), depth, true);
+			}
+		}
+		else
+		{
+			for (uint32_t m = 0; m < uint32_t(type.member_types.size()); ++m)
+			{
+				uint32_t mtid = type.member_types[m];
+				string mname = to_member_name(type, m);
+				emit_task_payload_shadow_copy(mtid, get<SPIRType>(mtid), join(dst_expr, ".", mname),
+				                              join(src_expr, ".", mname), depth, false);
+			}
+		}
+		return;
+	}
+	if (parallel_outer)
+	{
+		statement("if (", to_expression(builtin_local_invocation_index_id), " == 0u)");
+		begin_scope();
+		statement(dst_expr, " = ", src_expr, ";");
+		end_scope();
+	}
+	else
+	{
+		statement(dst_expr, " = ", src_expr, ";");
+	}
 }
 
 bool CompilerMSL::uses_explicit_early_fragment_test()
@@ -26115,12 +26406,33 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 		});
 	}
 
-	if (is_mesh_shader())
+	if (is_mesh_shader() && !mesh_direct_plan.direct_sizes)
 	{
 		// If shader doesn't call SetMeshOutputsEXT, nothing should be rendered.
 		// No need to barrier after this, because only thread 0 writes to this later.
 		entry_func.fixup_hooks_in.push_back([this]() { statement("if (gl_LocalInvocationIndex == 0) spvMeshSizes.y = 0u;"); });
 		entry_func.fixup_hooks_out.push_back([this]() { emit_mesh_outputs(); });
+	}
+	else if (is_mesh_shader() &&
+	         (mesh_direct_plan.direct_sizes_conditional || mesh_direct_plan.emit_default_prim_epilogue))
+	{
+		entry_func.fixup_hooks_out.push_back([this]() {
+			if (mesh_direct_plan.direct_sizes_conditional)
+			{
+				statement("if (!spvDidSetMeshOutputs && gl_LocalInvocationIndex == 0u)");
+				begin_scope();
+				statement("spvMesh.set_primitive_count(0u);");
+				end_scope();
+			}
+			if (mesh_direct_plan.emit_default_prim_epilogue)
+			{
+				statement("const uint spvWGFlatSize = (gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z);");
+				statement("for (uint spvPI = gl_LocalInvocationIndex; spvPI < spvDirectPrimCount; spvPI += spvWGFlatSize)");
+				begin_scope();
+				statement("spvMesh.set_primitive(spvPI, spvPerPrimitive{});");
+				end_scope();
+			}
+		});
 	}
 
 	// Look for sampled images and buffer. Add hooks to set up the swizzle constants or array lengths.
@@ -26934,6 +27246,32 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	auto &var_type = get<SPIRType>(arg.type);
 	StorageClass type_storage = var_type.storage;
 
+	// The 64-bit-atomics lock-table address travels into helper functions
+	// BY VALUE. Its entry-scope source differs per stage family — a `constant ulong&`
+	// API argument in non-RT stages, a thread-scope context alias in RT stages — and
+	// only a value parameter binds both (a `constant` reference cannot bind the
+	// thread-scope alias).
+	if (builtin_mesh_object_id != 0 &&
+	    (arg.id == builtin_mesh_object_id || var.basevariable == builtin_mesh_object_id))
+		return "thread spvMesh_t& spvMesh";
+	if (builtin_mesh_did_set_outputs_id != 0 &&
+	    (arg.id == builtin_mesh_did_set_outputs_id || var.basevariable == builtin_mesh_did_set_outputs_id))
+		return "thread bool& spvDidSetMeshOutputs";
+	if (builtin_mesh_direct_prim_count_id != 0 &&
+	    (arg.id == builtin_mesh_direct_prim_count_id || var.basevariable == builtin_mesh_direct_prim_count_id))
+		return "thread uint& spvDirectPrimCount";
+	if (mesh_direct_plan.tg_indices_packed_u16 &&
+	    (arg.id == builtin_mesh_primitive_indices_id || var.basevariable == builtin_mesh_primitive_indices_id))
+	{
+		auto &arr_t = get_variable_data_type(var);
+		string vname = to_name(var.basevariable != 0 ? uint32_t(var.basevariable) : uint32_t(var.self));
+		if (using_builtin_array())
+			return join("threadgroup ", tg_packed_u16_elem_type_name(), " (&", vname, ")",
+			            type_to_array_glsl(arr_t, builtin_mesh_primitive_indices_id));
+		add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+		return join("threadgroup spvUnsafeArray<", tg_packed_u16_elem_type_name(), ", ", to_array_size(arr_t, 0),
+		            ">& ", vname);
+	}
 	// Physical pointer types are passed by pointer, not reference.
 	auto &data_type = get_variable_data_type(var);
 	bool passed_by_value = arg.alias_global_variable ? false : is_physical_or_buffer_pointer(var_type);
@@ -35959,6 +36297,3781 @@ void CompilerMSL::emit_mesh_entry_point()
 	ir.default_entry_point = func_id;
 }
 
+void CompilerMSL::clear_direct_mesh_emit_state()
+{
+	mesh_direct_tmp_counter = 0;
+	direct_chain_index_expr.clear();
+	active_direct_vertex_packets.clear();
+	active_direct_primitive_packets.clear();
+	active_direct_diamonds.clear();
+}
+
+const char *CompilerMSL::tg_packed_u16_elem_type_name() const
+{
+	const auto &ep = get_entry_point();
+	if (ep.flags.get(ExecutionModeOutputTrianglesEXT))
+		return "packed_ushort3";
+	if (ep.flags.get(ExecutionModeOutputLinesEXT))
+		return "ushort2";
+	return "ushort";
+}
+
+bool CompilerMSL::build_mesh_direct_slots(bool per_primitive, uint32_t block_type_id,
+                                          std::vector<MeshOutputDirectSlot> &out_slots,
+                                          std::unordered_set<uint32_t> &out_vars,
+                                          std::string &out_default_point_size_member,
+                                          std::string &out_clip_hw_member,
+                                          bool *out_has_synthetic_prim_builtin)
+{
+	out_slots.clear();
+	out_vars.clear();
+	out_default_point_size_member.clear();
+	out_clip_hw_member.clear();
+	if (out_has_synthetic_prim_builtin)
+		*out_has_synthetic_prim_builtin = false;
+
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
+		if (var.storage != StorageClassOutput || var.self == builtin_mesh_primitive_indices_id ||
+		    var.self == builtin_mesh_object_id)
+			return;
+		if (is_per_primitive_variable(var) != per_primitive)
+			return;
+		if (is_stage_output_variable_masked(var))
+			return;
+		out_vars.insert(var.self);
+	});
+
+	if (block_type_id == 0)
+		return true;
+
+	auto &type_blk = get<SPIRType>(block_type_id);
+	std::unordered_map<uint64_t, uint32_t> mbr_elem_counters;
+	bool saw_clip_hw_member = false;
+	bool saw_clip_user_slot = false;
+
+	for (uint32_t index = 0; index < uint32_t(type_blk.member_types.size()); ++index)
+	{
+		BuiltIn bi = BuiltInMax;
+		uint32_t orig_var = get_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceOrigID);
+		uint32_t orig_id = get_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceMemberIndex);
+
+		if (is_member_builtin(type_blk, index, &bi))
+		{
+			bool synthetic_default_point_size =
+			    !per_primitive && bi == BuiltInPointSize &&
+			    !has_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceOrigID);
+			bool synthetic_default_position =
+			    !per_primitive && bi == BuiltInPosition &&
+			    !has_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceOrigID);
+			bool synthetic_default_prim_builtin =
+			    per_primitive && (bi == BuiltInLayer || bi == BuiltInViewportIndex || bi == BuiltInCullPrimitiveEXT) &&
+			    !has_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceOrigID);
+			if (!synthetic_default_point_size && !synthetic_default_position && !synthetic_default_prim_builtin &&
+			    !has_active_builtin(bi, StorageClassOutput) && !has_active_builtin(bi, StorageClassInput))
+				continue;
+		}
+
+		if (orig_var == 0 && orig_id == (~0u))
+		{
+			if (!per_primitive && has_member_decoration(type_blk.self, index, DecorationBuiltIn))
+			{
+				BuiltIn synth_bi = BuiltIn(get_member_decoration(type_blk.self, index, DecorationBuiltIn));
+				if (synth_bi == BuiltInPointSize)
+				{
+					out_default_point_size_member = to_member_name(type_blk, index);
+					continue;
+				}
+				if (synth_bi == BuiltInPosition)
+				{
+					// spvPerVertex spvV = {} zero-initializes spvSynthPosition to float4(0.0).
+					continue;
+				}
+				if (synth_bi == BuiltInClipDistance && !has_member_decoration(type_blk.self, index, DecorationIndex))
+				{
+					out_clip_hw_member = to_member_name(type_blk, index);
+					saw_clip_hw_member = true;
+					continue;
+				}
+			}
+			if (per_primitive && has_member_decoration(type_blk.self, index, DecorationBuiltIn))
+			{
+				BuiltIn synth_bi = BuiltIn(get_member_decoration(type_blk.self, index, DecorationBuiltIn));
+				if (synth_bi == BuiltInLayer || synth_bi == BuiltInViewportIndex ||
+				    synth_bi == BuiltInCullPrimitiveEXT)
+				{
+					if (out_has_synthetic_prim_builtin)
+						*out_has_synthetic_prim_builtin = true;
+					continue;
+				}
+			}
+			return false;
+		}
+
+		out_vars.insert(orig_var);
+		auto &orig = get<SPIRVariable>(orig_var);
+		auto &orig_elem_type = get_variable_element_type(orig);
+
+		MeshOutputDirectSlot slot;
+		slot.var_id = orig_var;
+		slot.ib_member_index = index;
+		slot.location = get_member_location(type_blk.self, index, &slot.component);
+		if (slot.component == k_unknown_component)
+			slot.component = 0;
+
+		if (has_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceLeafUID))
+		{
+			uint32_t leaf_uid =
+			    get_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceLeafUID);
+			auto pit = stage_io_leaf_paths.find(leaf_uid);
+			if (pit == stage_io_leaf_paths.end())
+				return false;
+			uint32_t cur_tid = orig_elem_type.self;
+			bool is_i64_hi_half = false;
+			uint32_t i64_orig_tid = 0;
+			for (const auto &st : pit->second)
+			{
+				if (st.kind == StageIOLeafStep::Member)
+				{
+					auto &st_type = get<SPIRType>(cur_tid);
+					if (has_member_decoration(st_type.self, st.index, DecorationBuiltIn))
+						slot.builtin = BuiltIn(get_member_decoration(st_type.self, st.index, DecorationBuiltIn));
+					slot.member_path.push_back(st.index);
+					cur_tid = st.type_id;
+				}
+				else if (st.kind == StageIOLeafStep::ArrayElem || st.kind == StageIOLeafStep::MatrixCol)
+				{
+					slot.member_path.push_back(st.index);
+					cur_tid = st.type_id;
+				}
+				else if (st.kind == StageIOLeafStep::Split64Half)
+				{
+					i64_orig_tid = st.type_id;
+					if (st.index == 1u)
+						is_i64_hi_half = true;
+				}
+			}
+			if (is_i64_hi_half)
+			{
+				bool attached = false;
+				for (auto &prev : out_slots)
+				{
+					if (prev.var_id == slot.var_id && prev.member_path.size() == slot.member_path.size() &&
+					    std::equal(prev.member_path.begin(), prev.member_path.end(), slot.member_path.begin()) &&
+					    prev.i64_orig_type_id == i64_orig_tid && prev.i64_hi_ib_member_index == UINT32_MAX)
+					{
+						prev.i64_hi_ib_member_index = index;
+						attached = true;
+						break;
+					}
+				}
+				if (!attached)
+					return false;
+				continue;
+			}
+			slot.i64_orig_type_id = i64_orig_tid;
+			if (slot.builtin == BuiltInMax && has_decoration(orig.self, DecorationBuiltIn))
+				slot.builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
+			if (has_member_decoration(type_blk.self, index, DecorationIndex) && slot.builtin == BuiltInClipDistance)
+			{
+				uint32_t clip_idx = get_member_decoration(type_blk.self, index, DecorationIndex);
+				slot.clip_hw_elem = int32_t(clip_idx);
+				saw_clip_user_slot = true;
+			}
+		}
+		else if (orig_elem_type.basetype == SPIRType::Struct)
+		{
+			if (orig_id >= uint32_t(orig_elem_type.member_types.size()))
+				return false;
+			auto &orig_mbr_type = get<SPIRType>(orig_elem_type.member_types[orig_id]);
+			if (orig_mbr_type.basetype == SPIRType::Struct)
+				return false;
+
+			if (has_member_decoration(orig_elem_type.self, orig_id, DecorationBuiltIn))
+				slot.builtin = BuiltIn(get_member_decoration(orig_elem_type.self, orig_id, DecorationBuiltIn));
+
+			if (has_member_decoration(type_blk.self, index, DecorationIndex))
+			{
+				uint32_t clip_idx = get_member_decoration(type_blk.self, index, DecorationIndex);
+				slot.member_path.push_back(orig_id);
+				slot.member_path.push_back(clip_idx);
+				if (slot.builtin == BuiltInClipDistance)
+				{
+					slot.clip_hw_elem = int32_t(clip_idx);
+					saw_clip_user_slot = true;
+				}
+			}
+			else if (is_array(orig_mbr_type) || is_matrix(orig_mbr_type))
+			{
+				if (orig_mbr_type.array.size() > 1)
+					return false;
+				uint64_t key = (uint64_t(orig_var) << 32) | orig_id;
+				slot.member_path.push_back(orig_id);
+				slot.member_path.push_back(mbr_elem_counters[key]++);
+			}
+			else
+			{
+				slot.member_path.push_back(orig_id);
+			}
+		}
+		else if (has_extended_member_decoration(type_blk.self, index, SPIRVCrossDecorationInterfaceMemberIndex))
+		{
+			if (orig_elem_type.array.size() > 1)
+				return false;
+			if (has_decoration(orig.self, DecorationBuiltIn))
+				slot.builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
+			uint32_t elem_idx = has_member_decoration(type_blk.self, index, DecorationIndex) ?
+			                        get_member_decoration(type_blk.self, index, DecorationIndex) :
+			                        orig_id;
+			if (slot.builtin == BuiltInClipDistance)
+			{
+				slot.clip_hw_elem = int32_t(elem_idx);
+				saw_clip_user_slot = true;
+			}
+			slot.member_path.push_back(elem_idx);
+		}
+		else
+		{
+			if (has_decoration(orig.self, DecorationBuiltIn))
+				slot.builtin = BuiltIn(get_decoration(orig.self, DecorationBuiltIn));
+		}
+
+		out_slots.push_back(std::move(slot));
+	}
+
+	// If ClipDistance user varyings were disabled, the hardware [[clip_distance]] array has no
+	// DecorationIndex twins in type_blk — synthesize explicit direct slots for its elements.
+	if (saw_clip_hw_member && !saw_clip_user_slot)
+	{
+		for (uint32_t var_id : out_vars)
+		{
+			auto &var = get<SPIRVariable>(var_id);
+			auto &elem_type = get_variable_element_type(var);
+			if (elem_type.basetype == SPIRType::Struct)
+			{
+				for (uint32_t m = 0; m < uint32_t(elem_type.member_types.size()); ++m)
+				{
+					if (has_member_decoration(elem_type.self, m, DecorationBuiltIn) &&
+					    BuiltIn(get_member_decoration(elem_type.self, m, DecorationBuiltIn)) == BuiltInClipDistance)
+					{
+						auto &arr_type = get<SPIRType>(elem_type.member_types[m]);
+						if (arr_type.array.size() != 1 || arr_type.array_size_literal.empty() || !arr_type.array_size_literal.back())
+							return false;
+						uint32_t len = to_array_size_literal(arr_type);
+						for (uint32_t k = 0; k < len; ++k)
+						{
+							MeshOutputDirectSlot slot;
+							slot.var_id = var_id;
+							slot.member_path.push_back(m);
+							slot.member_path.push_back(k);
+							slot.ib_member_index = UINT32_MAX;
+							slot.clip_hw_elem = int32_t(k);
+							slot.builtin = BuiltInClipDistance;
+							out_slots.push_back(std::move(slot));
+						}
+					}
+				}
+			}
+			else if (has_decoration(var.self, DecorationBuiltIn) &&
+			         BuiltIn(get_decoration(var.self, DecorationBuiltIn)) == BuiltInClipDistance)
+			{
+				if (elem_type.array.size() != 1 || elem_type.array_size_literal.empty() || !elem_type.array_size_literal.back())
+					return false;
+				uint32_t len = to_array_size_literal(elem_type);
+				for (uint32_t k = 0; k < len; ++k)
+				{
+					MeshOutputDirectSlot slot;
+					slot.var_id = var_id;
+					slot.member_path.push_back(k);
+					slot.ib_member_index = UINT32_MAX;
+					slot.clip_hw_elem = int32_t(k);
+					slot.builtin = BuiltInClipDistance;
+					out_slots.push_back(std::move(slot));
+				}
+			}
+		}
+	}
+
+	return true;
+}
+
+void CompilerMSL::analyze_mesh_output_direct_emission()
+{
+	mesh_direct_plan.clear();
+	builtin_mesh_object_id = 0;
+	builtin_mesh_did_set_outputs_id = 0;
+	builtin_mesh_direct_prim_count_id = 0;
+	if (!is_mesh_shader())
+		return;
+
+	// Build slot specifications for vertex and primitive output partitions.
+	bool vert_slots_ok = build_mesh_direct_slots(false, mesh_out_per_vertex,
+	                                             mesh_direct_plan.vertex_slots,
+	                                             mesh_direct_plan.vertex_vars,
+	                                             mesh_direct_plan.vertex_default_point_size_member,
+	                                             mesh_direct_plan.vertex_clip_hw_member);
+	std::string prim_pt_unused, prim_clip_hw_unused;
+	bool prim_has_synth_default = false;
+	bool prim_slots_ok = build_mesh_direct_slots(true, mesh_out_per_primitive,
+	                                             mesh_direct_plan.primitive_slots,
+	                                             mesh_direct_plan.primitive_vars,
+	                                             prim_pt_unused, prim_clip_hw_unused,
+	                                             &prim_has_synth_default);
+	mesh_direct_plan.has_synthetic_default_prim_builtin = prim_has_synth_default;
+
+	auto &mesh_ep = get_entry_point();
+	bool topo_ok = mesh_ep.flags.get(ExecutionModeOutputTrianglesEXT) ||
+	               mesh_ep.flags.get(ExecutionModeOutputLinesEXT) ||
+	               mesh_ep.flags.get(ExecutionModeOutputPoints);
+
+	// Collect functions reachable from the proxy entry point (and direct access chains inside them).
+	std::vector<uint32_t> reachable_funcs;
+	std::unordered_set<uint32_t> visited_funcs;
+	std::function<void(uint32_t)> collect_funcs = [&](uint32_t fn_id) {
+		if (!visited_funcs.insert(fn_id).second)
+			return;
+		reachable_funcs.push_back(fn_id);
+		auto &fn = get<SPIRFunction>(fn_id);
+		for (uint32_t blk_id : fn.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			for (const auto &ins : blk.ops)
+			{
+				if (ins.op == OpFunctionCall)
+					collect_funcs(stream(ins)[2]);
+			}
+		}
+	};
+	collect_funcs(ir.default_entry_point);
+
+	// Check unconditional execution of OpSetMeshOutputsEXT from user entry function.
+	auto &proxy_blk = get<SPIRBlock>(get<SPIRFunction>(ir.default_entry_point).entry_block);
+	uint32_t user_main_id = ir.default_entry_point;
+	for (const auto &ins : proxy_blk.ops)
+	{
+		if (ins.op == OpFunctionCall)
+		{
+			user_main_id = stream(ins)[2];
+			break;
+		}
+	}
+
+	std::unordered_map<uint32_t, bool> fn_uncond_cache;
+	std::unordered_set<uint32_t> fn_uncond_active;
+	std::function<bool(uint32_t)> fn_always_sets_outputs = [&](uint32_t fn_id) -> bool {
+		auto it_cached = fn_uncond_cache.find(fn_id);
+		if (it_cached != fn_uncond_cache.end())
+			return it_cached->second;
+		if (!fn_uncond_active.insert(fn_id).second)
+			return false;
+
+		auto &fn = get<SPIRFunction>(fn_id);
+		std::unordered_set<uint32_t> visited_blks;
+		std::vector<uint32_t> stack;
+		if (fn.entry_block != 0)
+			stack.push_back(fn.entry_block);
+
+		bool can_return_without_set = false;
+		while (!stack.empty() && !can_return_without_set)
+		{
+			uint32_t blk_id = stack.back();
+			stack.pop_back();
+			if (!visited_blks.insert(blk_id).second)
+				continue;
+
+			auto &blk = get<SPIRBlock>(blk_id);
+			bool satisfied_in_blk = false;
+			for (const auto &ins : blk.ops)
+			{
+				if (ins.op == OpSetMeshOutputsEXT)
+				{
+					satisfied_in_blk = true;
+					break;
+				}
+				if (ins.op == OpFunctionCall && fn_always_sets_outputs(stream(ins)[2]))
+				{
+					satisfied_in_blk = true;
+					break;
+				}
+			}
+			if (satisfied_in_blk)
+				continue;
+
+			switch (blk.terminator)
+			{
+			case SPIRBlock::Return:
+				can_return_without_set = true;
+				break;
+			case SPIRBlock::Direct:
+				if (blk.next_block)
+					stack.push_back(blk.next_block);
+				break;
+			case SPIRBlock::Select:
+				if (blk.true_block)
+					stack.push_back(blk.true_block);
+				if (blk.false_block)
+					stack.push_back(blk.false_block);
+				break;
+			case SPIRBlock::MultiSelect:
+				if (blk.default_block)
+					stack.push_back(blk.default_block);
+				for (const auto &c : blk.cases_32bit)
+					stack.push_back(c.block);
+				for (const auto &c : blk.cases_64bit)
+					stack.push_back(c.block);
+				break;
+			default:
+				// Kill / Unreachable cannot return mesh outputs normally.
+				break;
+			}
+		}
+
+		fn_uncond_active.erase(fn_id);
+		bool res = !can_return_without_set;
+		fn_uncond_cache[fn_id] = res;
+		return res;
+	};
+
+	// Record OpSetMeshOutputsEXT counts and build chain metadata across reachable functions.
+	bool all_set_vert_const_zero = true;
+	bool all_set_prim_const_zero = true;
+	bool set_outputs_in_entry_point = true;
+	uint32_t set_mesh_count = 0;
+	uint32_t set_mesh_blk_id = 0;
+	uint32_t set_mesh_prim_cnt_id = 0;
+
+	struct ChainDef
+	{
+		uint32_t block_id = 0;
+		uint32_t base_id = 0;
+		SmallVector<uint32_t> indices;
+	};
+	std::unordered_map<uint32_t, ChainDef> chain_defs;
+	std::unordered_map<uint32_t, uint32_t> copy_obj_defs;
+	std::unordered_map<uint32_t, uint32_t> copy_obj_blocks;
+	std::unordered_map<uint32_t, uint32_t> ptr_chain_defs;
+	std::unordered_map<uint32_t, uint32_t> ssa_types;
+	std::unordered_map<uint32_t, const Instruction *> ssa_def_inst;
+	// Single-def StorageClassFunction scalar locals in user_main_id (e.g. glslang -O0 `uint lid = gl_LocalInvocationIndex;`,
+	// `uint p0 = lid * 2u;`, `uint pCnt = min(...);`) — maps var_id -> unique stored SSA rhs_id.
+	std::unordered_map<uint32_t, uint32_t> single_def_fn_var_rhs;
+	std::unordered_map<uint32_t, uint32_t> fn_var_store_count;
+	std::unordered_set<uint32_t> fn_var_escaped;
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		auto &fn = get<SPIRFunction>(fn_id);
+		for (const auto &param : fn.arguments)
+			ssa_types[param.id] = param.type;
+
+		for (uint32_t blk_id : fn.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			for (const auto &ins : blk.ops)
+			{
+				const uint32_t *ops = stream(ins);
+				uint32_t rt = 0, rid = 0;
+				if (Compiler::instruction_to_result_type(rt, rid, static_cast<Op>(ins.op), ops, ins.length))
+				{
+					ssa_types[rid] = rt;
+					ssa_def_inst[rid] = &ins;
+				}
+
+				if (ins.op == OpSetMeshOutputsEXT)
+				{
+					set_mesh_count++;
+					if (fn_id != user_main_id)
+						set_outputs_in_entry_point = false;
+					set_mesh_blk_id = blk_id;
+					set_mesh_prim_cnt_id = ops[1];
+					auto *vc = maybe_get<SPIRConstant>(ops[0]);
+					auto *pc = maybe_get<SPIRConstant>(ops[1]);
+					if (!vc || vc->specialization || vc->scalar() != 0u)
+						all_set_vert_const_zero = false;
+					if (!pc || pc->specialization || pc->scalar() != 0u)
+						all_set_prim_const_zero = false;
+				}
+				else if ((ins.op == OpAccessChain || ins.op == OpInBoundsAccessChain) && ins.length >= 4)
+				{
+					ChainDef cd;
+					cd.block_id = blk_id;
+					cd.base_id = ops[2];
+					for (uint32_t k = 3; k < ins.length; ++k)
+						cd.indices.push_back(ops[k]);
+					chain_defs[ops[1]] = std::move(cd);
+				}
+				else if (ins.op == OpCopyObject && ins.length >= 3)
+				{
+					copy_obj_defs[ops[1]] = ops[2];
+					copy_obj_blocks[ops[1]] = blk_id;
+				}
+				else if ((ins.op == OpPtrAccessChain || ins.op == OpInBoundsPtrAccessChain) && ins.length >= 4)
+				{
+					ptr_chain_defs[ops[1]] = ops[2];
+				}
+				if (fn_id == user_main_id)
+				{
+					if (ins.op == OpStore && ins.length >= 2)
+					{
+						if (auto *fv = maybe_get<SPIRVariable>(ops[0]))
+						{
+							if (fv->storage == StorageClassFunction && fv->initializer == 0)
+							{
+								uint32_t cnt = ++fn_var_store_count[fv->self];
+								if (cnt == 1)
+									single_def_fn_var_rhs[fv->self] = ops[1];
+								else
+									single_def_fn_var_rhs.erase(fv->self);
+							}
+						}
+					}
+					else if (ins.op != OpLoad)
+					{
+						uint32_t first_op = 0;
+						if (ins.op == OpAccessChain || ins.op == OpInBoundsAccessChain || ins.op == OpCopyObject ||
+						    ins.op == OpPtrAccessChain || ins.op == OpInBoundsPtrAccessChain ||
+						    ins.op == OpFunctionCall)
+							first_op = 2;
+						else if (ins.op == OpCopyMemory || ins.op == OpCopyMemorySized || ins.op == OpAtomicStore)
+							first_op = 0;
+						else
+							first_op = ins.length;
+						for (uint32_t k = first_op; k < ins.length; ++k)
+						{
+							if (auto *fv = maybe_get<SPIRVariable>(ops[k]))
+								if (fv->storage == StorageClassFunction)
+									fn_var_escaped.insert(fv->self);
+						}
+					}
+				}
+			}
+		}
+	}
+	for (uint32_t esc_v : fn_var_escaped)
+		single_def_fn_var_rhs.erase(esc_v);
+
+	mesh_direct_plan.has_any_set_mesh_outputs = set_mesh_count > 0;
+	mesh_direct_plan.set_mesh_outputs_unconditional =
+	    mesh_direct_plan.has_any_set_mesh_outputs && fn_always_sets_outputs(user_main_id);
+
+	if (!mesh_direct_plan.has_any_set_mesh_outputs)
+		return;
+
+	// Build slot lookup keys for vertex and primitive partitions.
+	auto make_slot_lookup_key = [](uint32_t var_id, const SmallVector<uint32_t> &path) -> std::string {
+		std::string key = std::to_string(var_id);
+		for (uint32_t p : path)
+		{
+			key.push_back('.');
+			key += std::to_string(p);
+		}
+		return key;
+	};
+
+	std::unordered_map<std::string, uint32_t> vert_slot_map;
+	for (uint32_t s = 0; s < uint32_t(mesh_direct_plan.vertex_slots.size()); ++s)
+		vert_slot_map[make_slot_lookup_key(mesh_direct_plan.vertex_slots[s].var_id,
+		                                   mesh_direct_plan.vertex_slots[s].member_path)] = s;
+
+	std::unordered_map<std::string, uint32_t> prim_slot_map;
+	for (uint32_t s = 0; s < uint32_t(mesh_direct_plan.primitive_slots.size()); ++s)
+		prim_slot_map[make_slot_lookup_key(mesh_direct_plan.primitive_slots[s].var_id,
+		                                   mesh_direct_plan.primitive_slots[s].member_path)] = s;
+
+	// Helper: resolve chain result_id or variable back to root var, block-local steps, and full indices,
+	// peeling OpCopyObject wrappers along the chain (P-03).
+	auto resolve_target = [&](uint32_t ptr_id, uint32_t cur_blk_id,
+	                          uint32_t &out_root_var, SmallVector<uint32_t> &out_indices,
+	                          SmallVector<uint32_t> &out_chain_ids, bool &out_same_block,
+	                          SmallVector<std::pair<uint32_t, uint32_t>> *out_copy_objs = nullptr) -> bool {
+		out_root_var = 0;
+		out_indices.clear();
+		out_chain_ids.clear();
+		out_same_block = true;
+		if (out_copy_objs)
+			out_copy_objs->clear();
+
+		SmallVector<uint32_t> chain_seq;
+		uint32_t cur = ptr_id;
+		std::unordered_set<uint32_t> seen;
+		while (true)
+		{
+			auto copy_it = copy_obj_defs.find(cur);
+			if (copy_it != copy_obj_defs.end())
+			{
+				if (!seen.insert(cur).second)
+					return false;
+				auto b_it = copy_obj_blocks.find(cur);
+				if (b_it != copy_obj_blocks.end() && b_it->second != cur_blk_id)
+					out_same_block = false;
+				if (out_copy_objs)
+					out_copy_objs->push_back(std::make_pair(cur, copy_it->second));
+				cur = copy_it->second;
+				continue;
+			}
+			auto it = chain_defs.find(cur);
+			if (it == chain_defs.end())
+				break;
+			if (!seen.insert(cur).second)
+				return false;
+			if (it->second.block_id != cur_blk_id)
+				out_same_block = false;
+			chain_seq.push_back(cur);
+			cur = it->second.base_id;
+		}
+		auto *root_var = maybe_get<SPIRVariable>(cur);
+		if (!root_var)
+			return false;
+		out_root_var = root_var->self;
+		for (size_t ri = chain_seq.size(); ri-- > 0; )
+		{
+			uint32_t cid = chain_seq[ri];
+			out_chain_ids.push_back(cid);
+			const auto &cd = chain_defs[cid];
+			for (uint32_t idx_id : cd.indices)
+				out_indices.push_back(idx_id);
+		}
+		return true;
+	};
+
+	enum PartKind { PartNone = 0, PartIndex = 1, PartVertex = 2, PartPrimitive = 3 };
+	auto classify_var = [&](uint32_t var_id) -> PartKind {
+		if (var_id == 0)
+			return PartNone;
+		if (builtin_mesh_primitive_indices_id != 0 && var_id == builtin_mesh_primitive_indices_id)
+			return PartIndex;
+		if (mesh_direct_plan.vertex_vars.count(var_id) != 0)
+			return PartVertex;
+		if (mesh_direct_plan.primitive_vars.count(var_id) != 0)
+			return PartPrimitive;
+		return PartNone;
+	};
+
+	// Resolve partition ownership of every ChainDef.
+	std::unordered_map<uint32_t, PartKind> chain_part;
+	for (const auto &kv : chain_defs)
+	{
+		uint32_t rv = 0;
+		SmallVector<uint32_t> idxs, cids;
+		bool same_blk = false;
+		if (resolve_target(kv.first, kv.second.block_id, rv, idxs, cids, same_blk))
+			chain_part[kv.first] = classify_var(rv);
+		else
+			chain_part[kv.first] = PartNone;
+	}
+
+	auto ref_part = [&](uint32_t id) -> PartKind {
+		std::unordered_set<uint32_t> seen;
+		uint32_t cur = id;
+		while (true)
+		{
+			auto copy_it = copy_obj_defs.find(cur);
+			if (copy_it == copy_obj_defs.end() || !seen.insert(cur).second)
+				break;
+			cur = copy_it->second;
+		}
+		PartKind pk = classify_var(cur);
+		if (pk != PartNone)
+			return pk;
+		auto it = chain_part.find(cur);
+		return it != chain_part.end() ? it->second : PartNone;
+	};
+
+	bool idx_ok = topo_ok && (builtin_mesh_primitive_indices_id != 0);
+	bool vert_ok = vert_slots_ok && (mesh_out_per_vertex != 0);
+	bool prim_ok = prim_slots_ok && (mesh_out_per_primitive != 0);
+	bool mesh_prim_indices_escapes = false;
+
+	auto disqualify = [&](PartKind pk) {
+		if (pk == PartIndex)
+			idx_ok = false;
+		else if (pk == PartVertex)
+			vert_ok = false;
+		else if (pk == PartPrimitive)
+			prim_ok = false;
+	};
+
+	// Scan for loads, escapes, non-store uses, or whole/partial writes that require fallback.
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		auto &fn = get<SPIRFunction>(fn_id);
+		for (const auto &param : fn.arguments)
+		{
+			PartKind pk = classify_var(param.id);
+			if (pk != PartNone)
+				disqualify(pk);
+		}
+
+		for (uint32_t blk_id : fn.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			for (const auto &phi : blk.phi_variables)
+			{
+				PartKind p1 = ref_part(phi.local_variable);
+				PartKind p2 = ref_part(phi.function_variable);
+				disqualify(p1);
+				disqualify(p2);
+				if (p1 == PartIndex || p2 == PartIndex)
+					mesh_prim_indices_escapes = true;
+			}
+			if (blk.terminator == SPIRBlock::Return && blk.return_value != 0)
+			{
+				PartKind pk = ref_part(blk.return_value);
+				disqualify(pk);
+				if (pk == PartIndex)
+					mesh_prim_indices_escapes = true;
+			}
+			for (const auto &ins : blk.ops)
+			{
+				const uint32_t *ops = stream(ins);
+				if (ins.op == OpAccessChain || ins.op == OpInBoundsAccessChain)
+				{
+					// Already classified; also ensure none of its index operands is a mesh output ref.
+					for (uint32_t k = 3; k < ins.length; ++k)
+						disqualify(ref_part(ops[k]));
+					continue;
+				}
+				if (ins.op == OpCopyObject)
+				{
+					// Peeled along direct-mesh pointer chains; escaping uses of the copy are caught at consumers.
+					continue;
+				}
+				if (ins.op == OpStore)
+				{
+					// Value operand must never be a mesh output pointer/variable.
+					if (ins.length >= 2)
+						disqualify(ref_part(ops[1]));
+					if (ins.length >= 1 && ref_part(ops[0]) == PartIndex)
+					{
+						uint32_t rv = 0;
+						SmallVector<uint32_t> idxs, cids;
+						bool same_blk = false;
+						if (!resolve_target(ops[0], blk_id, rv, idxs, cids, same_blk) || idxs.empty())
+							mesh_prim_indices_escapes = true;
+					}
+					continue;
+				}
+				// Check ID operands of pointer-touching / escaping instructions (avoiding literal operands).
+				switch (ins.op)
+				{
+				case OpLoad:
+					if (ins.length >= 3)
+					{
+						PartKind pk = ref_part(ops[2]);
+						disqualify(pk);
+						if (pk == PartIndex)
+						{
+							uint32_t rv = 0;
+							SmallVector<uint32_t> idxs, cids;
+							bool same_blk = false;
+							if (!resolve_target(ops[2], blk_id, rv, idxs, cids, same_blk) || idxs.empty())
+								mesh_prim_indices_escapes = true;
+						}
+					}
+					break;
+				case OpBitcast:
+				case OpConvertPtrToU:
+				case OpGenericCastToPtr:
+				case OpGenericCastToPtrExplicit:
+				case OpPtrCastToGeneric:
+				case OpArrayLength:
+				case OpCompositeExtract:
+					if (ins.length >= 3)
+					{
+						PartKind pk = ref_part(ops[2]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpUntypedArrayLengthKHR:
+					if (ins.length >= 4)
+					{
+						PartKind pk = ref_part(ops[3]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+					if (ins.length >= 2)
+					{
+						PartKind p0 = ref_part(ops[0]);
+						PartKind p1 = ref_part(ops[1]);
+						disqualify(p0);
+						disqualify(p1);
+						if (p0 == PartIndex || p1 == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpAtomicStore:
+					if (ins.length >= 4)
+					{
+						PartKind p0 = ref_part(ops[0]);
+						PartKind p3 = ref_part(ops[3]);
+						disqualify(p0);
+						disqualify(p3);
+						if (p0 == PartIndex || p3 == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpAtomicFlagClear:
+					if (ins.length >= 1)
+					{
+						PartKind pk = ref_part(ops[0]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpAtomicLoad:
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFMinEXT:
+				case OpAtomicFMaxEXT:
+				case OpAtomicFAddEXT:
+				case OpAtomicFlagTestAndSet:
+					if (ins.length >= 3)
+					{
+						PartKind pk = ref_part(ops[2]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpFunctionCall:
+					for (uint32_t k = 3; k < ins.length; ++k)
+					{
+						PartKind pk = ref_part(ops[k]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpSelect:
+					if (ins.length >= 5)
+					{
+						PartKind p3 = ref_part(ops[3]);
+						PartKind p4 = ref_part(ops[4]);
+						disqualify(p3);
+						disqualify(p4);
+						if (p3 == PartIndex || p4 == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+				case OpUntypedAccessChainKHR:
+				case OpUntypedInBoundsAccessChainKHR:
+					for (uint32_t k = 2; k < ins.length; ++k)
+					{
+						PartKind pk = ref_part(ops[k]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpPtrEqual:
+				case OpPtrNotEqual:
+				case OpPtrDiff:
+				case OpCompositeInsert:
+				case OpVectorShuffle:
+					if (ins.length >= 4)
+					{
+						PartKind p2 = ref_part(ops[2]);
+						PartKind p3 = ref_part(ops[3]);
+						disqualify(p2);
+						disqualify(p3);
+						if (p2 == PartIndex || p3 == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+				case OpExtInst:
+					for (uint32_t k = 4; k < ins.length; ++k)
+					{
+						PartKind pk = ref_part(ops[k]);
+						disqualify(pk);
+						if (pk == PartIndex)
+							mesh_prim_indices_escapes = true;
+					}
+					break;
+
+				default:
+					break;
+				}
+			}
+		}
+	}
+
+	uint32_t next_packet_id = 1;
+	uint32_t next_diamond_id = 1;
+	uint32_t total_vert_stores = 0;
+	uint32_t total_prim_stores = 0;
+	uint32_t total_idx_stores = 0;
+	std::unordered_set<uint32_t> mesh_store_blocks_in_main;
+
+	struct DisjointKeyInfo
+	{
+		bool is_literal_const = false;
+		uint64_t const_u64 = 0;
+		uint32_t width = 0;
+		bool is_signed = false;
+		std::string base_key;
+		uint64_t scale_u64 = 1;
+		uint64_t offset_u64 = 0;
+		bool base_is_bounded_lid = false;
+	};
+
+	struct BlockPacketStoreRec
+	{
+		uint32_t block_id = 0;
+		uint32_t instr_offset = 0;
+		uint32_t slot_index = 0;
+		SmallVector<uint32_t> composite_slot_indices;
+		uint32_t composite_prefix_depth = 0;
+		uint32_t composite_type_id = 0;
+		uint32_t rhs_type_id = 0;
+		int8_t vector_comp_index = -1;
+		uint8_t slot_vecsize = 1;
+		uint32_t elem_idx_id = 0;
+		SmallVector<uint32_t> chain_ids;
+		std::string index_key;
+		DisjointKeyInfo disjoint;
+		SmallVector<std::pair<uint32_t, uint32_t>> idx_deps;
+	};
+
+	struct ExprBuildInfo
+	{
+		std::string key;
+		SmallVector<std::pair<uint32_t, uint32_t>> deps;
+		DisjointKeyInfo disjoint;
+	};
+
+	auto resolve_preemit_type = [&](uint32_t id) -> const SPIRType * {
+		if (auto *v = maybe_get<SPIRVariable>(id))
+			return &get<SPIRType>(v->basetype);
+		if (auto *c = maybe_get<SPIRConstant>(id))
+			return &get<SPIRType>(c->constant_type);
+		if (auto *co = maybe_get<SPIRConstantOp>(id))
+			return &get<SPIRType>(co->basetype);
+		if (auto *u = maybe_get<SPIRUndef>(id))
+			return &get<SPIRType>(u->basetype);
+		auto sit = ssa_types.find(id);
+		if (sit != ssa_types.end())
+			return maybe_get<SPIRType>(sit->second);
+		return nullptr;
+	};
+
+	auto type_signed = [](const SPIRType &t) -> bool {
+		return t.basetype == SPIRType::SByte || t.basetype == SPIRType::Short ||
+		       t.basetype == SPIRType::Int || t.basetype == SPIRType::Int64;
+	};
+
+	auto int_type_tag = [&](const SPIRType &t) -> std::string {
+		uint32_t w = t.width ? t.width : 32u;
+		return join(w, type_signed(t) ? "s" : "u");
+	};
+
+	auto mask_and_extend_u32 = [](uint64_t raw, uint32_t w, bool is_signed) -> uint32_t {
+		if (w > 0 && w < 32)
+		{
+			uint64_t mask = (1ULL << w) - 1ULL;
+			raw &= mask;
+			if (is_signed && (raw & (1ULL << (w - 1))))
+				raw |= ~mask;
+		}
+		return uint32_t(raw);
+	};
+
+	auto are_provably_disjoint = [](const DisjointKeyInfo &a, const DisjointKeyInfo &b) -> bool {
+		if (a.is_literal_const && b.is_literal_const)
+			return uint32_t(a.const_u64) != uint32_t(b.const_u64);
+		if (!a.is_literal_const && !b.is_literal_const && a.width != 0 &&
+		    a.width == b.width && a.is_signed == b.is_signed &&
+		    !a.base_key.empty() && a.base_key == b.base_key &&
+		    a.scale_u64 == b.scale_u64 && a.scale_u64 > 0)
+		{
+			if (a.width < 32)
+			{
+				uint64_t mask = (1ULL << a.width) - 1ULL;
+				return ((a.offset_u64 ^ b.offset_u64) & mask) != 0ULL;
+			}
+			return uint32_t(a.offset_u64) != uint32_t(b.offset_u64);
+		}
+		return false;
+	};
+
+	// Recursive helper to compute DisjointKeyInfo across single-def StorageClassFunction locals & cross-block SSA ops
+	// (critical for glslang -O0 `uint lid = gl_LocalInvocationIndex; uint p0 = lid * 2u; uint p1 = tid + 32u;`).
+	std::function<bool(uint32_t, DisjointKeyInfo &, uint32_t)> resolve_ssa_disjoint_info =
+	    [&](uint32_t id, DisjointKeyInfo &out, uint32_t depth) -> bool {
+		if (depth > 16)
+			return false;
+		while (copy_obj_defs.count(id) && depth < 16)
+		{
+			id = copy_obj_defs[id];
+			depth++;
+		}
+		if (auto *c = maybe_get<SPIRConstant>(id))
+		{
+			auto &ct = get<SPIRType>(c->constant_type);
+			if (!c->specialization && is_scalar(ct) && ct.array.empty() && !ct.pointer && type_is_integral(ct))
+			{
+				uint32_t w = ct.width ? ct.width : 32u;
+				bool is_s = type_signed(ct);
+				uint64_t val = c->scalar_u64();
+				if (w < 64)
+					val &= (1ULL << w) - 1ULL;
+				out = DisjointKeyInfo{};
+				out.is_literal_const = true;
+				out.const_u64 = mask_and_extend_u32(val, w, is_s);
+				out.width = w;
+				out.is_signed = is_s;
+				return true;
+			}
+			return false;
+		}
+		auto dit = ssa_def_inst.find(id);
+		if (dit == ssa_def_inst.end())
+			return false;
+		const Instruction &ins = *dit->second;
+		const uint32_t *ops = stream(ins);
+		if (ins.op == OpLoad && ins.length >= 3)
+		{
+			auto *lv = maybe_get<SPIRVariable>(ops[2]);
+			if (!lv)
+				return false;
+			if (lv->storage == StorageClassInput && has_decoration(lv->self, DecorationBuiltIn) &&
+			    BuiltIn(get_decoration(lv->self, DecorationBuiltIn)) == BuiltInLocalInvocationIndex)
+			{
+				const auto &lt = get<SPIRType>(ops[0]);
+				out = DisjointKeyInfo{};
+				out.width = lt.width ? lt.width : 32u;
+				out.is_signed = type_signed(lt);
+				out.base_key = join("IL:", lv->self);
+				out.scale_u64 = 1;
+				out.offset_u64 = 0;
+				out.base_is_bounded_lid = true;
+				return true;
+			}
+			auto sit = single_def_fn_var_rhs.find(lv->self);
+			if (sit != single_def_fn_var_rhs.end())
+				return resolve_ssa_disjoint_info(sit->second, out, depth + 1);
+			return false;
+		}
+		if (ins.length < 4)
+			return false;
+		const auto &rt = get<SPIRType>(ops[0]);
+		if (!is_scalar(rt) || !rt.array.empty() || rt.pointer || !type_is_integral(rt))
+			return false;
+		uint32_t res_w = rt.width ? rt.width : 32u;
+		bool res_s = type_signed(rt);
+		DisjointKeyInfo d0, d1;
+		bool ok0 = resolve_ssa_disjoint_info(ops[2], d0, depth + 1);
+		bool ok1 = resolve_ssa_disjoint_info(ops[3], d1, depth + 1);
+		if (!ok0 || !ok1)
+			return false;
+		if (ins.op == OpIAdd)
+		{
+			if (d0.is_literal_const && d1.is_literal_const)
+			{
+				out = d0;
+				out.const_u64 = mask_and_extend_u32(d0.const_u64 + d1.const_u64, res_w, res_s);
+				return true;
+			}
+			if (d1.is_literal_const && !d0.is_literal_const && d0.width == res_w && d0.is_signed == res_s)
+			{
+				out = d0;
+				out.offset_u64 = d0.offset_u64 + d1.const_u64;
+				return true;
+			}
+			if (d0.is_literal_const && !d1.is_literal_const && d1.width == res_w && d1.is_signed == res_s)
+			{
+				out = d1;
+				out.offset_u64 = d1.offset_u64 + d0.const_u64;
+				return true;
+			}
+		}
+		else if (ins.op == OpISub)
+		{
+			if (d0.is_literal_const && d1.is_literal_const)
+			{
+				out = d0;
+				out.const_u64 = mask_and_extend_u32(d0.const_u64 - d1.const_u64, res_w, res_s);
+				return true;
+			}
+			if (d1.is_literal_const && !d0.is_literal_const && d0.width == res_w && d0.is_signed == res_s)
+			{
+				out = d0;
+				out.offset_u64 = d0.offset_u64 - d1.const_u64;
+				return true;
+			}
+		}
+		else if (ins.op == OpIMul)
+		{
+			auto try_mul = [&](const DisjointKeyInfo &dx, uint64_t k) -> bool {
+				if (k > 0 && k <= 65536ULL && !dx.is_literal_const && dx.width == res_w && dx.is_signed == res_s &&
+				    dx.scale_u64 <= 65536ULL / k)
+				{
+					out = dx;
+					out.scale_u64 = dx.scale_u64 * k;
+					out.offset_u64 = dx.offset_u64 * k;
+					return true;
+				}
+				return false;
+			};
+			if (d0.is_literal_const && d1.is_literal_const)
+			{
+				out = d0;
+				out.const_u64 = mask_and_extend_u32(d0.const_u64 * d1.const_u64, res_w, res_s);
+				return true;
+			}
+			if (d1.is_literal_const)
+				return try_mul(d0, d1.const_u64);
+			if (d0.is_literal_const)
+				return try_mul(d1, d0.const_u64);
+		}
+		else if (ins.op == OpShiftLeftLogical)
+		{
+			if (d1.is_literal_const && d1.const_u64 < res_w && d1.const_u64 < 64ULL)
+			{
+				uint64_t sh = 1ULL << d1.const_u64;
+				if (d0.is_literal_const)
+				{
+					out = d0;
+					out.const_u64 = mask_and_extend_u32(d0.const_u64 << d1.const_u64, res_w, res_s);
+					return true;
+				}
+				if (d0.width == res_w && d0.is_signed == res_s && sh <= 65536ULL && d0.scale_u64 <= 65536ULL / sh)
+				{
+					out = d0;
+					out.scale_u64 = d0.scale_u64 * sh;
+					out.offset_u64 = d0.offset_u64 * sh;
+					return true;
+				}
+			}
+		}
+		else if (ins.op == OpBitwiseOr)
+		{
+			auto try_or = [&](const DisjointKeyInfo &dx, uint64_t c) -> bool {
+				if (!dx.is_literal_const && dx.width == res_w && dx.is_signed == res_s && dx.offset_u64 == 0 &&
+				    dx.scale_u64 > 1 && (dx.scale_u64 & (dx.scale_u64 - 1ULL)) == 0ULL && c < dx.scale_u64)
+				{
+					out = dx;
+					out.offset_u64 = c;
+					return true;
+				}
+				return false;
+			};
+			if (d1.is_literal_const)
+				return try_or(d0, d1.const_u64);
+			if (d0.is_literal_const)
+				return try_or(d1, d0.const_u64);
+		}
+		return false;
+	};
+
+	auto peel_copy_const_id = [&](uint32_t id) -> uint32_t {
+		std::unordered_set<uint32_t> seen;
+		while (copy_obj_defs.count(id) && seen.insert(id).second)
+			id = copy_obj_defs[id];
+		return id;
+	};
+
+	// Compare two SSA values for equivalence across single-def StorageClassFunction loads (glslang -O0).
+	auto ssa_same_value = [&](uint32_t a, uint32_t b) -> bool {
+		a = peel_copy_const_id(a);
+		b = peel_copy_const_id(b);
+		if (a == b)
+			return true;
+		auto single_var_of = [&](uint32_t x) -> uint32_t {
+			auto it = ssa_def_inst.find(x);
+			if (it != ssa_def_inst.end() && it->second->op == OpLoad && it->second->length >= 3)
+			{
+				uint32_t ptr = stream(*it->second)[2];
+				if (single_def_fn_var_rhs.count(ptr))
+					return ptr;
+			}
+			return 0u;
+		};
+		uint32_t va = single_var_of(a);
+		uint32_t vb = single_var_of(b);
+		if (va != 0 && va == vb)
+			return true;
+		DisjointKeyInfo da, db;
+		if (resolve_ssa_disjoint_info(a, da, 0) && resolve_ssa_disjoint_info(b, db, 0))
+		{
+			if (da.is_literal_const && db.is_literal_const && da.const_u64 == db.const_u64)
+				return true;
+			if (!da.is_literal_const && !db.is_literal_const && da.base_key == db.base_key &&
+			    !da.base_key.empty() && da.scale_u64 == db.scale_u64 && da.offset_u64 == db.offset_u64)
+				return true;
+		}
+		return false;
+	};
+
+	std::function<uint32_t(const SPIRType &)> count_composite_leaves = [&](const SPIRType &ct) -> uint32_t {
+		if (!ct.array.empty())
+		{
+			if (ct.array_size_literal.empty() || !ct.array_size_literal.back())
+				return 0u;
+			uint32_t dim = to_array_size_literal(ct, uint32_t(ct.array.size()) - 1);
+			uint32_t inner = count_composite_leaves(get<SPIRType>(ct.parent_type));
+			return inner ? (dim * inner) : 0u;
+		}
+		if (ct.basetype == SPIRType::Struct)
+		{
+			uint32_t sum = 0;
+			for (uint32_t mtid : ct.member_types)
+			{
+				uint32_t sub = count_composite_leaves(get<SPIRType>(mtid));
+				if (sub == 0)
+					return 0u;
+				sum += sub;
+			}
+			return sum;
+		}
+		if (is_matrix(ct))
+			return ct.columns;
+		return 1u;
+	};
+
+	auto resolve_slot_leaf_vecsize = [&](const MeshOutputDirectSlot &sl) -> uint8_t {
+		auto &sv = get<SPIRVariable>(sl.var_id);
+		const SPIRType *cur = &get_variable_element_type(sv);
+		for (uint32_t step : sl.member_path)
+		{
+			if (cur->basetype == SPIRType::Struct && step < cur->member_types.size())
+				cur = &get<SPIRType>(cur->member_types[step]);
+			else if (!cur->array.empty() || is_matrix(*cur))
+				cur = &get<SPIRType>(cur->parent_type);
+			else
+				return 1u;
+		}
+		if (cur->columns == 1 && cur->array.empty() && cur->vecsize >= 1 && cur->vecsize <= 4)
+			return uint8_t(cur->vecsize);
+		return 1u;
+	};
+
+	std::vector<uint8_t> vert_slot_vecsize(mesh_direct_plan.vertex_slots.size(), 1u);
+	for (size_t s = 0; s < mesh_direct_plan.vertex_slots.size(); ++s)
+		vert_slot_vecsize[s] = resolve_slot_leaf_vecsize(mesh_direct_plan.vertex_slots[s]);
+	std::vector<uint8_t> prim_slot_vecsize(mesh_direct_plan.primitive_slots.size(), 1u);
+	for (size_t s = 0; s < mesh_direct_plan.primitive_slots.size(); ++s)
+		prim_slot_vecsize[s] = resolve_slot_leaf_vecsize(mesh_direct_plan.primitive_slots[s]);
+
+	// Track per-slot packet counts & whether any packet wrote a partial vector mask.
+	std::vector<uint32_t> vert_slot_pkt_count(mesh_direct_plan.vertex_slots.size(), 0u);
+	std::vector<bool> vert_slot_had_partial(mesh_direct_plan.vertex_slots.size(), false);
+	std::vector<uint32_t> prim_slot_pkt_count(mesh_direct_plan.primitive_slots.size(), 0u);
+	std::vector<bool> prim_slot_had_partial(mesh_direct_plan.primitive_slots.size(), false);
+
+	// Track complete primitive packets committed in user_main_id for prove_emitted_primitive_coverage().
+	struct CommittedPrimPacketInfo
+	{
+		uint32_t block_id = 0;
+		uint32_t elem_idx_id = 0;
+		DisjointKeyInfo disjoint;
+	};
+	std::vector<CommittedPrimPacketInfo> main_prim_packets;
+
+	// Identify clean 2-arm OpSelectionMerge diamonds (H -> T/F -> M) in user_main_id.
+	struct DiamondCand
+	{
+		uint32_t header = 0;
+		uint32_t true_blk = 0;
+		uint32_t false_blk = 0;
+		uint32_t merge_blk = 0;
+	};
+	std::vector<DiamondCand> diamond_cands;
+	std::unordered_set<uint32_t> diamond_header_set;
+	std::unordered_set<uint32_t> diamond_arm_set;
+	std::unordered_set<uint32_t> diamond_merge_set;
+	{
+		auto is_clean_arm = [&](uint32_t arm_id, uint32_t merge_id) -> bool {
+			const auto *ab = maybe_get<SPIRBlock>(arm_id);
+			if (!ab || ab->terminator != SPIRBlock::Direct || ab->next_block != merge_id)
+				return false;
+			for (const auto &ins : ab->ops)
+			{
+				switch (ins.op)
+				{
+				case OpControlBarrier:
+				case OpMemoryBarrier:
+				case OpSetMeshOutputsEXT:
+				case OpFunctionCall:
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+				case OpAtomicStore:
+				case OpAtomicFlagClear:
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFMinEXT:
+				case OpAtomicFMaxEXT:
+				case OpAtomicFAddEXT:
+				case OpAtomicFlagTestAndSet:
+				case OpImageWrite:
+					return false;
+				case OpStore:
+				{
+					const uint32_t *sops = stream(ins);
+					if (ref_part(sops[0]) == PartNone)
+					{
+						const auto *pt = resolve_preemit_type(sops[0]);
+						if (!pt || !pt->pointer ||
+						    (pt->storage != StorageClassFunction && pt->storage != StorageClassPrivate &&
+						     pt->storage != StorageClassOutput))
+							return false;
+					}
+					break;
+				}
+				default:
+					break;
+				}
+			}
+			return true;
+		};
+		auto &umain = get<SPIRFunction>(user_main_id);
+		for (uint32_t bid : umain.blocks)
+		{
+			const auto &b = get<SPIRBlock>(bid);
+			if (b.terminator == SPIRBlock::Select && b.merge == SPIRBlock::MergeSelection &&
+			    b.next_block != 0 && b.true_block != 0 && b.false_block != 0 &&
+			    b.true_block != b.next_block && b.false_block != b.next_block &&
+			    b.true_block != b.false_block &&
+			    is_clean_arm(b.true_block, b.next_block) && is_clean_arm(b.false_block, b.next_block))
+			{
+				DiamondCand dc;
+				dc.header = bid;
+				dc.true_blk = b.true_block;
+				dc.false_blk = b.false_block;
+				dc.merge_blk = b.next_block;
+				diamond_cands.push_back(dc);
+				diamond_header_set.insert(bid);
+				diamond_arm_set.insert(b.true_block);
+				diamond_arm_set.insert(b.false_block);
+				diamond_merge_set.insert(b.next_block);
+			}
+		}
+	}
+
+	std::unordered_map<uint32_t, std::vector<BlockPacketStoreRec>> diam_vert_deferred;
+	std::unordered_map<uint32_t, std::vector<BlockPacketStoreRec>> diam_prim_deferred;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> block_mutated_vars;
+
+	std::unordered_set<uint32_t> root_chains_emitting_index;
+
+	// Analyze every reachable basic block for pure IndexKey equivalence and complete packet segments.
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		auto &fn = get<SPIRFunction>(fn_id);
+		for (uint32_t blk_id : fn.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			std::unordered_map<uint32_t, uint32_t> var_epoch;
+			std::unordered_map<uint32_t, ExprBuildInfo> local_exprs;
+			std::unordered_map<uint32_t, SmallVector<std::pair<uint32_t, uint32_t>>> chain_epoch_deps;
+
+			auto get_backing_mut_var = [&](uint32_t ptr_id, uint32_t &out_var, bool &out_input_only) -> bool {
+				uint32_t cur = ptr_id;
+				std::unordered_set<uint32_t> seen;
+				while (true)
+				{
+					auto it = chain_defs.find(cur);
+					if (it != chain_defs.end())
+					{
+						if (!seen.insert(cur).second)
+							return false;
+						cur = it->second.base_id;
+						continue;
+					}
+					auto cit = copy_obj_defs.find(cur);
+					if (cit != copy_obj_defs.end())
+					{
+						if (!seen.insert(cur).second)
+							return false;
+						cur = cit->second;
+						continue;
+					}
+					auto pit = ptr_chain_defs.find(cur);
+					if (pit != ptr_chain_defs.end())
+					{
+						if (!seen.insert(cur).second)
+							return false;
+						cur = pit->second;
+						continue;
+					}
+					break;
+				}
+				auto *v = maybe_get<SPIRVariable>(cur);
+				if (!v)
+					return false;
+				out_var = v->self;
+				out_input_only = (v->storage == StorageClassInput);
+				return v->storage == StorageClassInput || v->storage == StorageClassFunction ||
+				       v->storage == StorageClassPrivate;
+			};
+
+			auto invalidate_mut_var_write = [&](uint32_t ptr_id) {
+				uint32_t bvar = 0;
+				bool is_in = false;
+				if (get_backing_mut_var(ptr_id, bvar, is_in))
+				{
+					if (!is_in)
+					{
+						var_epoch[bvar]++;
+						block_mutated_vars[blk_id].insert(bvar);
+					}
+					return;
+				}
+				const auto *pt = resolve_preemit_type(ptr_id);
+				if (!pt || !pt->pointer || pt->storage == StorageClassFunction ||
+				    pt->storage == StorageClassPrivate || pt->storage == StorageClassGeneric)
+				{
+					for (auto &kv : var_epoch)
+						kv.second++;
+					block_mutated_vars[blk_id].insert(UINT32_MAX);
+				}
+			};
+
+			auto get_expr_info = [&](uint32_t id) -> ExprBuildInfo {
+				auto it = local_exprs.find(id);
+				if (it != local_exprs.end())
+					return it->second;
+				if (auto *c = maybe_get<SPIRConstant>(id))
+				{
+					ExprBuildInfo bi;
+					auto &ct = get<SPIRType>(c->constant_type);
+					if (c->specialization)
+					{
+						bi.key = join("SC:", id);
+					}
+					else if (is_scalar(ct) && ct.array.empty() && !ct.pointer && type_is_integral(ct))
+					{
+						uint32_t w = ct.width ? ct.width : 32u;
+						bool is_signed = type_signed(ct);
+						uint64_t val = c->scalar_u64();
+						if (w < 64)
+							val &= (1ULL << w) - 1ULL;
+						bi.key = join("C", int_type_tag(ct), ":", val);
+						bi.disjoint.is_literal_const = true;
+						bi.disjoint.const_u64 = mask_and_extend_u32(val, w, is_signed);
+						bi.disjoint.width = w;
+						bi.disjoint.is_signed = is_signed;
+					}
+					else
+					{
+						bi.key = join("KC:", id);
+					}
+					if (!bi.disjoint.is_literal_const && is_scalar(ct) && ct.array.empty() && !ct.pointer &&
+					    type_is_integral(ct))
+					{
+						bi.disjoint.width = ct.width ? ct.width : 32u;
+						bi.disjoint.is_signed = type_signed(ct);
+						bi.disjoint.base_key = bi.key;
+					}
+					return bi;
+				}
+				ExprBuildInfo ssa;
+				ssa.key = join("S:", id);
+				if (const auto *et = resolve_preemit_type(id))
+				{
+					if (is_scalar(*et) && et->array.empty() && !et->pointer && type_is_integral(*et))
+					{
+						ssa.disjoint.width = et->width ? et->width : 32u;
+						ssa.disjoint.is_signed = type_signed(*et);
+						ssa.disjoint.base_key = ssa.key;
+					}
+				}
+				// Recognize cross-block SSA OpLoad of BuiltInLocalInvocationIndex (e.g. loaded in entry block).
+				auto dit = ssa_def_inst.find(id);
+				if (dit != ssa_def_inst.end() && dit->second->op == OpLoad && dit->second->length >= 3)
+				{
+					uint32_t lptr = stream(*dit->second)[2];
+					if (auto *lv = maybe_get<SPIRVariable>(lptr))
+					{
+						if (lv->storage == StorageClassInput && has_decoration(lv->self, DecorationBuiltIn) &&
+						    BuiltIn(get_decoration(lv->self, DecorationBuiltIn)) == BuiltInLocalInvocationIndex)
+						{
+							ssa.key = join("IL:", lv->self);
+							ssa.disjoint.base_key = ssa.key;
+							ssa.disjoint.base_is_bounded_lid = true;
+						}
+					}
+				}
+				return ssa;
+			};
+
+			auto deps_still_valid = [&](const SmallVector<std::pair<uint32_t, uint32_t>> &deps) -> bool {
+				for (const auto &d : deps)
+				{
+					if (var_epoch[d.first] != d.second)
+						return false;
+				}
+				return true;
+			};
+
+			std::vector<BlockPacketStoreRec> seg_vert_stores;
+			std::vector<BlockPacketStoreRec> seg_prim_stores;
+
+			auto flush_segment = [&](bool is_vert, std::vector<BlockPacketStoreRec> &stores, bool allow_diam_defer) {
+				if (stores.empty())
+					return;
+				const auto &slots = is_vert ? mesh_direct_plan.vertex_slots : mesh_direct_plan.primitive_slots;
+				const auto &s_vecsizes = is_vert ? vert_slot_vecsize : prim_slot_vecsize;
+				auto &s_pkt_counts = is_vert ? vert_slot_pkt_count : prim_slot_pkt_count;
+				auto &s_had_partial = is_vert ? vert_slot_had_partial : prim_slot_had_partial;
+				const uint32_t slot_count = uint32_t(slots.size());
+				auto &action_map = is_vert ? mesh_direct_plan.vertex_store_actions :
+				                             mesh_direct_plan.primitive_store_actions;
+
+				// Group indices into stores per unique IndexKey in order of appearance.
+				std::vector<std::string> key_order;
+				std::unordered_map<std::string, std::vector<uint32_t>> by_key;
+				std::unordered_map<std::string, DisjointKeyInfo> key_disjoint_info;
+				for (uint32_t idx = 0; idx < uint32_t(stores.size()); ++idx)
+				{
+					const auto &st = stores[idx];
+					auto ins_res = by_key.emplace(st.index_key, std::vector<uint32_t>());
+					if (ins_res.second)
+					{
+						key_order.push_back(st.index_key);
+						key_disjoint_info[st.index_key] = st.disjoint;
+					}
+					ins_res.first->second.push_back(idx);
+				}
+
+				struct PlannedPacket
+				{
+					uint32_t span_first = 0;
+					uint32_t span_last = 0;
+					std::string index_key;
+					DisjointKeyInfo disjoint;
+					std::vector<uint32_t> store_indices;
+					std::vector<uint8_t> final_masks;
+					bool has_partial_pos = false;
+				};
+				std::vector<PlannedPacket> planned_packets;
+
+				auto mark_rec_masks = [&](const BlockPacketStoreRec &rec, std::vector<uint8_t> &masks,
+				                          uint32_t &uniq_covered) {
+					if (!rec.composite_slot_indices.empty())
+					{
+						for (uint32_t sl : rec.composite_slot_indices)
+						{
+							uint8_t fm = uint8_t((1u << s_vecsizes[sl]) - 1u);
+							if (masks[sl] == 0)
+								uniq_covered++;
+							masks[sl] |= fm;
+						}
+					}
+					else
+					{
+						uint32_t sl = rec.slot_index;
+						uint8_t add_m = (rec.vector_comp_index >= 0) ? uint8_t(1u << rec.vector_comp_index) :
+						                                               uint8_t((1u << s_vecsizes[sl]) - 1u);
+						if (masks[sl] == 0)
+							uniq_covered++;
+						masks[sl] |= add_m;
+					}
+				};
+
+				for (const auto &k : key_order)
+				{
+					const auto &idxs = by_key[k];
+					std::vector<uint8_t> covered_masks(slot_count, 0u);
+					uint32_t unique_covered = 0;
+					uint32_t pkt_start = 0;
+					std::vector<std::pair<uint32_t, uint32_t>> ranges;
+					std::vector<std::vector<uint8_t>> range_masks;
+
+					for (uint32_t p = 0; p < uint32_t(idxs.size()); ++p)
+					{
+						mark_rec_masks(stores[idxs[p]], covered_masks, unique_covered);
+
+						if (unique_covered == slot_count)
+						{
+							// Check if remaining tail [p+1 .. end) has enough distinct slots to complete another packet.
+							std::vector<uint8_t> tail_cov(slot_count, 0u);
+							uint32_t tail_uniq = 0;
+							for (uint32_t q = p + 1; q < uint32_t(idxs.size()); ++q)
+								mark_rec_masks(stores[idxs[q]], tail_cov, tail_uniq);
+							if (p + 1 == uint32_t(idxs.size()) || tail_uniq == slot_count)
+							{
+								ranges.push_back(std::make_pair(pkt_start, p));
+								range_masks.push_back(covered_masks);
+								pkt_start = p + 1;
+								std::fill(covered_masks.begin(), covered_masks.end(), 0u);
+								unique_covered = 0;
+							}
+						}
+					}
+
+					if (pkt_start < uint32_t(idxs.size()))
+					{
+						if (allow_diam_defer && fn_id == user_main_id &&
+						    (diamond_header_set.count(blk_id) || diamond_arm_set.count(blk_id) ||
+						     diamond_merge_set.count(blk_id)))
+						{
+							auto &dst_map = is_vert ? diam_vert_deferred : diam_prim_deferred;
+							dst_map[blk_id] = stores;
+							stores.clear();
+							return;
+						}
+						// Incomplete packet in segment -> fallback for this partition.
+						disqualify(is_vert ? PartVertex : PartPrimitive);
+						stores.clear();
+						return;
+					}
+
+					const auto &kinfo = key_disjoint_info[k];
+					for (size_t ri = 0; ri < ranges.size(); ++ri)
+					{
+						const auto &rng = ranges[ri];
+						PlannedPacket pkt;
+						pkt.span_first = idxs[rng.first];
+						pkt.span_last = idxs[rng.second];
+						pkt.index_key = k;
+						pkt.disjoint = kinfo;
+						pkt.final_masks = std::move(range_masks[ri]);
+						pkt.store_indices.reserve(rng.second - rng.first + 1);
+						for (uint32_t p = rng.first; p <= rng.second; ++p)
+						{
+							const auto &st = stores[idxs[p]];
+							if (st.vector_comp_index >= 0 && st.composite_slot_indices.empty() &&
+							    !is_vert == false && slots[st.slot_index].builtin == BuiltInPosition)
+								pkt.has_partial_pos = true;
+							pkt.store_indices.push_back(idxs[p]);
+						}
+						planned_packets.push_back(std::move(pkt));
+					}
+				}
+
+				// Disallow overlapping packet spans across distinct IndexKeys unless provably disjoint.
+				std::sort(planned_packets.begin(), planned_packets.end(),
+				          [](const PlannedPacket &a, const PlannedPacket &b) {
+					          return a.span_first < b.span_first;
+				          });
+				std::vector<size_t> active;
+				for (size_t i = 0; i < planned_packets.size(); ++i)
+				{
+					const auto &cur = planned_packets[i];
+					size_t write_pos = 0;
+					for (size_t j = 0; j < active.size(); ++j)
+					{
+						const auto &act = planned_packets[active[j]];
+						if (act.span_last < cur.span_first)
+							continue;
+						if (act.index_key != cur.index_key &&
+						    !are_provably_disjoint(act.disjoint, cur.disjoint))
+						{
+							disqualify(is_vert ? PartVertex : PartPrimitive);
+							stores.clear();
+							return;
+						}
+						active[write_pos++] = active[j];
+					}
+					active.resize(write_pos);
+					active.push_back(i);
+				}
+
+				for (const auto &pkt : planned_packets)
+				{
+					uint32_t pkt_id = next_packet_id++;
+					for (uint32_t sl = 0; sl < slot_count; ++sl)
+					{
+						s_pkt_counts[sl]++;
+						uint8_t full_m = uint8_t((1u << s_vecsizes[sl]) - 1u);
+						if (pkt.final_masks[sl] != full_m)
+							s_had_partial[sl] = true;
+					}
+					if (!is_vert && fn_id == user_main_id && !pkt.store_indices.empty())
+					{
+						CommittedPrimPacketInfo cp;
+						cp.block_id = blk_id;
+						cp.elem_idx_id = stores[pkt.store_indices[0]].elem_idx_id;
+						cp.disjoint = pkt.disjoint;
+						main_prim_packets.push_back(std::move(cp));
+					}
+					const size_t n = pkt.store_indices.size();
+					for (size_t p = 0; p < n; ++p)
+					{
+						const auto &st = stores[pkt.store_indices[p]];
+						MeshOutputDirectStoreAction act;
+						act.packet_id = pkt_id;
+						act.slot_index = st.slot_index;
+						act.composite_slot_indices = st.composite_slot_indices;
+						act.composite_prefix_depth = st.composite_prefix_depth;
+						act.composite_type_id = st.composite_type_id;
+						act.elem_idx_id = st.elem_idx_id;
+						act.vector_comp_index = st.vector_comp_index;
+						act.is_first_in_packet = (p == 0);
+						act.is_last_in_packet = (p + 1 == n);
+						act.packet_has_partial_position = pkt.has_partial_pos;
+						action_map[st.instr_offset] = act;
+						if (act.is_first_in_packet && !st.chain_ids.empty())
+							root_chains_emitting_index.insert(st.chain_ids[0]);
+					}
+				}
+				stores.clear();
+			};
+
+			auto close_both_segments = [&](bool allow_diam_defer) {
+				if (vert_ok)
+					flush_segment(true, seg_vert_stores, allow_diam_defer);
+				else
+					seg_vert_stores.clear();
+				if (prim_ok)
+					flush_segment(false, seg_prim_stores, allow_diam_defer);
+				else
+					seg_prim_stores.clear();
+			};
+
+			for (const auto &ins : blk.ops)
+			{
+				const uint32_t *ops = stream(ins);
+				switch (ins.op)
+				{
+				case OpControlBarrier:
+				case OpMemoryBarrier:
+				case OpSetMeshOutputsEXT:
+					close_both_segments(false);
+					break;
+
+				case OpFunctionCall:
+				{
+					close_both_segments(false);
+					// Calls could mutate Private variables; invalidate epochs conservatively.
+					for (auto &kv : var_epoch)
+						kv.second++;
+					block_mutated_vars[blk_id].insert(UINT32_MAX);
+					break;
+				}
+
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				{
+					if (ins.length >= 4)
+					{
+						SmallVector<std::pair<uint32_t, uint32_t>> deps;
+						PartKind pk = ref_part(ops[1]);
+						if (pk != PartNone)
+						{
+							ExprBuildInfo elem_info = get_expr_info(ops[3]);
+							deps = elem_info.deps;
+						}
+						else
+						{
+							for (uint32_t k = 3; k < ins.length; ++k)
+							{
+								ExprBuildInfo cinfo = get_expr_info(ops[k]);
+								for (const auto &d : cinfo.deps)
+									deps.push_back(d);
+							}
+						}
+						chain_epoch_deps[ops[1]] = std::move(deps);
+					}
+					break;
+				}
+
+				case OpLoad:
+				{
+					if (ins.length >= 3)
+					{
+						uint32_t bvar = 0;
+						bool is_in = false;
+						if (get_backing_mut_var(ops[2], bvar, is_in))
+						{
+							ExprBuildInfo bi;
+							bool const_ok = true;
+							uint32_t cur_ptr = ops[2];
+							SmallVector<uint32_t> rev_chains;
+							while (true)
+							{
+								auto cit = copy_obj_defs.find(cur_ptr);
+								if (cit != copy_obj_defs.end())
+								{
+									cur_ptr = cit->second;
+									continue;
+								}
+								auto it = chain_defs.find(cur_ptr);
+								if (it == chain_defs.end())
+									break;
+								if (it->second.block_id != blk_id)
+								{
+									const_ok = false;
+									break;
+								}
+								rev_chains.push_back(cur_ptr);
+								cur_ptr = it->second.base_id;
+							}
+							if (cur_ptr != bvar)
+								const_ok = false;
+							if (const_ok)
+							{
+								bi.key = is_in ? join("IL:", bvar) : join("FL:", bvar);
+								for (size_t ri = rev_chains.size(); ri-- > 0; )
+								{
+									for (uint32_t idx_id : chain_defs[rev_chains[ri]].indices)
+									{
+										auto ci = get_expr_info(idx_id);
+										bi.key += "[" + ci.key + "]";
+										// ALWAYS preserve dynamic index operand dependencies even when base is StorageClassInput!
+										for (const auto &d : ci.deps)
+											bi.deps.push_back(d);
+									}
+								}
+								if (!is_in)
+								{
+									uint32_t ep = var_epoch[bvar];
+									bi.key += join("@", ep);
+									bi.deps.push_back(std::make_pair(bvar, ep));
+								}
+								const auto &lt = get<SPIRType>(ops[0]);
+								if (is_scalar(lt) && lt.array.empty() && !lt.pointer && type_is_integral(lt))
+								{
+									bi.disjoint.width = lt.width ? lt.width : 32u;
+									bi.disjoint.is_signed = type_signed(lt);
+									bi.disjoint.base_key = bi.key;
+									if (is_in && rev_chains.empty() && has_decoration(bvar, DecorationBuiltIn) &&
+									    BuiltIn(get_decoration(bvar, DecorationBuiltIn)) == BuiltInLocalInvocationIndex)
+										bi.disjoint.base_is_bounded_lid = true;
+									else if (!is_in && rev_chains.empty() && fn_id == user_main_id)
+									{
+										DisjointKeyInfo resolved;
+										if (resolve_ssa_disjoint_info(ops[1], resolved, 0))
+											bi.disjoint = std::move(resolved);
+									}
+								}
+								local_exprs[ops[1]] = std::move(bi);
+							}
+						}
+					}
+					break;
+				}
+
+				case OpUConvert:
+				case OpSConvert:
+				case OpIAdd:
+				case OpISub:
+				case OpIMul:
+				case OpShiftLeftLogical:
+				case OpShiftRightLogical:
+				case OpBitwiseAnd:
+				case OpBitwiseOr:
+				case OpBitwiseXor:
+				case OpCompositeExtract:
+				{
+					bool is_unary = (ins.op == OpUConvert || ins.op == OpSConvert);
+					bool valid_len = is_unary ? (ins.length == 3) : (ins.length >= 4);
+					if (valid_len)
+					{
+						bool is_comm = (ins.op == OpIAdd || ins.op == OpIMul || ins.op == OpBitwiseAnd ||
+						                ins.op == OpBitwiseOr || ins.op == OpBitwiseXor);
+						std::vector<std::string> child_keys;
+						std::vector<ExprBuildInfo> child_infos;
+						SmallVector<std::pair<uint32_t, uint32_t>> child_deps;
+						SmallVector<uint32_t> op_ids;
+						for (uint32_t k = 2; k < ins.length; ++k)
+						{
+							if (ins.op == OpCompositeExtract && k >= 3)
+							{
+								child_keys.push_back(std::to_string(ops[k]));
+								continue;
+							}
+							op_ids.push_back(ops[k]);
+							auto ci = get_expr_info(ops[k]);
+							child_keys.push_back(ci.key);
+							for (const auto &d : ci.deps)
+								child_deps.push_back(d);
+							child_infos.push_back(std::move(ci));
+						}
+						mesh_direct_plan.pure_expr_operands[ops[1]] = std::move(op_ids);
+						if (is_comm && child_keys.size() == 2 && child_keys[1] < child_keys[0])
+							std::swap(child_keys[0], child_keys[1]);
+						const auto &res_type = get<SPIRType>(ops[0]);
+						bool scalar_int = is_scalar(res_type) && res_type.array.empty() && !res_type.pointer &&
+						                  type_is_integral(res_type);
+						std::string res_tag = scalar_int ? int_type_tag(res_type) : join("t", ops[0]);
+						ExprBuildInfo bi;
+						bi.key = join("OP", int(ins.op), ":", res_tag, ":");
+						for (size_t k = 0; k < child_keys.size(); ++k)
+						{
+							if (k)
+								bi.key.push_back(',');
+							bi.key += child_keys[k];
+						}
+						bi.deps = std::move(child_deps);
+						if (scalar_int)
+						{
+							uint32_t res_w = res_type.width ? res_type.width : 32u;
+							bool res_signed = type_signed(res_type);
+							bi.disjoint.width = res_w;
+							bi.disjoint.is_signed = res_signed;
+							bi.disjoint.base_key = bi.key;
+							if (ins.op == OpIAdd && child_infos.size() == 2)
+							{
+								const auto &d0 = child_infos[0].disjoint;
+								const auto &d1 = child_infos[1].disjoint;
+								if (d0.is_literal_const && d1.is_literal_const)
+								{
+									bi.disjoint.is_literal_const = true;
+									bi.disjoint.const_u64 = mask_and_extend_u32(d0.const_u64 + d1.const_u64, res_w, res_signed);
+									bi.disjoint.base_key.clear();
+								}
+								else if (d1.is_literal_const && !d0.is_literal_const &&
+								         d0.width == res_w && d0.is_signed == res_signed && !d0.base_key.empty())
+								{
+									bi.disjoint.base_key = d0.base_key;
+									bi.disjoint.scale_u64 = d0.scale_u64;
+									bi.disjoint.offset_u64 = d0.offset_u64 + d1.const_u64;
+									bi.disjoint.base_is_bounded_lid = d0.base_is_bounded_lid;
+								}
+								else if (d0.is_literal_const && !d1.is_literal_const &&
+								         d1.width == res_w && d1.is_signed == res_signed && !d1.base_key.empty())
+								{
+									bi.disjoint.base_key = d1.base_key;
+									bi.disjoint.scale_u64 = d1.scale_u64;
+									bi.disjoint.offset_u64 = d1.offset_u64 + d0.const_u64;
+									bi.disjoint.base_is_bounded_lid = d1.base_is_bounded_lid;
+								}
+							}
+							else if (ins.op == OpISub && child_infos.size() == 2)
+							{
+								const auto &d0 = child_infos[0].disjoint;
+								const auto &d1 = child_infos[1].disjoint;
+								if (d0.is_literal_const && d1.is_literal_const)
+								{
+									bi.disjoint.is_literal_const = true;
+									bi.disjoint.const_u64 = mask_and_extend_u32(d0.const_u64 - d1.const_u64, res_w, res_signed);
+									bi.disjoint.base_key.clear();
+								}
+								else if (d1.is_literal_const && !d0.is_literal_const &&
+								         d0.width == res_w && d0.is_signed == res_signed && !d0.base_key.empty())
+								{
+									bi.disjoint.base_key = d0.base_key;
+									bi.disjoint.scale_u64 = d0.scale_u64;
+									bi.disjoint.offset_u64 = d0.offset_u64 - d1.const_u64;
+									bi.disjoint.base_is_bounded_lid = d0.base_is_bounded_lid;
+								}
+							}
+							else if (ins.op == OpIMul && child_infos.size() == 2)
+							{
+								const auto &d0 = child_infos[0].disjoint;
+								const auto &d1 = child_infos[1].disjoint;
+								auto try_scale = [&](const DisjointKeyInfo &dx, uint64_t k) {
+									if (k > 0 && k <= 65536ULL && !dx.is_literal_const && dx.width == res_w &&
+									    dx.is_signed == res_signed && !dx.base_key.empty() &&
+									    dx.scale_u64 <= 65536ULL / k)
+									{
+										bi.disjoint.base_key = dx.base_key;
+										bi.disjoint.scale_u64 = dx.scale_u64 * k;
+										bi.disjoint.offset_u64 = dx.offset_u64 * k;
+										bi.disjoint.base_is_bounded_lid = dx.base_is_bounded_lid;
+									}
+								};
+								if (d0.is_literal_const && d1.is_literal_const)
+								{
+									bi.disjoint.is_literal_const = true;
+									bi.disjoint.const_u64 = mask_and_extend_u32(d0.const_u64 * d1.const_u64, res_w, res_signed);
+									bi.disjoint.base_key.clear();
+								}
+								else if (d1.is_literal_const)
+									try_scale(d0, d1.const_u64);
+								else if (d0.is_literal_const)
+									try_scale(d1, d0.const_u64);
+							}
+							else if (ins.op == OpShiftLeftLogical && child_infos.size() == 2)
+							{
+								const auto &d0 = child_infos[0].disjoint;
+								const auto &d1 = child_infos[1].disjoint;
+								if (d1.is_literal_const && d1.const_u64 < res_w && d1.const_u64 < 64ULL)
+								{
+									uint64_t sh = 1ULL << d1.const_u64;
+									if (d0.is_literal_const)
+									{
+										bi.disjoint.is_literal_const = true;
+										bi.disjoint.const_u64 = mask_and_extend_u32(d0.const_u64 << d1.const_u64, res_w, res_signed);
+										bi.disjoint.base_key.clear();
+									}
+									else if (d0.width == res_w && d0.is_signed == res_signed && !d0.base_key.empty() &&
+									         sh <= 65536ULL && d0.scale_u64 <= 65536ULL / sh)
+									{
+										bi.disjoint.base_key = d0.base_key;
+										bi.disjoint.scale_u64 = d0.scale_u64 * sh;
+										bi.disjoint.offset_u64 = d0.offset_u64 * sh;
+										bi.disjoint.base_is_bounded_lid = d0.base_is_bounded_lid;
+									}
+								}
+							}
+							else if (ins.op == OpBitwiseOr && child_infos.size() == 2)
+							{
+								const auto &d0 = child_infos[0].disjoint;
+								const auto &d1 = child_infos[1].disjoint;
+								auto try_bitor = [&](const DisjointKeyInfo &dx, uint64_t c) {
+									if (!dx.is_literal_const && dx.width == res_w && dx.is_signed == res_signed &&
+									    !dx.base_key.empty() && dx.offset_u64 == 0 && dx.scale_u64 > 1 &&
+									    (dx.scale_u64 & (dx.scale_u64 - 1ULL)) == 0ULL && c < dx.scale_u64)
+									{
+										bi.disjoint.base_key = dx.base_key;
+										bi.disjoint.scale_u64 = dx.scale_u64;
+										bi.disjoint.offset_u64 = c;
+										bi.disjoint.base_is_bounded_lid = dx.base_is_bounded_lid;
+									}
+								};
+								if (d1.is_literal_const)
+									try_bitor(d0, d1.const_u64);
+								else if (d0.is_literal_const)
+									try_bitor(d1, d0.const_u64);
+							}
+						}
+						local_exprs[ops[1]] = std::move(bi);
+					}
+					break;
+				}
+
+				case OpCopyMemory:
+				case OpCopyMemorySized:
+				{
+					if (ins.length >= 2)
+						invalidate_mut_var_write(ops[0]);
+					break;
+				}
+
+				case OpAtomicStore:
+				case OpAtomicFlagClear:
+				{
+					if (ins.length >= 1)
+						invalidate_mut_var_write(ops[0]);
+					break;
+				}
+
+				case OpAtomicExchange:
+				case OpAtomicCompareExchange:
+				case OpAtomicCompareExchangeWeak:
+				case OpAtomicIIncrement:
+				case OpAtomicIDecrement:
+				case OpAtomicIAdd:
+				case OpAtomicISub:
+				case OpAtomicSMin:
+				case OpAtomicUMin:
+				case OpAtomicSMax:
+				case OpAtomicUMax:
+				case OpAtomicAnd:
+				case OpAtomicOr:
+				case OpAtomicXor:
+				case OpAtomicFMinEXT:
+				case OpAtomicFMaxEXT:
+				case OpAtomicFAddEXT:
+				case OpAtomicFlagTestAndSet:
+				{
+					if (ins.length >= 3)
+						invalidate_mut_var_write(ops[2]);
+					break;
+				}
+
+				case OpExtInst:
+				{
+					if (ins.length >= 6 && get<SPIRExtension>(ops[2]).ext == SPIRExtension::GLSL)
+					{
+						auto ext_op = static_cast<GLSLstd450>(ops[3]);
+						if (ext_op == GLSLstd450Modf || ext_op == GLSLstd450Frexp)
+							invalidate_mut_var_write(ops[5]);
+					}
+					break;
+				}
+
+				case OpStore:
+				{
+					PartKind pk = ref_part(ops[0]);
+					if (pk == PartNone)
+					{
+						invalidate_mut_var_write(ops[0]);
+						break;
+					}
+					if (fn_id == user_main_id)
+						mesh_store_blocks_in_main.insert(blk_id);
+
+					uint32_t rv = 0;
+					SmallVector<uint32_t> idxs, cids;
+					bool same_blk = false;
+					if (!resolve_target(ops[0], blk_id, rv, idxs, cids, same_blk) || !same_blk || idxs.empty())
+					{
+						disqualify(pk);
+						break;
+					}
+
+					// Validate that index expressions captured at OpAccessChain were not mutated before OpStore.
+					for (uint32_t cid : cids)
+					{
+						auto dep_it = chain_epoch_deps.find(cid);
+						if (dep_it != chain_epoch_deps.end() && !deps_still_valid(dep_it->second))
+						{
+							disqualify(pk);
+							break;
+						}
+					}
+
+					uint32_t elem_idx_id = idxs[0];
+					ExprBuildInfo idx_info = get_expr_info(elem_idx_id);
+					if (!deps_still_valid(idx_info.deps))
+					{
+						disqualify(pk);
+						break;
+					}
+
+					if (pk == PartIndex)
+					{
+						if (!idx_ok)
+							break;
+						// Must store whole element (exact chain depth == 1, no component/partial write).
+						if (idxs.size() != 1)
+						{
+							disqualify(PartIndex);
+							break;
+						}
+						total_idx_stores++;
+						mesh_direct_plan.index_store_offsets.insert(ins.offset);
+						if (!cids.empty())
+							root_chains_emitting_index.insert(cids[0]);
+						break;
+					}
+
+					bool is_vert = (pk == PartVertex);
+					if (is_vert && !vert_ok)
+						break;
+					if (!is_vert && !prim_ok)
+						break;
+
+					SmallVector<uint32_t> member_path;
+					bool const_path_ok = true;
+					for (uint32_t k = 1; k < uint32_t(idxs.size()); ++k)
+					{
+						auto *c = maybe_get<SPIRConstant>(idxs[k]);
+						if (!c || c->specialization)
+						{
+							const_path_ok = false;
+							break;
+						}
+						member_path.push_back(c->scalar());
+					}
+					if (!const_path_ok)
+					{
+						disqualify(pk);
+						break;
+					}
+
+					std::string skey = make_slot_lookup_key(rv, member_path);
+					const auto &smap = is_vert ? vert_slot_map : prim_slot_map;
+					const auto &slots_vec = is_vert ? mesh_direct_plan.vertex_slots : mesh_direct_plan.primitive_slots;
+					const auto &s_vecs = is_vert ? vert_slot_vecsize : prim_slot_vecsize;
+					auto sit = smap.find(skey);
+
+					BlockPacketStoreRec rec;
+					rec.block_id = blk_id;
+					rec.instr_offset = ins.offset;
+					rec.elem_idx_id = elem_idx_id;
+					rec.chain_ids = cids;
+					rec.index_key = idx_info.key;
+					rec.disjoint = idx_info.disjoint;
+					rec.idx_deps = idx_info.deps;
+					if (const auto *rt = resolve_preemit_type(ops[1]))
+						rec.rhs_type_id = rt->self;
+
+					if (sit != smap.end())
+					{
+						rec.slot_index = sit->second;
+						rec.slot_vecsize = s_vecs[sit->second];
+					}
+					else
+					{
+						bool matched_expanded = false;
+						// (1) Whole-composite (struct/array/matrix) output store expansion.
+						const auto *ptr_t = resolve_preemit_type(ops[0]);
+						const SPIRType *pt_val = (ptr_t && ptr_t->pointer && ptr_t->parent_type) ?
+						                             maybe_get<SPIRType>(ptr_t->parent_type) :
+						                             nullptr;
+						if (pt_val && !is_builtin_variable(get<SPIRVariable>(rv)) &&
+						    (pt_val->basetype == SPIRType::Struct ||
+						     (!pt_val->array.empty() && !using_builtin_array()) ||
+						     is_matrix(*pt_val)))
+						{
+							uint32_t expected_leaves = count_composite_leaves(*pt_val);
+							SmallVector<uint32_t> matched_slots;
+							for (uint32_t s = 0; s < uint32_t(slots_vec.size()); ++s)
+							{
+								const auto &sl = slots_vec[s];
+								if (sl.var_id == rv && sl.member_path.size() > member_path.size() &&
+								    std::equal(member_path.begin(), member_path.end(), sl.member_path.begin()))
+									matched_slots.push_back(s);
+							}
+							if (expected_leaves > 0 && matched_slots.size() == expected_leaves)
+							{
+								rec.slot_index = matched_slots[0];
+								rec.composite_slot_indices = std::move(matched_slots);
+								rec.composite_prefix_depth = uint32_t(member_path.size());
+								rec.composite_type_id = ptr_t->parent_type;
+								matched_expanded = true;
+							}
+						}
+
+						// (2) Partial vector component store (e.g. vOut[tid].x = ... or gl_Position.y = ...).
+						if (!matched_expanded && !member_path.empty())
+						{
+							uint32_t comp_idx = member_path.back();
+							SmallVector<uint32_t> parent_path;
+							for (size_t pi = 0; pi + 1 < member_path.size(); ++pi)
+								parent_path.push_back(member_path[pi]);
+							auto psit = smap.find(make_slot_lookup_key(rv, parent_path));
+							if (psit != smap.end())
+							{
+								const auto &pslot = slots_vec[psit->second];
+								uint8_t pvs = s_vecs[psit->second];
+								if (pvs >= 2 && pvs <= 4 && comp_idx < pvs && pslot.i64_orig_type_id == 0 &&
+								    pslot.ib_member_index != UINT32_MAX)
+								{
+									rec.slot_index = psit->second;
+									rec.vector_comp_index = int8_t(comp_idx);
+									rec.slot_vecsize = pvs;
+									matched_expanded = true;
+								}
+							}
+						}
+
+						if (!matched_expanded)
+						{
+							disqualify(pk);
+							break;
+						}
+					}
+
+					if (is_vert)
+					{
+						total_vert_stores++;
+						seg_vert_stores.push_back(std::move(rec));
+					}
+					else
+					{
+						total_prim_stores++;
+						seg_prim_stores.push_back(std::move(rec));
+					}
+					break;
+				}
+
+				default:
+					break;
+				}
+			}
+
+			close_both_segments(true);
+		}
+	}
+
+	// Resolve structured 2-arm OpSelectionMerge diamonds (H, T, F, M) in user_main_id.
+	auto resolve_diamonds_for_partition = [&](bool is_vert, bool &part_ok) {
+		auto &deferred = is_vert ? diam_vert_deferred : diam_prim_deferred;
+		if (deferred.empty() || !part_ok)
+			return;
+		const auto &slots = is_vert ? mesh_direct_plan.vertex_slots : mesh_direct_plan.primitive_slots;
+		const uint32_t slot_count = uint32_t(slots.size());
+		auto &action_map = is_vert ? mesh_direct_plan.vertex_store_actions : mesh_direct_plan.primitive_store_actions;
+		auto &s_pkt_counts = is_vert ? vert_slot_pkt_count : prim_slot_pkt_count;
+
+		std::unordered_set<uint32_t> consumed_blocks;
+		for (const auto &dc : diamond_cands)
+		{
+			auto hit = deferred.find(dc.header);
+			auto tit = deferred.find(dc.true_blk);
+			auto fit = deferred.find(dc.false_blk);
+			auto mit = deferred.find(dc.merge_blk);
+			if (tit == deferred.end() || fit == deferred.end())
+				continue;
+			if (consumed_blocks.count(dc.true_blk) || consumed_blocks.count(dc.false_blk) ||
+			    (hit != deferred.end() && consumed_blocks.count(dc.header)) ||
+			    (mit != deferred.end() && consumed_blocks.count(dc.merge_blk)))
+				continue;
+			const auto &t_stores = tit->second;
+			const auto &f_stores = fit->second;
+			if (t_stores.empty() || f_stores.empty() || t_stores.size() != f_stores.size())
+				continue;
+
+			const std::string &ikey = t_stores[0].index_key;
+			const uint32_t ref_idx_id = t_stores[0].elem_idx_id;
+			bool valid = true;
+			bool used_key_cross_block = false;
+			auto check_block_stores = [&](const std::vector<BlockPacketStoreRec> &sv, bool is_ref_blk) {
+				if (sv.empty())
+					return;
+				const std::string &bkey = sv[0].index_key;
+				for (const auto &r : sv)
+				{
+					if (r.index_key != bkey || !r.composite_slot_indices.empty() || r.vector_comp_index >= 0 ||
+					    r.rhs_type_id == 0)
+					{
+						valid = false;
+						return;
+					}
+				}
+				if (!is_ref_blk)
+				{
+					if (!ssa_same_value(sv[0].elem_idx_id, ref_idx_id))
+					{
+						if (bkey != ikey)
+						{
+							valid = false;
+							return;
+						}
+						used_key_cross_block = true;
+					}
+				}
+			};
+			check_block_stores(t_stores, true);
+			check_block_stores(f_stores, false);
+			if (hit != deferred.end())
+				check_block_stores(hit->second, false);
+			if (mit != deferred.end())
+				check_block_stores(mit->second, false);
+			if (!valid)
+				continue;
+
+			// Invariant (ii): idx_deps unmodified in T, F, and M (and in H if cross-block index_key matched).
+			const auto &deps_ref = (hit != deferred.end() && !hit->second.empty()) ? hit->second[0].idx_deps :
+			                                                                         t_stores[0].idx_deps;
+			auto mutated_in = [&](uint32_t bid) -> bool {
+				auto it = block_mutated_vars.find(bid);
+				if (it == block_mutated_vars.end())
+					return false;
+				if (it->second.count(UINT32_MAX))
+					return true;
+				for (const auto &d : deps_ref)
+					if (it->second.count(d.first))
+						return true;
+				return false;
+			};
+			if ((used_key_cross_block && mutated_in(dc.header)) || mutated_in(dc.true_blk) ||
+			    mutated_in(dc.false_blk) || (mit != deferred.end() && mutated_in(dc.merge_blk)))
+				continue;
+
+			// Invariant (iii): T and F must cover the EXACT same slot set without duplicates.
+			std::unordered_map<uint32_t, uint32_t> t_slot_to_temp;
+			SmallVector<MeshDirectDiamondPlan::SlotTemp> diam_temps;
+			for (const auto &r : t_stores)
+			{
+				if (t_slot_to_temp.count(r.slot_index))
+				{
+					valid = false;
+					break;
+				}
+				t_slot_to_temp[r.slot_index] = uint32_t(diam_temps.size());
+				diam_temps.push_back(MeshDirectDiamondPlan::SlotTemp{ r.slot_index, r.rhs_type_id });
+			}
+			std::unordered_set<uint32_t> f_seen;
+			for (const auto &r : f_stores)
+			{
+				if (!t_slot_to_temp.count(r.slot_index) || !f_seen.insert(r.slot_index).second)
+				{
+					valid = false;
+					break;
+				}
+			}
+			if (!valid || f_seen.size() != t_slot_to_temp.size())
+				continue;
+
+			// Invariant (i): Combined H + (T & F) + M covers 100% of slot_count.
+			std::vector<bool> cov(slot_count, false);
+			uint32_t cov_cnt = 0;
+			auto mark_slot = [&](uint32_t sl) {
+				if (!cov[sl])
+				{
+					cov[sl] = true;
+					cov_cnt++;
+				}
+			};
+			if (hit != deferred.end())
+				for (const auto &r : hit->second)
+					mark_slot(r.slot_index);
+			for (const auto &r : t_stores)
+				mark_slot(r.slot_index);
+			if (mit != deferred.end())
+				for (const auto &r : mit->second)
+					mark_slot(r.slot_index);
+			if (cov_cnt != slot_count)
+				continue;
+
+			// Commit the structured 2-arm diamond plan!
+			uint32_t did = next_diamond_id++;
+			uint32_t pkt_id = next_packet_id++;
+			MeshDirectDiamondPlan dplan;
+			dplan.diamond_id = did;
+			dplan.per_primitive = !is_vert;
+			dplan.header_block_id = dc.header;
+			dplan.merge_block_id = dc.merge_blk;
+			dplan.packet_id = pkt_id;
+			dplan.has_merge_stores = (mit != deferred.end() && !mit->second.empty());
+			dplan.idx_captured_in_header = (hit != deferred.end() && !hit->second.empty());
+			dplan.diam_temps = diam_temps;
+
+			if (dplan.idx_captured_in_header)
+			{
+				for (size_t pi = 0; pi < hit->second.size(); ++pi)
+				{
+					const auto &r = hit->second[pi];
+					uint32_t pt_idx = uint32_t(dplan.pre_temps.size());
+					dplan.pre_temps.push_back(MeshDirectDiamondPlan::SlotTemp{ r.slot_index, r.rhs_type_id });
+					MeshOutputDirectStoreAction act;
+					act.packet_id = pkt_id;
+					act.slot_index = r.slot_index;
+					act.elem_idx_id = r.elem_idx_id;
+					act.diamond_role = MeshOutputDirectStoreAction::DiamondPreStore;
+					act.diamond_id = did;
+					act.diamond_temp_index = pt_idx;
+					act.diamond_capture_idx = (pi == 0);
+					action_map[r.instr_offset] = act;
+					if (act.diamond_capture_idx && !r.chain_ids.empty())
+						root_chains_emitting_index.insert(r.chain_ids[0]);
+				}
+				consumed_blocks.insert(dc.header);
+			}
+
+			for (size_t ti = 0; ti < t_stores.size(); ++ti)
+			{
+				const auto &r = t_stores[ti];
+				MeshOutputDirectStoreAction act;
+				act.packet_id = pkt_id;
+				act.slot_index = r.slot_index;
+				act.elem_idx_id = r.elem_idx_id;
+				act.diamond_role = MeshOutputDirectStoreAction::DiamondBranchStore;
+				act.diamond_id = did;
+				act.diamond_temp_index = t_slot_to_temp[r.slot_index];
+				act.diamond_capture_idx = (!dplan.idx_captured_in_header && ti == 0);
+				action_map[r.instr_offset] = act;
+				if (act.diamond_capture_idx && !r.chain_ids.empty())
+					root_chains_emitting_index.insert(r.chain_ids[0]);
+			}
+			for (size_t fi = 0; fi < f_stores.size(); ++fi)
+			{
+				const auto &r = f_stores[fi];
+				MeshOutputDirectStoreAction act;
+				act.packet_id = pkt_id;
+				act.slot_index = r.slot_index;
+				act.elem_idx_id = r.elem_idx_id;
+				act.diamond_role = MeshOutputDirectStoreAction::DiamondBranchStore;
+				act.diamond_id = did;
+				act.diamond_temp_index = t_slot_to_temp[r.slot_index];
+				act.diamond_capture_idx = (!dplan.idx_captured_in_header && fi == 0);
+				action_map[r.instr_offset] = act;
+				if (act.diamond_capture_idx && !r.chain_ids.empty())
+					root_chains_emitting_index.insert(r.chain_ids[0]);
+			}
+			consumed_blocks.insert(dc.true_blk);
+			consumed_blocks.insert(dc.false_blk);
+
+			if (dplan.has_merge_stores)
+			{
+				for (size_t mi = 0; mi < mit->second.size(); ++mi)
+				{
+					const auto &r = mit->second[mi];
+					MeshOutputDirectStoreAction act;
+					act.packet_id = pkt_id;
+					act.slot_index = r.slot_index;
+					act.elem_idx_id = r.elem_idx_id;
+					act.is_last_in_packet = (mi + 1 == mit->second.size());
+					act.diamond_role = MeshOutputDirectStoreAction::DiamondMergeStore;
+					act.diamond_id = did;
+					action_map[r.instr_offset] = act;
+				}
+				consumed_blocks.insert(dc.merge_blk);
+			}
+
+			for (uint32_t sl = 0; sl < slot_count; ++sl)
+				s_pkt_counts[sl]++;
+			if (!is_vert)
+			{
+				CommittedPrimPacketInfo cp;
+				cp.block_id = dc.merge_blk;
+				cp.elem_idx_id = t_stores[0].elem_idx_id;
+				cp.disjoint = t_stores[0].disjoint;
+				main_prim_packets.push_back(std::move(cp));
+			}
+			mesh_direct_plan.diamond_headers[dc.header].push_back(did);
+			mesh_direct_plan.diamond_merges[dc.merge_blk].push_back(did);
+			mesh_direct_plan.diamonds[did] = std::move(dplan);
+		}
+
+		// Any leftover deferred block that was not absorbed into a valid diamond disqualifies this partition.
+		for (const auto &kv : deferred)
+		{
+			if (!consumed_blocks.count(kv.first))
+			{
+				part_ok = false;
+				return;
+			}
+		}
+	};
+	resolve_diamonds_for_partition(true, vert_ok);
+	resolve_diamonds_for_partition(false, prim_ok);
+
+	// Validate module-wide single-packet exclusivity for any partial vector component store.
+	if (vert_ok)
+	{
+		for (size_t sl = 0; sl < mesh_direct_plan.vertex_slots.size(); ++sl)
+			if (vert_slot_had_partial[sl] && vert_slot_pkt_count[sl] > 1u)
+				vert_ok = false;
+	}
+	if (prim_ok)
+	{
+		for (size_t sl = 0; sl < mesh_direct_plan.primitive_slots.size(); ++sl)
+			if (prim_slot_had_partial[sl] && prim_slot_pkt_count[sl] > 1u)
+				prim_ok = false;
+	}
+
+	// Empty declared vertex/primitive partitions qualify ONLY when their emitted count is statically constant 0
+	// (or for primitives, via Case B / Case C coverage proof.).
+	const bool has_emitted_vert_members =
+	    !mesh_direct_plan.vertex_slots.empty() || !mesh_direct_plan.vertex_default_point_size_member.empty();
+	if (vert_ok && has_emitted_vert_members && total_vert_stores == 0 && !all_set_vert_const_zero)
+		vert_ok = false;
+
+	// Sound primitive coverage proof replacing BOTH old vetoes (Cases A/B/C.1..C.4/D).
+	if (prim_ok && (mesh_direct_plan.has_synthetic_default_prim_builtin ||
+	                (!mesh_direct_plan.primitive_slots.empty() && total_prim_stores == 0)))
+	{
+		if (all_set_prim_const_zero)
+		{
+			// Case A: 0 primitives emitted -> direct_primitives stays true, 0 extra code.
+		}
+		else if (total_prim_stores == 0 && set_outputs_in_entry_point)
+		{
+			// Case B: zero per-primitive stores anywhere -> emit post-call default loop in main0 (0 B TG, 0 barriers).
+			mesh_direct_plan.emit_default_prim_epilogue = true;
+		}
+		else if (total_prim_stores > 0 && set_outputs_in_entry_point && set_mesh_count == 1 && set_mesh_blk_id != 0)
+		{
+			// Case C: prove every emitted primitive in [0, primCount) executes a post-dominating complete packet store.
+			auto prove_emitted_primitive_coverage = [&]() -> bool {
+				auto &umain = get<SPIRFunction>(user_main_id);
+				const size_t N = umain.blocks.size();
+				if (N == 0)
+					return false;
+				const size_t W = (N + 63u) / 64u;
+				const uint64_t last_mask = (N % 64u == 0u) ? ~0ULL : ((1ULL << (N % 64u)) - 1ULL);
+				std::unordered_map<uint32_t, uint32_t> blk_to_idx;
+				blk_to_idx.reserve(N);
+				for (uint32_t i = 0; i < uint32_t(N); ++i)
+					blk_to_idx[umain.blocks[i]] = i;
+
+				std::vector<SmallVector<uint32_t, 4>> succ_idx(N);
+				std::vector<SmallVector<uint32_t, 4>> pred_idx(N);
+				auto add_edge = [&](uint32_t u, uint32_t dst_bid) {
+					auto it = blk_to_idx.find(dst_bid);
+					if (it == blk_to_idx.end())
+						return;
+					uint32_t v = it->second;
+					succ_idx[u].push_back(v);
+					pred_idx[v].push_back(u);
+				};
+				for (uint32_t i = 0; i < uint32_t(N); ++i)
+				{
+					const auto &b = get<SPIRBlock>(umain.blocks[i]);
+					switch (b.terminator)
+					{
+					case SPIRBlock::Direct:
+						if (b.next_block)
+							add_edge(i, b.next_block);
+						break;
+					case SPIRBlock::Select:
+						if (b.true_block)
+							add_edge(i, b.true_block);
+						if (b.false_block)
+							add_edge(i, b.false_block);
+						break;
+					case SPIRBlock::MultiSelect:
+						if (b.default_block)
+							add_edge(i, b.default_block);
+						for (const auto &c : b.cases_32bit)
+							add_edge(i, c.block);
+						for (const auto &c : b.cases_64bit)
+							add_edge(i, c.block);
+						break;
+					default:
+						break;
+					}
+				}
+
+				// Compute exact post-dominators in reverse block order using flat dense bitsets (O(B * E / 64)).
+				std::vector<uint64_t> pdom(N * W, 0ULL);
+				for (uint32_t i = 0; i < uint32_t(N); ++i)
+				{
+					const auto &b = get<SPIRBlock>(umain.blocks[i]);
+					if (b.terminator == SPIRBlock::Return || b.terminator == SPIRBlock::Kill ||
+					    b.terminator == SPIRBlock::Unreachable || succ_idx[i].empty())
+					{
+						pdom[size_t(i) * W + (i >> 6)] = (1ULL << (i & 63u));
+					}
+					else
+					{
+						for (size_t w = 0; w + 1 < W; ++w)
+							pdom[size_t(i) * W + w] = ~0ULL;
+						pdom[size_t(i) * W + (W - 1)] = last_mask;
+					}
+				}
+				std::vector<uint64_t> inter(W);
+				bool changed = true;
+				while (changed)
+				{
+					changed = false;
+					for (size_t i = N; i-- > 0;)
+					{
+						const auto &succs = succ_idx[i];
+						if (succs.empty())
+							continue;
+						const uint64_t *s0 = &pdom[size_t(succs[0]) * W];
+						for (size_t w = 0; w < W; ++w)
+							inter[w] = s0[w];
+						for (size_t si = 1; si < succs.size(); ++si)
+						{
+							const uint64_t *sk = &pdom[size_t(succs[si]) * W];
+							for (size_t w = 0; w < W; ++w)
+								inter[w] &= sk[w];
+						}
+						inter[i >> 6] |= (1ULL << (i & 63u));
+						uint64_t *dst = &pdom[i * W];
+						for (size_t w = 0; w < W; ++w)
+						{
+							if (dst[w] != inter[w])
+							{
+								dst[w] = inter[w];
+								changed = true;
+							}
+						}
+					}
+				}
+				auto post_dominates = [&](uint32_t post_b, uint32_t from_b) -> bool {
+					auto pit = blk_to_idx.find(post_b);
+					auto fit = blk_to_idx.find(from_b);
+					if (pit == blk_to_idx.end() || fit == blk_to_idx.end())
+						return false;
+					uint32_t pi = pit->second;
+					uint32_t fi = fit->second;
+					return (pdom[size_t(fi) * W + (pi >> 6)] & (1ULL << (pi & 63u))) != 0;
+				};
+
+				// Compute exact dominators in forward block order using the same dense bitset layout.
+				auto entry_it = blk_to_idx.find(umain.entry_block);
+				const uint32_t entry_i = (entry_it != blk_to_idx.end()) ? entry_it->second : 0u;
+				std::vector<uint64_t> dom(N * W, 0ULL);
+				for (uint32_t i = 0; i < uint32_t(N); ++i)
+				{
+					if (i == entry_i || pred_idx[i].empty())
+					{
+						dom[size_t(i) * W + (i >> 6)] = (1ULL << (i & 63u));
+					}
+					else
+					{
+						for (size_t w = 0; w + 1 < W; ++w)
+							dom[size_t(i) * W + w] = ~0ULL;
+						dom[size_t(i) * W + (W - 1)] = last_mask;
+					}
+				}
+				changed = true;
+				while (changed)
+				{
+					changed = false;
+					for (size_t i = 0; i < N; ++i)
+					{
+						if (i == entry_i || pred_idx[i].empty())
+							continue;
+						const auto &preds = pred_idx[i];
+						const uint64_t *p0 = &dom[size_t(preds[0]) * W];
+						for (size_t w = 0; w < W; ++w)
+							inter[w] = p0[w];
+						for (size_t pi = 1; pi < preds.size(); ++pi)
+						{
+							const uint64_t *pk = &dom[size_t(preds[pi]) * W];
+							for (size_t w = 0; w < W; ++w)
+								inter[w] &= pk[w];
+						}
+						inter[i >> 6] |= (1ULL << (i & 63u));
+						uint64_t *dst = &dom[i * W];
+						for (size_t w = 0; w < W; ++w)
+						{
+							if (dst[w] != inter[w])
+							{
+								dst[w] = inter[w];
+								changed = true;
+							}
+						}
+					}
+				}
+				auto dominates = [&](uint32_t dom_b, uint32_t to_b) -> bool {
+					auto dit = blk_to_idx.find(dom_b);
+					auto tit = blk_to_idx.find(to_b);
+					if (dit == blk_to_idx.end() || tit == blk_to_idx.end())
+						return false;
+					uint32_t di = dit->second;
+					uint32_t ti = tit->second;
+					return (dom[size_t(ti) * W + (di >> 6)] & (1ULL << (di & 63u))) != 0;
+				};
+
+				// Evaluate literal workgroup flat size (supporting both LocalSize and SPIR-V 1.6 literal LocalSizeId).
+				auto eval_wg_dim = [&](uint32_t dim_id, uint32_t lit_dim, uint32_t &out_v) -> bool {
+					if (dim_id == 0)
+					{
+						out_v = lit_dim ? lit_dim : 1u;
+						return true;
+					}
+					if (auto *c = maybe_get<SPIRConstant>(dim_id))
+					{
+						if (!c->specialization && c->scalar() > 0u)
+						{
+							out_v = c->scalar();
+							return true;
+						}
+					}
+					return false;
+				};
+				uint32_t wg_dim[3] = { 1u, 1u, 1u };
+				bool wg_lit[3] = { eval_wg_dim(mesh_ep.workgroup_size.id_x, mesh_ep.workgroup_size.x, wg_dim[0]),
+					               eval_wg_dim(mesh_ep.workgroup_size.id_y, mesh_ep.workgroup_size.y, wg_dim[1]),
+					               eval_wg_dim(mesh_ep.workgroup_size.id_z, mesh_ep.workgroup_size.z, wg_dim[2]) };
+				bool has_literal_wg_size = wg_lit[0] && wg_lit[1] && wg_lit[2];
+				uint64_t wg_flat = has_literal_wg_size
+				                       ? (uint64_t(wg_dim[0]) * uint64_t(wg_dim[1]) * uint64_t(wg_dim[2]))
+				                       : 1ULL;
+
+				bool prim_cnt_is_const = false;
+				uint64_t const_prim_cnt = 0;
+				if (auto *pc = maybe_get<SPIRConstant>(set_mesh_prim_cnt_id))
+				{
+					if (!pc->specialization)
+					{
+						prim_cnt_is_const = true;
+						const_prim_cnt = pc->scalar();
+					}
+				}
+				uint64_t bound_cap = prim_cnt_is_const ? const_prim_cnt : uint64_t(mesh_ep.output_primitives);
+				if (bound_cap == 0)
+					return false;
+
+				// Recognize `H` checking `lhs < prim_cnt` (or `!(lhs >= prim_cnt)`) where H post-dominates set_mesh_blk_id.
+				auto match_lt_bound_guard = [&](uint32_t pkt_blk, uint32_t pkt_idx_id) -> bool {
+					uint32_t p_id = peel_copy_const_id(pkt_idx_id);
+					uint32_t b_id = peel_copy_const_id(set_mesh_prim_cnt_id);
+					for (uint32_t hid : umain.blocks)
+					{
+						const auto &h = get<SPIRBlock>(hid);
+						if (h.terminator != SPIRBlock::Select || h.merge != SPIRBlock::MergeSelection)
+							continue;
+						if (!post_dominates(hid, set_mesh_blk_id))
+							continue;
+						bool in_true = (h.true_block != 0 && h.true_block != h.next_block &&
+						                post_dominates(pkt_blk, h.true_block) &&
+						                !post_dominates(pkt_blk, h.next_block));
+						bool in_false = (h.false_block != 0 && h.false_block != h.next_block &&
+						                 post_dominates(pkt_blk, h.false_block) &&
+						                 !post_dominates(pkt_blk, h.next_block));
+						if (!in_true && !in_false)
+							continue;
+						uint32_t cond_id = peel_copy_const_id(h.condition);
+						bool inverted = in_false;
+						auto cit = ssa_def_inst.find(cond_id);
+						if (cit != ssa_def_inst.end() && cit->second->op == OpLogicalNot && cit->second->length >= 3)
+						{
+							cond_id = peel_copy_const_id(stream(*cit->second)[2]);
+							inverted = !inverted;
+							cit = ssa_def_inst.find(cond_id);
+						}
+						if (cit == ssa_def_inst.end() || cit->second->length < 4)
+							continue;
+						Op cop = static_cast<Op>(cit->second->op);
+						const uint32_t *cops = stream(*cit->second);
+						uint32_t lhs = peel_copy_const_id(cops[2]);
+						uint32_t rhs = peel_copy_const_id(cops[3]);
+						auto rhs_covers_bound = [&](uint32_t r) -> bool {
+							if (ssa_same_value(r, b_id))
+								return true;
+							if (prim_cnt_is_const)
+							{
+								if (auto *rc = maybe_get<SPIRConstant>(r))
+									if (!rc->specialization && rc->scalar() >= const_prim_cnt)
+										return true;
+							}
+							return false;
+						};
+						if (!inverted && (cop == OpULessThan || cop == OpSLessThan) && ssa_same_value(lhs, p_id) &&
+						    rhs_covers_bound(rhs))
+							return true;
+						if (inverted && (cop == OpUGreaterThanEqual || cop == OpSGreaterThanEqual) &&
+						    ssa_same_value(lhs, p_id) && rhs_covers_bound(rhs))
+							return true;
+					}
+					return false;
+				};
+
+				// Recognize `if (tid == C)` guard post-dominating set_mesh_blk_id (for C.1).
+				auto match_tid_eq_const_guard = [&](uint32_t pkt_blk) -> bool {
+					for (uint32_t hid : umain.blocks)
+					{
+						const auto &h = get<SPIRBlock>(hid);
+						if (h.terminator != SPIRBlock::Select || h.merge != SPIRBlock::MergeSelection)
+							continue;
+						if (!post_dominates(hid, set_mesh_blk_id))
+							continue;
+						bool in_true = (h.true_block != 0 && h.true_block != h.next_block &&
+						                post_dominates(pkt_blk, h.true_block) &&
+						                !post_dominates(pkt_blk, h.next_block));
+						bool in_false = (h.false_block != 0 && h.false_block != h.next_block &&
+						                 post_dominates(pkt_blk, h.false_block) &&
+						                 !post_dominates(pkt_blk, h.next_block));
+						if (!in_true && !in_false)
+							continue;
+						uint32_t cond_id = peel_copy_const_id(h.condition);
+						auto cit = ssa_def_inst.find(cond_id);
+						if (cit == ssa_def_inst.end() || cit->second->length < 4)
+							continue;
+						Op cop = static_cast<Op>(cit->second->op);
+						bool is_eq = (in_true && cop == OpIEqual) || (in_false && cop == OpINotEqual);
+						if (!is_eq)
+							continue;
+						const uint32_t *cops = stream(*cit->second);
+						auto is_lid_load = [&](uint32_t id) -> bool {
+							DisjointKeyInfo dj;
+							return resolve_ssa_disjoint_info(id, dj, 0) && !dj.is_literal_const &&
+							       dj.base_is_bounded_lid && dj.scale_u64 == 1ULL && dj.offset_u64 == 0ULL;
+						};
+						auto check_pair = [&](uint32_t a, uint32_t b) -> bool {
+							if (!is_lid_load(a))
+								return false;
+							if (auto *c = maybe_get<SPIRConstant>(b))
+								if (!c->specialization && (c->scalar() == 0u || (has_literal_wg_size && c->scalar() < wg_flat)))
+									return true;
+							return false;
+						};
+						if (check_pair(cops[2], cops[3]) || check_pair(cops[3], cops[2]))
+							return true;
+					}
+					return false;
+				};
+
+				// Case C.1: Constant-count exact set coverage [0, K).
+				if (prim_cnt_is_const && const_prim_cnt >= 1 && const_prim_cnt <= mesh_ep.output_primitives)
+				{
+					std::vector<bool> cov(size_t(const_prim_cnt), false);
+					uint64_t cov_n = 0;
+					for (const auto &cp : main_prim_packets)
+					{
+						if (cp.disjoint.is_literal_const && cp.disjoint.const_u64 < const_prim_cnt)
+						{
+							if (post_dominates(cp.block_id, set_mesh_blk_id) || match_tid_eq_const_guard(cp.block_id))
+							{
+								if (!cov[size_t(cp.disjoint.const_u64)])
+								{
+									cov[size_t(cp.disjoint.const_u64)] = true;
+									cov_n++;
+								}
+							}
+						}
+					}
+					if (cov_n == const_prim_cnt)
+						return true;
+				}
+
+				// Case C.2: Single-primitive-per-thread (idx == tid, wg_flat >= bound_cap).
+				if (has_literal_wg_size && wg_flat >= bound_cap)
+				{
+					for (const auto &cp : main_prim_packets)
+					{
+						if (!cp.disjoint.is_literal_const && cp.disjoint.base_is_bounded_lid &&
+						    cp.disjoint.scale_u64 == 1ULL && cp.disjoint.offset_u64 == 0ULL)
+						{
+							if (post_dominates(cp.block_id, set_mesh_blk_id) ||
+							    match_lt_bound_guard(cp.block_id, cp.elem_idx_id))
+								return true;
+						}
+					}
+				}
+
+				// Case C.3(a): Unrolled strided family (tid + k * W for all k in [0, M)).
+				if (has_literal_wg_size && wg_flat >= 1ULL)
+				{
+					uint64_t M = (bound_cap + wg_flat - 1ULL) / wg_flat;
+					if (M >= 2ULL && M <= 64ULL)
+					{
+						std::vector<bool> cov_k(size_t(M), false);
+						uint64_t cov_n = 0;
+						for (const auto &cp : main_prim_packets)
+						{
+							if (!cp.disjoint.is_literal_const && cp.disjoint.base_is_bounded_lid &&
+							    cp.disjoint.scale_u64 == 1ULL && (cp.disjoint.offset_u64 % wg_flat) == 0ULL)
+							{
+								uint64_t k = cp.disjoint.offset_u64 / wg_flat;
+								if (k < M)
+								{
+									bool unguarded_ok = prim_cnt_is_const && (k + 1ULL) * wg_flat <= const_prim_cnt &&
+									                    post_dominates(cp.block_id, set_mesh_blk_id);
+									bool guarded_ok = match_lt_bound_guard(cp.block_id, cp.elem_idx_id);
+									if (unguarded_ok || guarded_ok)
+									{
+										if (!cov_k[size_t(k)])
+										{
+											cov_k[size_t(k)] = true;
+											cov_n++;
+										}
+									}
+								}
+							}
+						}
+						if (cov_n == M)
+							return true;
+					}
+				}
+
+				// Case C.3(b): Unrolled blocked/affine family (tid * K_s + c or (tid << s) | c for all c in [0, K_s)).
+				if (has_literal_wg_size && wg_flat >= 1ULL)
+				{
+					std::unordered_set<uint64_t> scales;
+					for (const auto &cp : main_prim_packets)
+						if (!cp.disjoint.is_literal_const && cp.disjoint.base_is_bounded_lid &&
+						    cp.disjoint.scale_u64 >= 2ULL && cp.disjoint.scale_u64 <= 64ULL &&
+						    cp.disjoint.scale_u64 * wg_flat >= bound_cap)
+							scales.insert(cp.disjoint.scale_u64);
+					for (uint64_t Ks : scales)
+					{
+						std::vector<bool> cov_c(size_t(Ks), false);
+						uint64_t cov_n = 0;
+						for (const auto &cp : main_prim_packets)
+						{
+							if (!cp.disjoint.is_literal_const && cp.disjoint.base_is_bounded_lid &&
+							    cp.disjoint.scale_u64 == Ks && cp.disjoint.offset_u64 < Ks)
+							{
+								bool unguarded_ok = prim_cnt_is_const && Ks * wg_flat >= const_prim_cnt &&
+								                    post_dominates(cp.block_id, set_mesh_blk_id);
+								bool guarded_ok = match_lt_bound_guard(cp.block_id, cp.elem_idx_id);
+								if (unguarded_ok || guarded_ok)
+								{
+									if (!cov_c[size_t(cp.disjoint.offset_u64)])
+									{
+										cov_c[size_t(cp.disjoint.offset_u64)] = true;
+										cov_n++;
+									}
+								}
+							}
+						}
+						if (cov_n == Ks)
+							return true;
+					}
+				}
+
+				// Case C.4: Rolled strided canonical loop `for (uint p = tid; p < prim_cnt; p += wg_flat_size)`.
+				for (uint32_t lhid : umain.blocks)
+				{
+					const auto &lh = get<SPIRBlock>(lhid);
+					if (lh.merge != SPIRBlock::MergeLoop || lh.merge_block == 0 || lh.continue_block == 0)
+						continue;
+					if (!post_dominates(lhid, set_mesh_blk_id))
+						continue;
+					// Check exit condition in loop header or its immediate branch target.
+					const SPIRBlock *cond_blk = &lh;
+					if (cond_blk->terminator == SPIRBlock::Direct && cond_blk->next_block != 0 &&
+					    cond_blk->next_block != lh.merge_block)
+						cond_blk = &get<SPIRBlock>(cond_blk->next_block);
+					if (cond_blk->terminator != SPIRBlock::Select)
+						continue;
+					uint32_t body_blk = 0;
+					bool inverted = false;
+					if (cond_blk->false_block == lh.merge_block && cond_blk->true_block != lh.merge_block)
+						body_blk = cond_blk->true_block;
+					else if (cond_blk->true_block == lh.merge_block && cond_blk->false_block != lh.merge_block)
+					{
+						body_blk = cond_blk->false_block;
+						inverted = true;
+					}
+					else
+						continue;
+
+					// Verify continue_block is distinct from lhid/body_blk, branches back to lhid, and
+					// post-dominates body_blk (forbidding early break/return exits and degenerate loops).
+					if (body_blk == lh.continue_block || lh.continue_block == lhid)
+						continue;
+					const auto &cb = get<SPIRBlock>(lh.continue_block);
+					if (cb.terminator != SPIRBlock::Direct || cb.next_block != lhid)
+						continue;
+					if (!post_dominates(lh.continue_block, body_blk))
+						continue;
+
+					uint32_t cond_id = peel_copy_const_id(cond_blk->condition);
+					auto cit = ssa_def_inst.find(cond_id);
+					if (cit != ssa_def_inst.end() && cit->second->op == OpLogicalNot && cit->second->length >= 3)
+					{
+						cond_id = peel_copy_const_id(stream(*cit->second)[2]);
+						inverted = !inverted;
+						cit = ssa_def_inst.find(cond_id);
+					}
+					if (cit == ssa_def_inst.end() || cit->second->length < 4)
+						continue;
+					Op cop = static_cast<Op>(cit->second->op);
+					const uint32_t *cops = stream(*cit->second);
+					uint32_t iv_cond_id = peel_copy_const_id(cops[2]);
+					uint32_t bound_rhs = peel_copy_const_id(cops[3]);
+					uint32_t b_id = peel_copy_const_id(set_mesh_prim_cnt_id);
+					bool cond_ok = ((!inverted && (cop == OpULessThan || cop == OpSLessThan)) ||
+					                (inverted && (cop == OpUGreaterThanEqual || cop == OpSGreaterThanEqual))) &&
+					               (ssa_same_value(bound_rhs, b_id) ||
+					                (prim_cnt_is_const && maybe_get<SPIRConstant>(bound_rhs) &&
+					                 !maybe_get<SPIRConstant>(bound_rhs)->specialization &&
+					                 maybe_get<SPIRConstant>(bound_rhs)->scalar() >= const_prim_cnt));
+					if (!cond_ok)
+						continue;
+
+					// Verify induction variable starts at gl_LocalInvocationIndex and steps by wg_flat (literal or runtime gl_WorkGroupSize product).
+					auto is_wg_size_dim = [&](uint32_t x, uint32_t &out_dim) -> bool {
+						x = peel_copy_const_id(x);
+						auto xi = ssa_def_inst.find(x);
+						if (xi == ssa_def_inst.end())
+							return false;
+						if (xi->second->op == OpCompositeExtract && xi->second->length >= 4)
+						{
+							const uint32_t *xops = stream(*xi->second);
+							uint32_t src = peel_copy_const_id(xops[2]);
+							uint32_t dim = xops[3];
+							if (dim > 2u)
+								return false;
+							auto si = ssa_def_inst.find(src);
+							if (si != ssa_def_inst.end() && si->second->op == OpLoad && si->second->length >= 3)
+								src = stream(*si->second)[2];
+							if (has_decoration(src, DecorationBuiltIn) &&
+							    BuiltIn(get_decoration(src, DecorationBuiltIn)) == BuiltInWorkgroupSize)
+							{
+								out_dim = dim;
+								return true;
+							}
+						}
+						return false;
+					};
+					auto is_step_match = [&](uint32_t step_id) -> bool {
+						step_id = peel_copy_const_id(step_id);
+						if (has_literal_wg_size)
+						{
+							if (auto *sc = maybe_get<SPIRConstant>(step_id))
+								if (!sc->specialization && sc->scalar() == wg_flat)
+									return true;
+						}
+						// Allow runtime gl_WorkGroupSize.x * .y * .z product (all 3 dims), or single/pair when remaining dims == 1.
+						std::function<bool(uint32_t, uint32_t &, uint32_t)> collect_wg_dims =
+						    [&](uint32_t x, uint32_t &mask, uint32_t depth) -> bool {
+							if (depth > 4u)
+								return false;
+							x = peel_copy_const_id(x);
+							uint32_t d = 0;
+							if (is_wg_size_dim(x, d))
+							{
+								if (mask & (1u << d))
+									return false;
+								mask |= (1u << d);
+								return true;
+							}
+							if (auto *sc = maybe_get<SPIRConstant>(x))
+								return !sc->specialization && sc->scalar() == 1u;
+							auto xi = ssa_def_inst.find(x);
+							if (xi != ssa_def_inst.end() && xi->second->op == OpIMul && xi->second->length >= 4)
+							{
+								const uint32_t *mops = stream(*xi->second);
+								return collect_wg_dims(mops[2], mask, depth + 1u) &&
+								       collect_wg_dims(mops[3], mask, depth + 1u);
+							}
+							return false;
+						};
+						uint32_t dmask = 0;
+						if (collect_wg_dims(step_id, dmask, 0u) && dmask != 0)
+						{
+							bool ok = true;
+							if (!(dmask & 1u) && !(wg_lit[0] && wg_dim[0] == 1u))
+								ok = false;
+							if (!(dmask & 2u) && !(wg_lit[1] && wg_dim[1] == 1u))
+								ok = false;
+							if (!(dmask & 4u) && !(wg_lit[2] && wg_dim[2] == 1u))
+								ok = false;
+							if (ok)
+								return true;
+						}
+						return false;
+					};
+					auto is_lid_expr = [&](uint32_t id) -> bool {
+						DisjointKeyInfo dj;
+						return resolve_ssa_disjoint_info(id, dj, 0) && !dj.is_literal_const &&
+						       dj.base_is_bounded_lid && dj.scale_u64 == 1ULL && dj.offset_u64 == 0ULL;
+					};
+
+					bool iv_ok = false;
+					uint32_t iv_var_id = 0; // non-zero when Function variable loop counter
+					std::unordered_map<uint32_t, uint32_t> pv_load_blk;
+					// Case (a): Function variable `p` loaded for `iv_cond_id`.
+					auto iv_def = ssa_def_inst.find(iv_cond_id);
+					if (iv_def != ssa_def_inst.end() && iv_def->second->op == OpLoad && iv_def->second->length >= 3)
+					{
+						uint32_t pv = stream(*iv_def->second)[2];
+						if (auto *var_p = maybe_get<SPIRVariable>(pv))
+						{
+							if (var_p->storage == StorageClassFunction)
+							{
+								bool init_lid = false;
+								bool bad_store = false;
+								SmallVector<uint32_t, 2> cont_store_vals;
+								// Require: init_lid store(s) dominating lhid outside the loop, exactly ONE
+								// step_wg store in continue_block, and zero rogue stores or pointer escapes.
+								for (uint32_t bid : umain.blocks)
+								{
+									const auto &b = get<SPIRBlock>(bid);
+									for (const auto &phi : b.phi_variables)
+									{
+										if (phi.local_variable == pv)
+											bad_store = true;
+									}
+									for (const auto &ins : b.ops)
+									{
+										const uint32_t *sops = stream(ins);
+										if (ins.op == OpStore && ins.length >= 2)
+										{
+											if (sops[1] == pv)
+												bad_store = true;
+											if (sops[0] != pv)
+												continue;
+											if (bid == lh.continue_block)
+												cont_store_vals.push_back(sops[1]);
+											else if (bid != lhid && dominates(bid, lhid) && is_lid_expr(sops[1]))
+												init_lid = true;
+											else
+												bad_store = true;
+										}
+										else if (ins.op == OpLoad && ins.length >= 3)
+										{
+											if (sops[2] == pv)
+												pv_load_blk[sops[1]] = bid;
+										}
+										else if (ins.op != OpLifetimeStart && ins.op != OpLifetimeStop)
+										{
+											for (uint32_t k = 0; k < ins.length; ++k)
+											{
+												if (sops[k] == pv)
+												{
+													bad_store = true;
+													break;
+												}
+											}
+										}
+									}
+								}
+								uint32_t step_wg_cnt = 0;
+								auto is_loop_load_of_pv = [&](uint32_t x) -> bool {
+									x = peel_copy_const_id(x);
+									auto li = pv_load_blk.find(x);
+									return li != pv_load_blk.end() && dominates(lhid, li->second);
+								};
+								if (!bad_store && cont_store_vals.size() == 1u && is_loop_load_of_pv(iv_cond_id))
+								{
+									uint32_t sv = peel_copy_const_id(cont_store_vals[0]);
+									auto add_it = ssa_def_inst.find(sv);
+									if (add_it != ssa_def_inst.end() && add_it->second->op == OpIAdd &&
+									    add_it->second->length >= 4)
+									{
+										const uint32_t *aops = stream(*add_it->second);
+										if ((is_loop_load_of_pv(aops[2]) && is_step_match(aops[3])) ||
+										    (is_loop_load_of_pv(aops[3]) && is_step_match(aops[2])))
+											step_wg_cnt = 1u;
+									}
+								}
+								if (init_lid && step_wg_cnt == 1u && !bad_store)
+								{
+									iv_ok = true;
+									iv_var_id = pv;
+								}
+							}
+						}
+					}
+					// Case (b): SSA OpPhi loop counter in lh.
+					if (!iv_ok)
+					{
+						bool init_lid = false;
+						uint32_t step_wg_cnt = 0;
+						bool bad_phi = false;
+						for (const auto &phi : lh.phi_variables)
+						{
+							if (phi.function_variable != iv_cond_id)
+								continue;
+							if (phi.parent == lh.continue_block)
+							{
+								uint32_t pv_in = peel_copy_const_id(phi.local_variable);
+								auto add_it = ssa_def_inst.find(pv_in);
+								if (add_it != ssa_def_inst.end() && add_it->second->op == OpIAdd &&
+								    add_it->second->length >= 4)
+								{
+									const uint32_t *aops = stream(*add_it->second);
+									if ((peel_copy_const_id(aops[2]) == iv_cond_id && is_step_match(aops[3])) ||
+									    (peel_copy_const_id(aops[3]) == iv_cond_id && is_step_match(aops[2])))
+										step_wg_cnt++;
+									else
+										bad_phi = true;
+								}
+								else
+									bad_phi = true;
+							}
+							else if (is_lid_expr(phi.local_variable))
+							{
+								init_lid = true;
+							}
+							else
+							{
+								bad_phi = true;
+							}
+						}
+						if (init_lid && step_wg_cnt == 1u && !bad_phi)
+							iv_ok = true;
+					}
+					if (!iv_ok)
+						continue;
+
+					// Verify a complete primitive packet at index `p` sits strictly inside the loop body
+					// (never in merge_block or continue_block) and post-dominates `body_blk` before `continue_block`.
+					for (const auto &cp : main_prim_packets)
+					{
+						if (cp.block_id == lh.merge_block || cp.block_id == lh.continue_block ||
+						    post_dominates(cp.block_id, lh.merge_block) ||
+						    !dominates(body_blk, cp.block_id) || !post_dominates(cp.block_id, body_blk) ||
+						    !post_dominates(lh.continue_block, cp.block_id))
+							continue;
+						uint32_t cidx = peel_copy_const_id(cp.elem_idx_id);
+						if (iv_var_id == 0)
+						{
+							if (cidx == iv_cond_id)
+								return true;
+						}
+						else
+						{
+							auto li = pv_load_blk.find(cidx);
+							if (li != pv_load_blk.end() && dominates(lhid, li->second))
+								return true;
+						}
+					}
+				}
+
+				return false;
+			};
+
+			if (!prove_emitted_primitive_coverage())
+				prim_ok = false;
+		}
+		else
+		{
+			// Case D: partial / unproven coverage or helper OpSetMeshOutputsEXT -> safe TG fallback for primitives.
+			prim_ok = false;
+		}
+	}
+
+	if (idx_ok && total_idx_stores == 0 && !all_set_prim_const_zero)
+		idx_ok = false;
+
+	mesh_direct_plan.direct_indices = idx_ok || (builtin_mesh_primitive_indices_id == 0);
+	mesh_direct_plan.direct_vertices = vert_ok || (mesh_out_per_vertex == 0);
+	mesh_direct_plan.direct_primitives = prim_ok || (mesh_out_per_primitive == 0);
+
+	// TG-staged primitive index packed_ushort3 / ushort2 / ushort compaction.
+	mesh_direct_plan.tg_indices_packed_u16 =
+	    !mesh_direct_plan.direct_indices && builtin_mesh_primitive_indices_id != 0 &&
+	    topo_ok && mesh_ep.output_vertices <= 65535u && !mesh_prim_indices_escapes;
+
+	bool need_tg_vertices = !mesh_direct_plan.direct_vertices && mesh_out_per_vertex != 0;
+	bool need_tg_primitives = !mesh_direct_plan.direct_primitives && mesh_out_per_primitive != 0;
+	bool need_tg_indices = !mesh_direct_plan.direct_indices && builtin_mesh_primitive_indices_id != 0;
+
+	// Entry-scoped single-call conditional OpSetMeshOutputsEXT -> direct_sizes without double set_primitive_count.
+	bool conditional_direct_sizes_ok = false;
+	if (!need_tg_vertices && !need_tg_primitives && !need_tg_indices &&
+	    !mesh_direct_plan.set_mesh_outputs_unconditional &&
+	    set_outputs_in_entry_point && set_mesh_count == 1 && set_mesh_blk_id != 0)
+	{
+		// Verify set_mesh_blk_id dominates every block with mesh output stores in user_main_id (BFS avoiding set_mesh_blk_id).
+		auto &umain = get<SPIRFunction>(user_main_id);
+		std::unordered_set<uint32_t> reach_without_set;
+		std::vector<uint32_t> stk;
+		if (umain.entry_block != 0 && umain.entry_block != set_mesh_blk_id)
+			stk.push_back(umain.entry_block);
+		bool store_before_set = false;
+		while (!stk.empty())
+		{
+			uint32_t bid = stk.back();
+			stk.pop_back();
+			if (!reach_without_set.insert(bid).second)
+				continue;
+			if (mesh_store_blocks_in_main.count(bid))
+			{
+				store_before_set = true;
+				break;
+			}
+			const auto &b = get<SPIRBlock>(bid);
+			auto push_if = [&](uint32_t nxt) {
+				if (nxt != 0 && nxt != set_mesh_blk_id)
+					stk.push_back(nxt);
+			};
+			if (b.terminator == SPIRBlock::Direct)
+				push_if(b.next_block);
+			else if (b.terminator == SPIRBlock::Select)
+			{
+				push_if(b.true_block);
+				push_if(b.false_block);
+			}
+			else if (b.terminator == SPIRBlock::MultiSelect)
+			{
+				push_if(b.default_block);
+				for (const auto &c : b.cases_32bit)
+					push_if(c.block);
+				for (const auto &c : b.cases_64bit)
+					push_if(c.block);
+			}
+		}
+		// Also verify no mesh store precedes OpSetMeshOutputsEXT inside set_mesh_blk_id itself.
+		if (!store_before_set)
+		{
+			const auto &sb = get<SPIRBlock>(set_mesh_blk_id);
+			for (const auto &ins : sb.ops)
+			{
+				if (ins.op == OpSetMeshOutputsEXT)
+					break;
+				if (ins.op == OpStore && ref_part(stream(ins)[0]) != PartNone)
+				{
+					store_before_set = true;
+					break;
+				}
+			}
+		}
+		if (!store_before_set)
+			conditional_direct_sizes_ok = true;
+	}
+
+	mesh_direct_plan.direct_sizes =
+	    !need_tg_vertices && !need_tg_primitives && !need_tg_indices &&
+	    (mesh_direct_plan.set_mesh_outputs_unconditional || conditional_direct_sizes_ok);
+	mesh_direct_plan.direct_sizes_conditional = mesh_direct_plan.direct_sizes && conditional_direct_sizes_ok;
+
+	// Prune inactive partition records and build chain_steps for surviving direct partitions.
+	if (!mesh_direct_plan.direct_indices)
+		mesh_direct_plan.index_store_offsets.clear();
+	if (!mesh_direct_plan.direct_vertices)
+		mesh_direct_plan.vertex_store_actions.clear();
+	if (!mesh_direct_plan.direct_primitives)
+	{
+		mesh_direct_plan.primitive_store_actions.clear();
+		mesh_direct_plan.emit_default_prim_epilogue = false;
+	}
+	// Prune diamonds belonging to disqualified partitions.
+	for (auto dit = mesh_direct_plan.diamonds.begin(); dit != mesh_direct_plan.diamonds.end();)
+	{
+		bool keep = dit->second.per_primitive ? mesh_direct_plan.direct_primitives : mesh_direct_plan.direct_vertices;
+		if (!keep)
+			dit = mesh_direct_plan.diamonds.erase(dit);
+		else
+			++dit;
+	}
+	mesh_direct_plan.diamond_headers.clear();
+	mesh_direct_plan.diamond_merges.clear();
+	for (const auto &kv : mesh_direct_plan.diamonds)
+	{
+		mesh_direct_plan.diamond_headers[kv.second.header_block_id].push_back(kv.first);
+		mesh_direct_plan.diamond_merges[kv.second.merge_block_id].push_back(kv.first);
+	}
+	for (auto &kv : mesh_direct_plan.diamond_headers)
+		std::sort(begin(kv.second), end(kv.second));
+	for (auto &kv : mesh_direct_plan.diamond_merges)
+		std::sort(begin(kv.second), end(kv.second));
+
+	auto register_chains_for_store = [&](uint32_t blk_id, uint32_t ptr_id, bool need_idx_eval) {
+		uint32_t rv = 0;
+		SmallVector<uint32_t> idxs, cids;
+		SmallVector<std::pair<uint32_t, uint32_t>> cpy_objs;
+		bool same_blk = false;
+		if (!resolve_target(ptr_id, blk_id, rv, idxs, cids, same_blk, &cpy_objs) || cids.empty())
+			return;
+		for (const auto &cp : cpy_objs)
+			mesh_direct_plan.direct_copy_obj_sources[cp.first] = cp.second;
+		for (size_t k = 0; k < cids.size(); ++k)
+		{
+			uint32_t cid = cids[k];
+			auto &step = mesh_direct_plan.chain_steps[cid];
+			step.base_id = (k == 0) ? rv : cids[k - 1];
+			step.is_root_step = (k == 0);
+			if (step.is_root_step)
+				step.elem_idx_id = idxs[0];
+			if (need_idx_eval || root_chains_emitting_index.count(cids[0]) != 0)
+				step.emit_index_expr = true;
+		}
+	};
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		auto &fn = get<SPIRFunction>(fn_id);
+		for (uint32_t blk_id : fn.blocks)
+		{
+			auto &blk = get<SPIRBlock>(blk_id);
+			for (const auto &ins : blk.ops)
+			{
+				if (ins.op != OpStore)
+					continue;
+				const uint32_t *ops = stream(ins);
+				if (mesh_direct_plan.index_store_offsets.count(ins.offset) != 0)
+				{
+					register_chains_for_store(blk_id, ops[0], true);
+					continue;
+				}
+				auto vit = mesh_direct_plan.vertex_store_actions.find(ins.offset);
+				if (vit != mesh_direct_plan.vertex_store_actions.end())
+				{
+					bool need_idx = vit->second.is_first_in_packet || vit->second.diamond_capture_idx;
+					register_chains_for_store(blk_id, ops[0], need_idx);
+					continue;
+				}
+				auto pit = mesh_direct_plan.primitive_store_actions.find(ins.offset);
+				if (pit != mesh_direct_plan.primitive_store_actions.end())
+				{
+					bool need_idx = pit->second.is_first_in_packet || pit->second.diamond_capture_idx;
+					register_chains_for_store(blk_id, ops[0], need_idx);
+					continue;
+				}
+			}
+		}
+	}
+
+	if (mesh_direct_plan.any_direct())
+	{
+		uint32_t offset = ir.increase_bound_by(2);
+		uint32_t type_ptr_id = offset;
+		uint32_t var_id = offset + 1;
+
+		SPIRType uint_type_ptr = get<SPIRType>(get_uint_type_id());
+		uint_type_ptr.op = OpTypePointer;
+		uint_type_ptr.pointer = true;
+		uint_type_ptr.pointer_depth++;
+		uint_type_ptr.parent_type = get_uint_type_id();
+		uint_type_ptr.storage = StorageClassOutput;
+
+		auto &ptr_type = set<SPIRType>(type_ptr_id, uint_type_ptr);
+		ptr_type.self = get_uint_type_id();
+		set<SPIRVariable>(var_id, type_ptr_id, StorageClassOutput);
+		set_name(var_id, "spvMesh");
+		builtin_mesh_object_id = var_id;
+	}
+
+	if (mesh_direct_plan.direct_sizes_conditional)
+	{
+		uint32_t offset = ir.increase_bound_by(3);
+		uint32_t bool_tid = offset;
+		uint32_t ptr_tid = offset + 1;
+		uint32_t var_id = offset + 2;
+		SPIRType bt{ OpTypeBool };
+		bt.basetype = SPIRType::Boolean;
+		bt.width = 1;
+		set<SPIRType>(bool_tid, bt);
+		SPIRType pt = bt;
+		pt.op = OpTypePointer;
+		pt.pointer = true;
+		pt.pointer_depth++;
+		pt.parent_type = bool_tid;
+		pt.storage = StorageClassFunction;
+		auto &ptr_ref = set<SPIRType>(ptr_tid, pt);
+		ptr_ref.self = bool_tid;
+		set<SPIRVariable>(var_id, ptr_tid, StorageClassFunction);
+		set_name(var_id, "spvDidSetMeshOutputs");
+		builtin_mesh_did_set_outputs_id = var_id;
+	}
+
+	if (mesh_direct_plan.direct_sizes && mesh_direct_plan.emit_default_prim_epilogue)
+	{
+		uint32_t offset = ir.increase_bound_by(2);
+		uint32_t ptr_tid = offset;
+		uint32_t var_id = offset + 1;
+		SPIRType pt = get<SPIRType>(get_uint_type_id());
+		pt.op = OpTypePointer;
+		pt.pointer = true;
+		pt.pointer_depth++;
+		pt.parent_type = get_uint_type_id();
+		pt.storage = StorageClassFunction;
+		auto &ptr_ref = set<SPIRType>(ptr_tid, pt);
+		ptr_ref.self = get_uint_type_id();
+		set<SPIRVariable>(var_id, ptr_tid, StorageClassFunction);
+		set_name(var_id, "spvDirectPrimCount");
+		builtin_mesh_direct_prim_count_id = var_id;
+	}
+}
+
+void CompilerMSL::require_non_simple_continue_block()
+{
+	auto mark_if_simple = [&](const SPIRBlock *blk) {
+		if (!blk)
+			return;
+		auto cont_type = continue_block_type(*blk);
+		if (cont_type != SPIRBlock::ContinueNone && cont_type != SPIRBlock::ComplexLoop)
+		{
+			get<SPIRBlock>(blk->self).complex_continue = true;
+			force_recompile_guarantee_forward_progress();
+		}
+	};
+	if (current_continue_block)
+		mark_if_simple(current_continue_block);
+	if (current_emitting_block &&
+	    (current_continue_block ||
+	     ir.continue_block_to_loop_header.count(current_emitting_block->self) != 0))
+	{
+		mark_if_simple(current_emitting_block);
+	}
+}
+
+void CompilerMSL::consume_direct_mesh_unused_index_expr(uint32_t id, std::unordered_set<uint32_t> &visited)
+{
+	if (!visited.insert(id).second)
+		return;
+	if (ir.ids[id].get_type() == TypeExpression && !expression_is_forwarded(id))
+	{
+		statement("(void)(", to_unpacked_expression(id), ");");
+		return;
+	}
+	auto it = mesh_direct_plan.pure_expr_operands.find(id);
+	if (it != mesh_direct_plan.pure_expr_operands.end())
+	{
+		for (uint32_t child : it->second)
+			consume_direct_mesh_unused_index_expr(child, visited);
+	}
+}
+
+bool CompilerMSL::try_emit_direct_mesh_access_chain(const Instruction &instr)
+{
+	const uint32_t *ops = stream(instr);
+	uint32_t type_id = ops[0];
+	uint32_t result_id = ops[1];
+	uint32_t ptr_id = ops[2];
+	auto it = mesh_direct_plan.chain_steps.find(result_id);
+	if (it == mesh_direct_plan.chain_steps.end())
+		return false;
+
+	const auto &step = it->second;
+	if (step.is_root_step)
+	{
+		if (step.emit_index_expr)
+		{
+			DirectChainIndex dci;
+			if (maybe_get<SPIRConstant>(step.elem_idx_id))
+			{
+				dci.expr = to_unpacked_expression(step.elem_idx_id);
+				dci.is_local_tmp = false;
+			}
+			else
+			{
+				require_non_simple_continue_block();
+				std::string idx_var = join("spvChainIdx_", mesh_direct_tmp_counter++);
+				statement("const uint ", idx_var, " = ", to_unpacked_expression(step.elem_idx_id), ";");
+				dci.expr = std::move(idx_var);
+				dci.is_local_tmp = true;
+			}
+			direct_chain_index_expr[result_id] = std::move(dci);
+		}
+		else
+		{
+			std::unordered_set<uint32_t> visited;
+			consume_direct_mesh_unused_index_expr(step.elem_idx_id, visited);
+		}
+	}
+	else if (step.emit_index_expr)
+	{
+		auto bit = direct_chain_index_expr.find(step.base_id);
+		if (bit != direct_chain_index_expr.end())
+			direct_chain_index_expr[result_id] = bit->second;
+	}
+
+	auto &expr = set<SPIRExpression>(result_id, "", type_id, true);
+	auto *backing_variable = maybe_get_backing_variable(ptr_id);
+	expr.loaded_from = backing_variable ? backing_variable->self : ID(ptr_id);
+	expr.access_chain = true;
+	suppressed_usage_tracking.insert(result_id);
+	return true;
+}
+
+bool CompilerMSL::try_emit_direct_mesh_copy_object(const Instruction &instr)
+{
+	if (!is_mesh_shader() || mesh_direct_plan.direct_copy_obj_sources.empty())
+		return false;
+	const uint32_t *ops = stream(instr);
+	uint32_t type_id = ops[0];
+	uint32_t result_id = ops[1];
+	uint32_t src_id = ops[2];
+	if (!mesh_direct_plan.direct_copy_obj_sources.count(result_id))
+		return false;
+	auto bit = direct_chain_index_expr.find(src_id);
+	if (bit != direct_chain_index_expr.end())
+		direct_chain_index_expr[result_id] = bit->second;
+	auto &expr = set<SPIRExpression>(result_id, "", type_id, true);
+	auto *backing_variable = maybe_get_backing_variable(src_id);
+	expr.loaded_from = backing_variable ? backing_variable->self : ID(src_id);
+	expr.access_chain = true;
+	suppressed_usage_tracking.insert(result_id);
+	return true;
+}
+
+void CompilerMSL::emit_direct_mesh_diamond_header_hoists(uint32_t blk_id)
+{
+	auto hit = mesh_direct_plan.diamond_headers.find(blk_id);
+	if (hit == mesh_direct_plan.diamond_headers.end())
+		return;
+	for (uint32_t did : hit->second)
+	{
+		const auto &dplan = mesh_direct_plan.diamonds.at(did);
+		auto &astate = active_direct_diamonds[did];
+		if (!dplan.idx_captured_in_header)
+		{
+			astate.idx_var = join("spvDiamIdx_", mesh_direct_tmp_counter++);
+			statement("uint ", astate.idx_var, " = 0u;");
+		}
+		astate.diam_vars.resize(dplan.diam_temps.size());
+		for (size_t i = 0; i < dplan.diam_temps.size(); ++i)
+		{
+			std::string vname = join("spvDiam_", mesh_direct_tmp_counter++);
+			statement(type_to_glsl(get<SPIRType>(dplan.diam_temps[i].spirv_type_id)), " ", vname, ";");
+			astate.diam_vars[i] = std::move(vname);
+		}
+	}
+}
+
+void CompilerMSL::emit_direct_mesh_diamond_merge_entries(uint32_t blk_id)
+{
+	auto mit = mesh_direct_plan.diamond_merges.find(blk_id);
+	if (mit == mesh_direct_plan.diamond_merges.end())
+		return;
+	for (uint32_t did : mit->second)
+	{
+		const auto &dplan = mesh_direct_plan.diamonds.at(did);
+		auto ait = active_direct_diamonds.find(did);
+		if (ait == active_direct_diamonds.end() ||
+		    ait->second.pre_vars.size() != dplan.pre_temps.size() ||
+		    ait->second.diam_vars.size() != dplan.diam_temps.size())
+			SPIRV_CROSS_THROW("Direct mesh diamond state mismatch at merge block.");
+		auto &astate = ait->second;
+		bool per_prim = dplan.per_primitive;
+		const auto &slots = per_prim ? mesh_direct_plan.primitive_slots : mesh_direct_plan.vertex_slots;
+		const uint32_t block_type_id = per_prim ? mesh_out_per_primitive : mesh_out_per_vertex;
+		std::string pkt_var = join(per_prim ? "spvP_" : "spvV_", mesh_direct_tmp_counter++);
+		statement(per_prim ? "spvPerPrimitive " : "spvPerVertex ", pkt_var, " = {};");
+		if (!per_prim && !mesh_direct_plan.vertex_default_point_size_member.empty())
+		{
+			statement(pkt_var, ".", mesh_direct_plan.vertex_default_point_size_member, " = ",
+			          format_float(msl_options.default_point_size), ";");
+		}
+		for (size_t i = 0; i < dplan.pre_temps.size(); ++i)
+		{
+			const auto &sl = slots[dplan.pre_temps[i].slot_index];
+			emit_direct_mesh_packet_slot(sl, block_type_id, pkt_var, astate.pre_vars[i], per_prim);
+			if (sl.builtin == BuiltInPointSize)
+				writes_to_point_size = true;
+		}
+		for (size_t i = 0; i < dplan.diam_temps.size(); ++i)
+		{
+			const auto &sl = slots[dplan.diam_temps[i].slot_index];
+			emit_direct_mesh_packet_slot(sl, block_type_id, pkt_var, astate.diam_vars[i], per_prim);
+			if (sl.builtin == BuiltInPointSize)
+				writes_to_point_size = true;
+		}
+		if (!dplan.has_merge_stores)
+		{
+			statement(per_prim ? "spvMesh.set_primitive(" : "spvMesh.set_vertex(", astate.idx_var, ", ", pkt_var, ");");
+			active_direct_diamonds.erase(did);
+		}
+		else
+		{
+			auto &active_packets = per_prim ? active_direct_primitive_packets : active_direct_vertex_packets;
+			ActiveDirectPacketEmit emit_state;
+			emit_state.var_name = pkt_var;
+			emit_state.index_expr = astate.idx_var;
+			active_packets[dplan.packet_id] = std::move(emit_state);
+			active_direct_diamonds.erase(did);
+		}
+	}
+}
+
+void CompilerMSL::emit_direct_mesh_packet_slot(const MeshOutputDirectSlot &slot, uint32_t block_type_id,
+                                               const std::string &pkt_var, const std::string &rhs_expr,
+                                               bool per_primitive, int8_t comp_index,
+                                               bool suppress_pos_transform)
+{
+	if (slot.ib_member_index != UINT32_MAX)
+	{
+		auto &type_blk = get<SPIRType>(block_type_id);
+		if (slot.i64_orig_type_id != 0)
+		{
+			auto &orig_t = get<SPIRType>(slot.i64_orig_type_id);
+			std::string lo_name = to_member_name(type_blk, slot.ib_member_index);
+			if (slot.i64_hi_ib_member_index != UINT32_MAX)
+			{
+				std::string hi_name = to_member_name(type_blk, slot.i64_hi_ib_member_index);
+				std::string tmp_var = join("spvI64Tmp_", mesh_direct_tmp_counter++);
+				statement("const ", type_to_glsl(orig_t), " ", tmp_var, " = ", rhs_expr, ";");
+				statement(pkt_var, ".", lo_name, " = ", format_i64_pack_slot(orig_t, tmp_var, 0u), ";");
+				statement(pkt_var, ".", hi_name, " = ", format_i64_pack_slot(orig_t, tmp_var, 1u), ";");
+			}
+			else
+			{
+				statement(pkt_var, ".", lo_name, " = ", format_i64_pack_slot(orig_t, rhs_expr, 0u), ";");
+			}
+			return;
+		}
+		std::string mbr_name = to_member_name(type_blk, slot.ib_member_index);
+		if (comp_index >= 0 && comp_index < 4)
+		{
+			static const char kCompChars[4] = { 'x', 'y', 'z', 'w' };
+			statement(pkt_var, ".", mbr_name, ".", kCompChars[comp_index], " = ", rhs_expr, ";");
+			return;
+		}
+		statement(pkt_var, ".", mbr_name, " = ", rhs_expr, ";");
+
+		if (!per_primitive && slot.builtin == BuiltInPosition && !suppress_pos_transform)
+			emit_position_transform_statements(join(pkt_var, ".", mbr_name));
+
+		if (!per_primitive && slot.clip_hw_elem >= 0 && !mesh_direct_plan.vertex_clip_hw_member.empty())
+		{
+			std::string hw_target = join(pkt_var, ".", mesh_direct_plan.vertex_clip_hw_member, "[", slot.clip_hw_elem, "]");
+			std::string raw_ref = join(pkt_var, ".", mbr_name);
+				statement(hw_target, " = ", raw_ref, ";");
+		}
+	}
+	else if (!per_primitive && slot.clip_hw_elem >= 0 && !mesh_direct_plan.vertex_clip_hw_member.empty())
+	{
+		std::string hw_target = join(pkt_var, ".", mesh_direct_plan.vertex_clip_hw_member, "[", slot.clip_hw_elem, "]");
+		statement(hw_target, " = ", rhs_expr, ";");
+	}
+}
+bool CompilerMSL::try_emit_direct_mesh_store(const Instruction &)
+{
+	return false;
+}
 void CompilerMSL::emit_mesh_outputs()
 {
 	auto &mode = get_entry_point();
@@ -35975,9 +40088,18 @@ void CompilerMSL::emit_mesh_outputs()
 	end_scope();
 	statement("spvMesh.set_primitive_count(spvMeshSizes.y);");
 
-	statement("const uint spvThreadCount [[maybe_unused]] = (gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z);");
+	bool emit_vertices = !mesh_direct_plan.direct_vertices && mesh_out_per_vertex != 0;
+	bool emit_indices = !mesh_direct_plan.direct_indices && builtin_mesh_primitive_indices_id != 0;
+	bool emit_primitives = !mesh_direct_plan.direct_primitives && mesh_out_per_primitive != 0;
+	bool emit_default_prims = mesh_direct_plan.emit_default_prim_epilogue && mesh_out_per_primitive != 0;
 
-	if (mesh_out_per_vertex != 0)
+	if ((emit_vertices && num_invocations < mode.output_vertices) ||
+	    ((emit_indices || emit_primitives || emit_default_prims) && num_invocations < mode.output_primitives))
+	{
+		statement("const uint spvThreadCount [[maybe_unused]] = (gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z);");
+	}
+
+	if (emit_vertices)
 	{
 		auto &type_vert = get<SPIRType>(mesh_out_per_vertex);
 
@@ -36065,7 +40187,7 @@ void CompilerMSL::emit_mesh_outputs()
 		end_scope();
 	}
 
-	if (mesh_out_per_primitive != 0 || builtin_mesh_primitive_indices_id != 0)
+	if (emit_primitives || emit_indices || emit_default_prims)
 	{
 		if (num_invocations < mode.output_primitives)
 		{
@@ -36081,26 +40203,51 @@ void CompilerMSL::emit_mesh_outputs()
 
 		begin_scope();
 
-		if (builtin_mesh_primitive_indices_id != 0)
+		if (emit_indices)
 		{
 			if (mode.flags.get(ExecutionModeOutputTrianglesEXT))
 			{
-				statement("spvMesh.set_index(spvPI * 3u + 0u, gl_PrimitiveTriangleIndicesEXT[spvPI].x);");
-				statement("spvMesh.set_index(spvPI * 3u + 1u, gl_PrimitiveTriangleIndicesEXT[spvPI].y);");
-				statement("spvMesh.set_index(spvPI * 3u + 2u, gl_PrimitiveTriangleIndicesEXT[spvPI].z);");
+				if (mesh_direct_plan.tg_indices_packed_u16)
+				{
+					statement("const uint3 spvTriIdx = uint3(gl_PrimitiveTriangleIndicesEXT[spvPI]);");
+					statement("spvMesh.set_index(spvPI * 3u + 0u, spvTriIdx.x);");
+					statement("spvMesh.set_index(spvPI * 3u + 1u, spvTriIdx.y);");
+					statement("spvMesh.set_index(spvPI * 3u + 2u, spvTriIdx.z);");
+				}
+				else
+				{
+					statement("spvMesh.set_index(spvPI * 3u + 0u, gl_PrimitiveTriangleIndicesEXT[spvPI].x);");
+					statement("spvMesh.set_index(spvPI * 3u + 1u, gl_PrimitiveTriangleIndicesEXT[spvPI].y);");
+					statement("spvMesh.set_index(spvPI * 3u + 2u, gl_PrimitiveTriangleIndicesEXT[spvPI].z);");
+				}
 			}
 			else if (mode.flags.get(ExecutionModeOutputLinesEXT))
 			{
-				statement("spvMesh.set_index(spvPI * 2u + 0u, gl_PrimitiveLineIndicesEXT[spvPI].x);");
-				statement("spvMesh.set_index(spvPI * 2u + 1u, gl_PrimitiveLineIndicesEXT[spvPI].y);");
+				if (mesh_direct_plan.tg_indices_packed_u16)
+				{
+					statement("const uint2 spvLineIdx = uint2(gl_PrimitiveLineIndicesEXT[spvPI]);");
+					statement("spvMesh.set_index(spvPI * 2u + 0u, spvLineIdx.x);");
+					statement("spvMesh.set_index(spvPI * 2u + 1u, spvLineIdx.y);");
+				}
+				else
+				{
+					statement("spvMesh.set_index(spvPI * 2u + 0u, gl_PrimitiveLineIndicesEXT[spvPI].x);");
+					statement("spvMesh.set_index(spvPI * 2u + 1u, gl_PrimitiveLineIndicesEXT[spvPI].y);");
+				}
 			}
 			else
 			{
-				statement("spvMesh.set_index(spvPI, gl_PrimitivePointIndicesEXT[spvPI]);");
+				if (mesh_direct_plan.tg_indices_packed_u16)
+					statement("spvMesh.set_index(spvPI, uint(gl_PrimitivePointIndicesEXT[spvPI]));");
+				else
+					statement("spvMesh.set_index(spvPI, gl_PrimitivePointIndicesEXT[spvPI]);");
 			}
 		}
 
-		if (mesh_out_per_primitive != 0)
+		if (emit_default_prims)
+			statement("spvMesh.set_primitive(spvPI, spvPerPrimitive{});");
+
+		if (emit_primitives)
 		{
 			auto &type_prim = get<SPIRType>(mesh_out_per_primitive);
 			statement("spvPerPrimitive spvP = {};");

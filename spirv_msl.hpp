@@ -969,6 +969,202 @@ protected:
 		StageIOLeafStep() = default;
 		StageIOLeafStep(Kind k, uint32_t idx, uint32_t tid) : kind(k), index(idx), type_id(tid) {}
 	};
+
+	struct MeshOutputDirectSlot
+	{
+		uint32_t var_id = 0;
+		SmallVector<uint32_t> member_path;
+		uint32_t ib_member_index = UINT32_MAX;
+		uint32_t i64_hi_ib_member_index = UINT32_MAX;
+		uint32_t i64_orig_type_id = 0;
+		uint32_t location = UINT32_MAX;
+		uint32_t component = 0;
+		int32_t clip_hw_elem = -1;
+		BuiltIn builtin = BuiltInMax;
+	};
+
+	struct MeshOutputDirectStoreAction
+	{
+		enum DiamondRole : uint8_t
+		{
+			DiamondNone = 0,
+			DiamondPreStore = 1,
+			DiamondBranchStore = 2,
+			DiamondMergeStore = 3
+		};
+		uint32_t packet_id = 0;
+		uint32_t slot_index = 0;
+		SmallVector<uint32_t> composite_slot_indices;
+		uint32_t composite_prefix_depth = 0;
+		uint32_t composite_type_id = 0;
+		uint32_t elem_idx_id = 0;
+		int8_t vector_comp_index = -1;
+		bool is_first_in_packet = false;
+		bool is_last_in_packet = false;
+		bool packet_has_partial_position = false;
+		DiamondRole diamond_role = DiamondNone;
+		uint32_t diamond_id = 0;
+		uint32_t diamond_temp_index = 0;
+		bool diamond_capture_idx = false;
+	};
+
+	struct MeshDirectDiamondPlan
+	{
+		struct SlotTemp
+		{
+			uint32_t slot_index = 0;
+			uint32_t spirv_type_id = 0;
+			SlotTemp() = default;
+			SlotTemp(uint32_t sl, uint32_t tid) : slot_index(sl), spirv_type_id(tid) {}
+		};
+		uint32_t diamond_id = 0;
+		bool per_primitive = false;
+		uint32_t header_block_id = 0;
+		uint32_t merge_block_id = 0;
+		uint32_t packet_id = 0;
+		bool has_merge_stores = false;
+		bool idx_captured_in_header = false;
+		SmallVector<SlotTemp> pre_temps;
+		SmallVector<SlotTemp> diam_temps;
+	};
+
+	struct MeshOutputDirectChainStep
+	{
+		uint32_t base_id = 0;
+		uint32_t elem_idx_id = 0;
+		bool is_root_step = false;
+		bool emit_index_expr = false;
+	};
+
+	struct MeshOutputDirectPlan
+	{
+		bool direct_indices = false;
+		bool direct_vertices = false;
+		bool direct_primitives = false;
+		bool direct_sizes = false;
+		bool direct_sizes_conditional = false;
+		bool emit_default_prim_epilogue = false;
+		bool tg_indices_packed_u16 = false;
+		bool set_mesh_outputs_unconditional = false;
+		bool has_any_set_mesh_outputs = false;
+
+		std::unordered_set<uint32_t> vertex_vars;
+		std::unordered_set<uint32_t> primitive_vars;
+		std::vector<MeshOutputDirectSlot> vertex_slots;
+		std::vector<MeshOutputDirectSlot> primitive_slots;
+		std::string vertex_default_point_size_member;
+		std::string vertex_clip_hw_member;
+		bool has_synthetic_default_prim_builtin = false;
+
+		std::unordered_map<uint32_t, MeshOutputDirectStoreAction> vertex_store_actions;
+		std::unordered_map<uint32_t, MeshOutputDirectStoreAction> primitive_store_actions;
+		std::unordered_set<uint32_t> index_store_offsets;
+		std::unordered_map<uint32_t, MeshOutputDirectChainStep> chain_steps;
+		std::unordered_map<uint32_t, uint32_t> direct_copy_obj_sources;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> pure_expr_operands;
+		std::unordered_map<uint32_t, MeshDirectDiamondPlan> diamonds;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> diamond_headers;
+		std::unordered_map<uint32_t, SmallVector<uint32_t>> diamond_merges;
+
+		void clear()
+		{
+			direct_indices = false;
+			direct_vertices = false;
+			direct_primitives = false;
+			direct_sizes = false;
+			direct_sizes_conditional = false;
+			emit_default_prim_epilogue = false;
+			tg_indices_packed_u16 = false;
+			set_mesh_outputs_unconditional = false;
+			has_any_set_mesh_outputs = false;
+			vertex_vars.clear();
+			primitive_vars.clear();
+			vertex_slots.clear();
+			primitive_slots.clear();
+			vertex_default_point_size_member.clear();
+			vertex_clip_hw_member.clear();
+			has_synthetic_default_prim_builtin = false;
+			vertex_store_actions.clear();
+			primitive_store_actions.clear();
+			index_store_offsets.clear();
+			chain_steps.clear();
+			direct_copy_obj_sources.clear();
+			pure_expr_operands.clear();
+			diamonds.clear();
+			diamond_headers.clear();
+			diamond_merges.clear();
+		}
+
+		bool any_direct() const
+		{
+			return direct_indices || direct_vertices || direct_primitives || direct_sizes || emit_default_prim_epilogue;
+		}
+
+		bool is_direct_output_var(uint32_t var_id, uint32_t prim_indices_id) const
+		{
+			if (var_id == 0)
+				return false;
+			if (direct_indices && var_id == prim_indices_id)
+				return true;
+			if (direct_vertices && vertex_vars.count(var_id) != 0)
+				return true;
+			if (direct_primitives && primitive_vars.count(var_id) != 0)
+				return true;
+			return false;
+		}
+
+		bool is_direct_store_offset(uint32_t offset) const
+		{
+			if (direct_indices && index_store_offsets.count(offset) != 0)
+				return true;
+			if (direct_vertices && vertex_store_actions.count(offset) != 0)
+				return true;
+			if (direct_primitives && primitive_store_actions.count(offset) != 0)
+				return true;
+			return false;
+		}
+	};
+
+	struct DirectChainIndex
+	{
+		std::string expr;
+		bool is_local_tmp = false;
+	};
+
+	struct ActiveDirectPacketEmit
+	{
+		std::string var_name;
+		std::string index_expr;
+	};
+
+	struct ActiveDirectDiamondEmit
+	{
+		std::string idx_var;
+		std::vector<std::string> pre_vars;
+		std::vector<std::string> diam_vars;
+	};
+
+	void analyze_mesh_output_direct_emission();
+	bool build_mesh_direct_slots(bool per_primitive, uint32_t block_type_id,
+	                             std::vector<MeshOutputDirectSlot> &out_slots,
+	                             std::unordered_set<uint32_t> &out_vars,
+	                             std::string &out_default_point_size_member,
+	                             std::string &out_clip_hw_member,
+	                             bool *out_has_synthetic_prim_builtin = nullptr);
+	void require_non_simple_continue_block();
+	void consume_direct_mesh_unused_index_expr(uint32_t id, std::unordered_set<uint32_t> &visited);
+	bool try_emit_direct_mesh_access_chain(const Instruction &instr);
+	bool try_emit_direct_mesh_copy_object(const Instruction &instr);
+	bool try_emit_direct_mesh_store(const Instruction &instr);
+	void emit_direct_mesh_diamond_header_hoists(uint32_t blk_id);
+	void emit_direct_mesh_diamond_merge_entries(uint32_t blk_id);
+	const char *tg_packed_u16_elem_type_name() const;
+	void emit_direct_mesh_packet_slot(const MeshOutputDirectSlot &slot, uint32_t block_type_id,
+	                                  const std::string &pkt_var, const std::string &rhs_expr,
+	                                  bool per_primitive, int8_t comp_index = -1,
+	                                  bool suppress_pos_transform = false);
+	void clear_direct_mesh_emit_state();
+
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id) override;
 	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true) override;
@@ -1070,6 +1266,10 @@ protected:
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
 	bool is_mesh_shader() const;
+	bool struct_has_explicit_layout_decorations(uint32_t type_id, const SPIRType &type, uint32_t depth = 0) const;
+	bool type_contains_array_with_min_elems(const SPIRType &type, uint32_t min_elems, uint32_t depth = 0) const;
+	void emit_task_payload_shadow_copy(uint32_t type_id, const SPIRType &type, const std::string &dst_expr,
+	                                   const std::string &src_expr, uint32_t depth, bool parallel_outer);
 
 	void preprocess_op_codes();
 	void localize_global_variables();
@@ -1310,6 +1510,7 @@ protected:
 	uint32_t deferred_wg_size_const_id = 0;
 	uint32_t builtin_mesh_primitive_indices_id = 0;
 	uint32_t builtin_mesh_sizes_id = 0;
+	uint32_t builtin_mesh_object_id = 0;
 	uint32_t builtin_task_grid_id = 0;
 	uint32_t builtin_frag_depth_id = 0;
 	uint32_t swizzle_buffer_id = 0;
@@ -1441,6 +1642,14 @@ protected:
 	VariableID tess_level_outer_var_id = 0;
 	VariableID mesh_out_per_vertex = 0;
 	VariableID mesh_out_per_primitive = 0;
+	MeshOutputDirectPlan mesh_direct_plan;
+	uint32_t mesh_direct_tmp_counter = 0;
+	std::unordered_map<uint32_t, DirectChainIndex> direct_chain_index_expr;
+	std::unordered_map<uint32_t, ActiveDirectPacketEmit> active_direct_vertex_packets;
+	std::unordered_map<uint32_t, ActiveDirectPacketEmit> active_direct_primitive_packets;
+	std::unordered_map<uint32_t, ActiveDirectDiamondEmit> active_direct_diamonds;
+	uint32_t builtin_mesh_did_set_outputs_id = 0;
+	uint32_t builtin_mesh_direct_prim_count_id = 0;
 	std::unordered_map<uint32_t, SmallVector<StageIOLeafStep>> stage_io_leaf_paths;
 	SmallVector<StageIOLeafStep> active_stage_io_leaf_steps;
 	uint32_t next_stage_io_leaf_uid = 1;
