@@ -3792,6 +3792,7 @@ protected:
 	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
 	static constexpr uint32_t kMixedArgbufAddrSpace = ~0u;
 	std::unordered_map<uint32_t, uint32_t> sized_buffer_array_callee_param_set;
+	std::unordered_map<uint32_t, const char *> tlas_array_callee_param_addr_space;
 	std::unordered_map<uint32_t, uint32_t> element_major_planar_param_planes;
 	std::unordered_map<uint32_t, MSLConstexprSampler> element_major_planar_param_samplers;
 	std::unordered_set<uint32_t> constexpr_sampler_callee_params;
@@ -3804,6 +3805,7 @@ protected:
 	bool is_fixed_sized_buffer_array_elem_expr(uint32_t id) const;
 	void propagate_sized_buffer_array_length_to_callers();
 	void analyze_sized_buffer_array_callee_params();
+	void analyze_tlas_array_callee_params();
 	bool is_element_major_planar_set(uint32_t desc_set) const;
 	bool is_element_major_planar_argbuf_var(const SPIRVariable &var, uint32_t *out_planes = nullptr) const;
 	bool is_element_major_planar_param_or_var(const SPIRFunction::Parameter &arg, uint32_t *out_planes = nullptr) const;

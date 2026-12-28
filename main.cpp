@@ -984,6 +984,7 @@ static void print_help_msl()
 	                "\t[--msl-view-index-from-device-index]:\n\t\tTreat the view index as the device index instead.\n"
 	                "\t\tFor multi-GPU rendering.\n"
 	                "\t[--msl-dispatch-base]:\n\t\tAdd support for vkCmdDispatchBase() or similar APIs.\n"
+	                "\t[--msl-mesh-slab-dispatch]:\n\t\tEmit the function-constant-gated mesh slab-dispatch payload.\n"
 	                "\t\tOffsets the workgroup ID based on a buffer.\n"
 	                "\t[--msl-dynamic-buffer <set index> <binding>]:\n\t\tMarks a buffer as having dynamic offset.\n"
 	                "\t\tThe offset is applied in the shader with pointer arithmetic.\n"

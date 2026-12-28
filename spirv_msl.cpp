@@ -622,6 +622,143 @@ void CompilerMSL::analyze_sized_buffer_array_callee_params()
 		}
 	}
 }
+
+void CompilerMSL::analyze_tlas_array_callee_params()
+{
+	tlas_array_callee_param_addr_space.clear();
+	if (!msl_options.argument_buffers)
+		return;
+
+	auto reachable_funcs = collect_reachable_functions();
+	std::unordered_set<uint32_t> explicit_param_ids;
+	bool has_tlas_array_param = false;
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (const auto &param : fn.arguments)
+		{
+			if (param.alias_global_variable)
+				continue;
+			explicit_param_ids.insert(param.id);
+			const auto *pvar = maybe_get<SPIRVariable>(param.id);
+			const auto &pt = pvar ? get_variable_data_type(*pvar) : get<SPIRType>(param.type);
+			if (pt.basetype == SPIRType::AccelerationStructure && !pt.array.empty() &&
+			    (!pvar || !is_var_runtime_size_array(*pvar)))
+				has_tlas_array_param = true;
+		}
+	}
+	if (!has_tlas_array_param)
+		return;
+
+	std::unordered_map<uint32_t, uint32_t> parent_id;
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (auto block_id : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			for (const auto &inst : blk.ops)
+			{
+				Op op = static_cast<Op>(inst.op);
+				if ((op == OpCopyObject || op == OpLoad || op == OpAccessChain || op == OpInBoundsAccessChain) &&
+				    inst.length >= 3)
+				{
+					const uint32_t *ops = stream(inst);
+					parent_id[ops[1]] = ops[2];
+				}
+			}
+		}
+	}
+
+	auto trace_var = [&](uint32_t id) -> const SPIRVariable * {
+		uint32_t cur = id;
+		for (uint32_t depth = 0; depth < 32; depth++)
+		{
+			if (const auto *v = maybe_get<SPIRVariable>(cur))
+				return v;
+			auto it = parent_id.find(cur);
+			if (it == end(parent_id) || it->second == cur)
+				break;
+			cur = it->second;
+		}
+		return nullptr;
+	};
+
+	static const char *const kMixedTlasAddrSpace = "";
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			const auto &fn = get<SPIRFunction>(fn_id);
+			for (auto block_id : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(block_id);
+				for (const auto &inst : blk.ops)
+				{
+					if (static_cast<Op>(inst.op) != OpFunctionCall || inst.length < 3)
+						continue;
+					const uint32_t *ops = stream(inst);
+					const auto *callee = maybe_get<SPIRFunction>(ops[2]);
+					if (!callee)
+						continue;
+					size_t nargs = std::min<size_t>(callee->arguments.size(), inst.length - 3);
+					for (size_t i = 0; i < nargs; i++)
+					{
+						const auto &param = callee->arguments[i];
+						if (param.alias_global_variable)
+							continue;
+						const auto *pvar = maybe_get<SPIRVariable>(param.id);
+						const auto &pt = pvar ? get_variable_data_type(*pvar) : get<SPIRType>(param.type);
+						if (pt.basetype != SPIRType::AccelerationStructure || pt.array.empty() ||
+						    (pvar && is_var_runtime_size_array(*pvar)))
+							continue;
+
+						const auto *rv = trace_var(ops[3 + i]);
+						if (!rv)
+							continue;
+
+						const char *caller_as = nullptr;
+						if (explicit_param_ids.count(rv->self) != 0)
+						{
+							auto pit = tlas_array_callee_param_addr_space.find(rv->self);
+							if (pit != end(tlas_array_callee_param_addr_space))
+								caller_as = pit->second;
+						}
+						else
+						{
+							uint32_t cvid = resolve_canonical_descriptor_var_id(rv->self);
+							const auto *cv = maybe_get<SPIRVariable>(cvid);
+							if (cv)
+							{
+								caller_as = (cv->storage == StorageClassUniformConstant)
+								                ? descriptor_address_space(cvid, StorageClassUniformConstant, "thread const")
+								                : "thread const";
+							}
+						}
+
+						if (caller_as)
+						{
+							auto it = tlas_array_callee_param_addr_space.find(param.id);
+							if (it == end(tlas_array_callee_param_addr_space))
+							{
+								tlas_array_callee_param_addr_space[param.id] = caller_as;
+								changed = true;
+							}
+							else if (it->second[0] != '\0' && strcmp(it->second, caller_as) != 0)
+							{
+								it->second = kMixedTlasAddrSpace;
+								changed = true;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 bool CompilerMSL::is_msl_shader_input_used(uint32_t location)
 {
 	// Don't report internal location allocations to app.
@@ -2790,7 +2927,11 @@ void CompilerMSL::emit_entry_point_declarations()
 			{
 			case SPIRType::Image:
 			case SPIRType::Sampler:
+				statement("spvDescriptorArray<", type_to_glsl(buffer_type, var.self), "> ", name, " {", resource_name, "};");
+				break;
 			case SPIRType::AccelerationStructure:
+				add_spv_func_and_recompile(SPVFuncImplVariableDescriptor);
+				add_spv_func_and_recompile(SPVFuncImplVariableDescriptorArray);
 				statement("spvDescriptorArray<", type_to_glsl(buffer_type, var.self), "> ", name, " {", resource_name, "};");
 				break;
 			case SPIRType::SampledImage:
@@ -3352,6 +3493,7 @@ string CompilerMSL::compile()
 	analyze_sized_buffer_array_callee_params();
 	propagate_const_device_iub_callee_params();
 	analyze_element_major_planar_callee_params();
+	analyze_tlas_array_callee_params();
 
 	analyze_aliased_structs();
 
@@ -28484,6 +28626,30 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		else
 			emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".get_committed_ray_direction()"), false);
 		break;
+
+	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+	{
+		// The SBT record offset is a Vulkan-side per-instance field with no MSL
+		// intersection_query getter. This fork's TLAS conversion kernel writes the field into
+		// a table at +16 inside the TLAS's OWN range, and the
+		// query keeps the address of the TLAS it was initialized with in its shadow (§6.7),
+		// so the read below indexes THAT structure's table — in every execution model alike:
+		// raygen/closest-hit/miss/callable, any-hit/intersection, and every non-RT stage
+		//The zero guard covers a
+		// null descriptor (§6.6) exactly like an unbuilt TLAS. There is no scheduler-side
+		// SBT-offset word left to read: both reserved header words were removed.
+		flush_variable_declaration(ops[2]);
+		string tbl = ray_query_tlas_shadow(ops[2], "OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR");
+		const char *id_getter =
+		    (stateless_ray_query_vars.count(ops[2]) != 0)
+		        ? ".instance_id"
+		        : (MSL_RAY_QUERY_IS_CANDIDATE ? ".get_candidate_instance_id()" : ".get_committed_instance_id()");
+		emit_op(ops[0], ops[1],
+		        join("((", tbl, " != 0ul) ? reinterpret_cast<device const uint*>(", tbl, " + 16ul)[",
+		             to_expression(ops[2]), id_getter, "] : 0u)"),
+		        false);
+		break;
+	}
 
 	case OpRayQueryGetIntersectionTypeKHR:
 		flush_variable_declaration(ops[2]);
@@ -60228,9 +60394,12 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	bool type_is_image = type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
 	                     type.basetype == SPIRType::Sampler;
 	bool type_is_tlas = type.basetype == SPIRType::AccelerationStructure;
+	bool type_is_tlas_fixed_array = type_is_tlas && !type.array.empty() && !is_var_runtime_size_array(var);
 
 	// For opaque types we handle const later due to descriptor address spaces.
-	const char *cv_qualifier = (constref && !type_is_image) ? "const " : "";
+	// Fixed-size acceleration-structure arrays carry `const` inside descriptor_address_space()
+	// (`constant`, `const device`, or `thread const`) to avoid duplicate `const` under -Werror.
+	const char *cv_qualifier = (constref && !type_is_image && !type_is_tlas_fixed_array) ? "const " : "";
 	string decl;
 
 	// If this is a combined image-sampler for a 2D image with floating-point type,
@@ -60295,7 +60464,11 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		const auto *parent_type = &get<SPIRType>(type.parent_type);
 		auto type_name = type_to_glsl(*parent_type, arg.id);
 		if (type.basetype == SPIRType::AccelerationStructure)
+		{
+			add_spv_func_and_recompile(SPVFuncImplVariableDescriptor);
+			add_spv_func_and_recompile(SPVFuncImplVariableDescriptorArray);
 			decl = join("spvDescriptorArray<", type_name, ">");
+		}
 		else if (type_is_image)
 			decl = join("spvDescriptorArray<", cv_qualifier, type_name, ">");
 		else if (whole_array_sized_param)
@@ -60322,6 +60495,11 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 	{
 		is_using_builtin_array = true;
 		decl += join(cv_qualifier, type_to_glsl(type, arg.id), "*");
+	}
+	else if (type_is_tlas_fixed_array)
+	{
+		is_using_builtin_array = true;
+		decl = type_to_glsl(type, arg.id);
 	}
 	else if (is_dynamic_img_sampler)
 	{
@@ -60406,7 +60584,7 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			}
 		}
 	}
-	else if (is_array(type) && !type_is_image)
+	else if (is_array(type) && !type_is_image && !type_is_tlas && !is_nonarray_builtin)
 	{
 		if (type_is_array_of_pointers(type) && is_pointer_to_native_array(*natarr_elem_ptr))
 		{
@@ -60559,6 +60737,24 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 			// fortunately that is extremely unlikely ...
 			decl += " ";
 			decl += to_expression(name_id);
+		}
+		else if (type_is_tlas)
+		{
+			const char *tlas_address_space = nullptr;
+			if (!arg.alias_global_variable)
+			{
+				auto pit = tlas_array_callee_param_addr_space.find(arg.id);
+				if (pit != end(tlas_array_callee_param_addr_space))
+				{
+					if (pit->second[0] == '\0')
+						SPIRV_CROSS_THROW("Fixed-size acceleration structure array helper parameter cannot bind conflicting descriptor address spaces.");
+					tlas_address_space = pit->second;
+				}
+			}
+			if (!tlas_address_space)
+				tlas_address_space = descriptor_address_space(name_id, type_storage, "thread const");
+			decl = join(tlas_address_space, " ", decl, " (&", to_expression(name_id), ")",
+			            type_to_array_glsl(type, name_id));
 		}
 		else
 		{
