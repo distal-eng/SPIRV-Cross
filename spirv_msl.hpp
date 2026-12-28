@@ -966,6 +966,7 @@ protected:
 	void emit_subgroup_64bit_binary_overloads(const char *func_name, const char *arg1_type, const char *arg1_name);
 	void emit_subgroup_wyllie_helpers(const char *tag, const char *combine_op, const char *ident_expr,
 	                                  bool is_func_combine, bool emit_reduce64, bool emit_scans);
+	static bool subgroup_op_is_lane_local_pure(spv::Op op);
 	std::string to_texture_op(const Instruction &i, bool sparse, bool *forward,
 	                          SmallVector<uint32_t> &inherited_expressions) override;
 	void emit_fixup() override;

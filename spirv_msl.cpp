@@ -22833,6 +22833,21 @@ void CompilerMSL::emit_hoisted_temporary_side_declarations(uint32_t, uint32_t id
 		}
 	}
 }
+bool CompilerMSL::subgroup_op_is_lane_local_pure(spv::Op op)
+{
+	switch (op)
+	{
+	case OpGroupNonUniformInverseBallot:
+	case OpGroupNonUniformBallotBitExtract:
+	case OpGroupNonUniformBallotFindLSB:
+	case OpGroupNonUniformBallotFindMSB:
+	case OpGroupNonUniformBallotBitCount:
+		return true;
+	default:
+		return false;
+	}
+}
+
 
 void CompilerMSL::track_rt_mutable_load(uint32_t id, uint32_t ptr)
 {
@@ -32785,13 +32800,60 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 	if (scope != ScopeSubgroup)
 		SPIRV_CROSS_THROW("Only subgroup scope is supported.");
 
-	switch (op)
+	// Materialize active-mask and cross-lane subgroup ops into temporaries at their
+	// SPIR-V definition site so they cannot forward into divergent expressions (e.g.
+	// robustBufferAccess2's in-bounds guard or OpSelect) and evaluate under a narrowed
+	// active-lane mask. Pure lane-local ballot inspections remain forwardable unless they
+	// invoke the active-mask spvSubgroupPhysLane fallback on non-builtin stages, and 0-use
+	// ops stay unmaterialized unless used so dead ops don't trip -Wunused-variable.
+	bool subgroup_id_has_uses = true;
+	if (current_function && analyzed_fusion_func_id == current_function->self)
+		subgroup_id_has_uses = (func_sink_live_ids.count(id) != 0);
+	const bool uses_active_mask_lane_fallback =
+	    !stage_supports_subgroup_lane_builtin() &&
+	    (op == OpGroupNonUniformInverseBallot ||
+	     (op == OpGroupNonUniformBallotBitCount && i.length >= 4 && ops[3] != GroupOperationReduce));
+	const bool force_subgroup_temp =
+	    subgroup_id_has_uses && (!subgroup_op_is_lane_local_pure(op) || uses_active_mask_lane_fallback);
+	if (force_subgroup_temp)
+		forced_temporaries.insert(id);
+
+	// Monotonic 64-bit subgroup flag fallback (covers OpFunctionParameter / OpPhi operands
+	// whose types are unavailable during OpCodePreprocessor).
+	if (get<SPIRType>(result_type).width == 64 && !has_64bit_subgroup_op)
+	{
+		has_64bit_subgroup_op = true;
+		force_recompile_guarantee_forward_progress();
+	}
+	if ((op == OpGroupNonUniformAllEqual || op == OpSubgroupAllEqualKHR) &&
+	    expression_type(ops[op_idx]).width == 64 && !has_64bit_subgroup_all_equal)
+	{
+		has_64bit_subgroup_all_equal = true;
+		has_64bit_subgroup_op = true;
+		require_subgroup_func(SPVFuncImplSubgroupAllEqual);
+		force_recompile_guarantee_forward_progress();
+	}
+
+	// Under robustBufferAccess, an entire store/atomic consuming a materialized subgroup
+	// temporary can subsequently be elided by robust_guard == "(false)". Likewise, a
+	// sink-dead op forced into forced_temporaries (e.g. >= 2 dead uses) would otherwise
+	// trip Metal -Werror,-Wunused-variable. Mark inline subgroup temporaries [[maybe_unused]].
+	SmallVector<std::string> captured_sg_stmts;
+	const bool capture_maybe_unused =
+	    ((force_subgroup_temp) || !subgroup_id_has_uses) &&
+	    can_declare_inline_temporary(id) && !redirect_statement;
+	{
+		ValueSaver<SmallVector<std::string> *> sg_redirect_saver(redirect_statement);
+		if (capture_maybe_unused)
+			redirect_statement = &captured_sg_stmts;
+
+		switch (op)
 	{
 	case OpGroupNonUniformElect:
 		if (msl_options.use_quadgroup_operation())
-			emit_op(result_type, id, "quad_is_first()", false);
+			emit_op(result_type, id, "quad_is_first()", !subgroup_id_has_uses);
 		else
-			emit_op(result_type, id, "simd_is_first()", false);
+			emit_op(result_type, id, "simd_is_first()", !subgroup_id_has_uses);
 		break;
 
 	case OpGroupNonUniformBroadcast:
@@ -32810,7 +32872,11 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 		break;
 
 	case OpGroupNonUniformInverseBallot:
-		emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_invocation_id_id, "spvSubgroupBallotBitExtract");
+		emit_op(result_type, id,
+		        join("spvSubgroupBallotBitExtract(", to_unpacked_expression(ops[op_idx]), ", ",
+		             subgroup_lane_uint_expr(), ")"),
+		        should_forward(ops[op_idx]) && !uses_active_mask_lane_fallback);
+		inherit_expression_dependencies(id, ops[op_idx]);
 		break;
 
 	case OpGroupNonUniformBallotBitExtract:
@@ -32846,12 +32912,18 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 			inherit_expression_dependencies(id, ops[op_idx]);
 			break;
 		case GroupOperationInclusiveScan:
-			emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_invocation_id_id,
-			                    "spvSubgroupBallotInclusiveBitCount");
+			emit_op(result_type, id,
+			        join("spvSubgroupBallotInclusiveBitCount(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_lane_uint_expr(), ")"),
+			        should_forward(ops[op_idx]) && !uses_active_mask_lane_fallback);
+			inherit_expression_dependencies(id, ops[op_idx]);
 			break;
 		case GroupOperationExclusiveScan:
-			emit_binary_func_op(result_type, id, ops[op_idx], builtin_subgroup_invocation_id_id,
-			                    "spvSubgroupBallotExclusiveBitCount");
+			emit_op(result_type, id,
+			        join("spvSubgroupBallotExclusiveBitCount(", to_unpacked_expression(ops[op_idx]), ", ",
+			             subgroup_lane_uint_expr(), ")"),
+			        should_forward(ops[op_idx]) && !uses_active_mask_lane_fallback);
+			inherit_expression_dependencies(id, ops[op_idx]);
 			break;
 		default:
 			SPIRV_CROSS_THROW("Invalid BitCount operation.");
@@ -32970,9 +33042,22 @@ void CompilerMSL::emit_subgroup_op(const Instruction &i)
 				? subgroup_lane_uint_expr()
 				: to_unpacked_expression(builtin_local_invocation_index_id);
 			auto shuffle_idx = join("((", local_id_expr, " + ", delta_expr, ")", " & ", std::to_string(cluster_size_minus_one),
-				") + (", local_id_expr, " & ", std::to_string(~cluster_size_minus_one), ")");
-			emit_op(result_type, id, join("spvSubgroupShuffle(", to_unpacked_expression(ops[op_idx]), ", ", shuffle_idx, ")"), false);
-		} else
+				"u) + (", local_id_expr, " & ", std::to_string(~cluster_size_minus_one), "u)");
+			emit_op(result_type, id, join("spvSubgroupShuffle(", to_unpacked_expression(ops[op_idx]), ", ", shuffle_idx, ")"),
+			        !subgroup_id_has_uses);
+			inherit_expression_dependencies(id, ops[op_idx]);
+			inherit_expression_dependencies(id, ops[op_idx + 1]);
+		}
+		else if (expression_type(ops[op_idx + 1]).width == 64)
+		{
+			emit_op(result_type, id,
+			        join("spvSubgroupRotate(", to_unpacked_expression(ops[op_idx]), ", ushort(",
+			             to_unpacked_expression(ops[op_idx + 1]), "))"),
+			        should_forward(ops[op_idx]) && should_forward(ops[op_idx + 1]));
+			inherit_expression_dependencies(id, ops[op_idx]);
+			inherit_expression_dependencies(id, ops[op_idx + 1]);
+		}
+		else
 			emit_binary_func_op(result_type, id, ops[op_idx], ops[op_idx + 1], "spvSubgroupRotate");
 		break;
 	}
@@ -33107,6 +33192,7 @@ case OpGroupNonUniform##op: \
 
 	default:
 		SPIRV_CROSS_THROW("Invalid opcode for subgroup.");
+	}
 	}
 
 	register_control_dependent_expression(id);
