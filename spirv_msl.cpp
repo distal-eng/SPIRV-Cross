@@ -1171,6 +1171,49 @@ void CompilerMSL::build_implicit_builtins()
 		buffer_size_buffer_id = var_id;
 	}
 
+
+	// The device address of the 64-bit-atomics emulation lock table
+	// (emulate_device_atomic64). Non-RT stages receive it as a scalar `constant ulong&`
+	// argument the driver always binds when the option is on, so the lowering carries no
+	// zero-guard. (The implicit instance-SBT-offsets address argument that used to be
+	// created just above it is gone: Phase 3 of the inline AS header reads the per-instance
+	// SBT-offset table from the ray query's own TLAS address) RT stages
+	// alias it from their context/scheduler-params blocks in the stage prologue (their
+	// entry signature is fixed), so the variable exists there too — that is what lets
+	// helper functions receive it as a parameter (raw internal flag, NOT the getter,
+	// which is stage-gated for the driver's benefit).
+	if (needs_atomic64_lock_table_addr)
+	{
+		uint32_t offset = ir.increase_bound_by(3);
+		uint32_t type_id = offset;
+		uint32_t type_ptr_id = offset + 1;
+		uint32_t var_id = offset + 2;
+
+		SPIRType ulong_type { OpTypeInt };
+		ulong_type.basetype = SPIRType::UInt64;
+		ulong_type.width = 64;
+		ulong_type.vecsize = 1;
+		set<SPIRType>(type_id, ulong_type);
+
+		SPIRType ulong_type_ptr = ulong_type;
+		ulong_type_ptr.op = OpTypePointer;
+		ulong_type_ptr.pointer = true;
+		ulong_type_ptr.pointer_depth++;
+		ulong_type_ptr.parent_type = type_id;
+		ulong_type_ptr.storage = StorageClassUniform;
+		auto &ptr_type = set<SPIRType>(type_ptr_id, ulong_type_ptr);
+		ptr_type.self = type_id;
+
+		set<SPIRVariable>(var_id, type_ptr_id, StorageClassUniformConstant);
+		set_name(var_id, "spvAtomic64LockTableAddr");
+		// This should never match anything.
+		set_decoration(var_id, DecorationDescriptorSet, ~(7u));
+		set_decoration(var_id, DecorationBinding, msl_options.atomic64_lock_table_buffer_index);
+		set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexPrimary,
+		                        msl_options.atomic64_lock_table_buffer_index);
+		atomic64_lock_table_addr_id = var_id;
+	}
+
 	if (needs_view_mask_buffer())
 	{
 		uint32_t var_id = build_constant_uint_array_pointer();
@@ -1574,6 +1617,8 @@ void CompilerMSL::emit_ray_tracing_stage_prologue()
 	// variable's name, so every scope — including helper functions, which receive the
 	// variable as a by-value parameter — resolves it exactly like the non-RT stages'
 	// API-bound argument.
+	if (atomic64_lock_table_addr_id != 0)
+		statement("const ulong ", to_name(atomic64_lock_table_addr_id), " = spvCtx.atomic64LockTable;");
 	if (dynamic_offsets_buffer_id != 0 && has_active_dynamic_buffer())
 	{
 		add_resource_name(dynamic_offsets_buffer_id);
@@ -1765,6 +1810,8 @@ void CompilerMSL::emit_intersection_function_stage_prologue()
 	statement("device const spvSchedulerParams& spvParams = *reinterpret_cast<device const spvSchedulerParams*>(spvTrav.schedulerParams);");
 	// 64-bit-atomics emulation lock table: same aliasing as
 	// emit_ray_tracing_stage_prologue, sourced from the scheduler-params block.
+	if (atomic64_lock_table_addr_id != 0)
+		statement("const ulong ", to_name(atomic64_lock_table_addr_id), " = spvParams.atomic64LockTable;");
 	if (dynamic_offsets_buffer_id != 0 && has_active_dynamic_buffer())
 	{
 		add_resource_name(dynamic_offsets_buffer_id);
@@ -2534,6 +2581,8 @@ string CompilerMSL::compile()
 		add_active_interface_variable(dynamic_offsets_buffer_id);
 	if (draw_index_buffer_id)
 		add_active_interface_variable(draw_index_buffer_id);
+	if (atomic64_lock_table_addr_id)
+		add_active_interface_variable(atomic64_lock_table_addr_id);
 	if (builtin_layer_id)
 		add_active_interface_variable(builtin_layer_id);
 	if (builtin_dispatch_base_id && !msl_options.supports_msl_version(1, 2))
@@ -2859,7 +2908,8 @@ void CompilerMSL::preprocess_op_codes()
 
 	if (preproc.needs_local_invocation_index)
 		needs_local_invocation_index = true;
-	if (preproc.needs_subgroup_invocation_id)
+	if (preproc.needs_subgroup_invocation_id ||
+	    (needs_atomic64_lock_table_addr && atomic64_uses_simd_lane_builtin()))
 		needs_subgroup_invocation_id = true;
 	if (preproc.needs_subgroup_size)
 		needs_subgroup_size = true;
@@ -3330,6 +3380,20 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 			// on (native 32-bit loads never guard, so this stays inside the 64-bit
 			// gate — review-caught: a called function otherwise emits an undeclared
 			// gl_HelperInvocation reference).
+			case OpAtomicLoad:
+			{
+				if (atomic64_lock_table_addr_id != 0 &&
+				    get_pointee_type(expression_type(ops[2])).width == 64)
+				{
+					added_arg_ids.insert(atomic64_lock_table_addr_id);
+					if (atomic64_uses_simd_lane_builtin())
+						added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+					if (needs_frag_discard_checks())
+						added_arg_ids.insert(builtin_helper_invocation_id);
+				}
+				break;
+			}
+
 			case OpAtomicExchange:
 			case OpAtomicCompareExchange:
 			case OpAtomicStore:
@@ -3360,6 +3424,16 @@ void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::
 					ptr = ops[2];
 				if (global_var_ids.find(ptr) != global_var_ids.end())
 					added_arg_ids.insert(ptr);
+				// The emulated-64-bit-atomic lowering references the implicit
+				// lock-table address argument, so any function containing such an op must
+				// receive it (and the SIMD lane builtin on stages that support it).
+				if (atomic64_lock_table_addr_id != 0 && op != OpImageWrite &&
+				    get_pointee_type(expression_type(ptr)).width == 64)
+				{
+					added_arg_ids.insert(atomic64_lock_table_addr_id);
+					if (atomic64_uses_simd_lane_builtin())
+						added_arg_ids.insert(builtin_subgroup_invocation_id_id);
+				}
 				break;
 			}
 
@@ -14153,6 +14227,193 @@ void CompilerMSL::emit_custom_functions()
 			end_scope();
 			statement("");
 			break;
+
+		// 64-bit atomic emulation through a driver-owned lock table.
+		// Protocol: elected-lane
+		// SIMD serialization so intra-SIMD-group contention is structurally impossible
+		// (AGX publishes no intra-group forward-progress guarantee), a relaxed-CAS +
+		// seq_cst-device-fence lock (the only synchronizing construction in shipping
+		// MSL — no acquire/release orderings exist on atomic ops, research report C1),
+		// uint2-halved 64-bit broadcasts (SIMD permutes exclude ulong, C2), 32-bit
+		// masked ballots (simd_vote top bits are undefined on 32-wide hardware, C3),
+		// and a participate flag excluding helper/discarded fragment lanes whose
+		// device atomics have no effect (C4). Stages supporting [[thread_index_in_simdgroup]]
+		// receive the hardware lane directly; vertex, tessellation evaluation, and RT
+		// stages fall back to spvA64PhysLane(active) with an active-mask fast path.
+		// Target memory is loaded at most once before the cohort loop (skipped for
+		// store) and written back at most once at lock release iff dirty (skipped for
+		// load, failed CAS, and non-winning min/max).
+		case SPVFuncImplAtomic64Emu:
+		{
+			// Measurement mode — the lock and its two device seq_cst fences
+			// come out, everything else (election, ballots, broadcasts, the RMW) stays.
+			// Racy across SIMD-groups by construction; see spirv_msl.hpp. The banner is
+			// the delivery proof a shader dump can be grepped for.
+			const bool a64_lock_free = msl_options.atomic64_lock_free_unsafe;
+			const bool a64_simd_lane = atomic64_uses_simd_lane_builtin();
+			if (a64_lock_free)
+			{
+				statement("// SPV_A64_LOCK_FREE_UNSAFE: 64-bit atomics emulated WITHOUT the lock table.");
+				statement("// Measurement mode only — races across SIMD-groups can lose updates.");
+				statement("");
+			}
+			// The hash and the lock exist only to serve the lock; in measurement mode all
+			// three go away rather than being emitted dead, so their ABSENCE from a dump is
+			// a second, structural delivery proof alongside the banner.
+			if (!a64_lock_free)
+			{
+				statement("static inline uint spvA64Hash(ulong addr)");
+				begin_scope();
+				// Fibonacci hash, keeping the TOP `cells_log2` bits of the product
+				// (top bits carry the mixing; the low bits of a multiply do not). The shift and
+				// the mask are both derived from the ONE option so they cannot disagree, and the
+				// option is the driver's allocated cell count — see spirv_msl.hpp.
+				{
+					const uint32_t cellsLog2 = msl_options.atomic64_lock_table_cells_log2;
+					statement("return (uint)(((addr >> 3) * 0x9E3779B97F4A7C15ul) >> ", 64u - cellsLog2,
+					          ") & ", (1u << cellsLog2) - 1u, "u;");
+				}
+				end_scope();
+				statement("");
+				statement("static inline void spvA64Acquire(device atomic_uint* locks, uint cell)");
+				begin_scope();
+				statement("uint expected = 0u;");
+				statement("while (!atomic_compare_exchange_weak_explicit(&locks[cell], &expected, 1u,");
+				statement("                                              memory_order_relaxed, memory_order_relaxed))");
+				begin_scope();
+				statement("expected = 0u;");
+				end_scope();
+				statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+				end_scope();
+				statement("");
+				statement("static inline void spvA64Release(device atomic_uint* locks, uint cell)");
+				begin_scope();
+				statement("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);");
+				statement("atomic_store_explicit(&locks[cell], 0u, memory_order_relaxed);");
+				end_scope();
+				statement("");
+			}
+			statement("static inline ulong spvA64Bcast(ulong v, uint lane)");
+			begin_scope();
+			statement("uint2 h = as_type<uint2>(v);");
+			statement("return as_type<ulong>(uint2(simd_broadcast(h.x, (ushort)lane), simd_broadcast(h.y, (ushort)lane)));");
+			end_scope();
+			statement("");
+			if (!a64_simd_lane)
+			{
+				// Physical lane = position of this thread's bit in the active mask; the
+				// rank-th set bit, found by clearing the rank lowest set bits, with a
+				// uniform full-subgroup fast path when all 32 lanes are active.
+				statement("static inline uint spvA64PhysLane(uint activeMask)");
+				begin_scope();
+				statement("uint rank = simd_prefix_exclusive_sum(1u);");
+				statement("if (activeMask == 0xFFFFFFFFu) { return rank; }");
+				statement("uint m = activeMask;");
+				statement("for (uint i = 0u; i < rank; i++) { m &= (m - 1u); }");
+				statement("return ctz(m);");
+				end_scope();
+				statement("");
+			}
+			statement("// OP: 0=load 1=store 2=exchange 3=cas 4=add 5=sub 6=umin 7=umax 8=smin 9=smax 10=and 11=or 12=xor");
+			statement("template <uint OP>");
+			statement("static inline ulong spvAtomic64Op(const volatile device void* p, ulong operand, ulong comparator,");
+			if (a64_simd_lane)
+				statement("                                  ulong lockTableAddr, uint lane, bool participate)");
+			else
+				statement("                                  ulong lockTableAddr, bool participate)");
+			begin_scope();
+			// lockTableAddr stays in the signature in BOTH arms: the driver-side plumbing
+			// (implicit argument, buffer index, RT context blocks, residency) is deliberately
+			// untouched by measurement mode, so the only difference between arms is the lock.
+			if (!a64_lock_free)
+				statement("device atomic_uint* locks = reinterpret_cast<device atomic_uint*>(lockTableAddr);");
+			statement("ulong addr = (ulong)p;");
+			statement("ulong result = 0ul;");
+			if (a64_simd_lane)
+			{
+				statement("uint pending = (uint)((simd_vote::vote_t)simd_ballot(participate) & 0xFFFFFFFFul);");
+			}
+			else
+			{
+				statement("uint active = (uint)((simd_vote::vote_t)simd_ballot(true) & 0xFFFFFFFFul);");
+				statement("uint lane = spvA64PhysLane(active);");
+				if (get_execution_model() == ExecutionModelFragment)
+					statement("uint pending = (uint)((simd_vote::vote_t)simd_ballot(participate) & 0xFFFFFFFFul);");
+				else
+					statement("uint pending = active;");
+			}
+			statement("while (pending != 0u)");
+			begin_scope();
+			statement("uint leader = ctz(pending);");
+			statement("ulong laddr = spvA64Bcast(addr, leader);");
+			statement("uint grp = ((uint)((simd_vote::vote_t)simd_ballot(participate && addr == laddr) & 0xFFFFFFFFul)) & pending;");
+			if (!a64_lock_free)
+			{
+				statement("uint cell = spvA64Hash(laddr);");
+				statement("if (lane == leader) { spvA64Acquire(locks, cell); }");
+			}
+			statement("volatile device ulong* lp = reinterpret_cast<volatile device ulong*>(laddr);");
+			statement("ulong cur = 0ul;");
+			statement("if (OP != 1u && lane == leader) { cur = *lp; }");
+			statement("bool dirty = false;");
+			statement("if (OP == 0u)");
+			begin_scope();
+			statement("ulong curB = spvA64Bcast(cur, leader);");
+			statement("if ((grp & (1u << lane)) != 0u) { result = curB; }");
+			end_scope();
+			statement("else if (OP == 1u)");
+			begin_scope();
+			statement("cur = spvA64Bcast(operand, (31u - clz(grp)) & 31u);");
+			statement("dirty = true;");
+			end_scope();
+			statement("else");
+			begin_scope();
+			statement("dirty = (OP != 3u && (OP < 6u || OP > 9u));");
+			statement("uint svc = grp;");
+			statement("while (svc != 0u)");
+			begin_scope();
+			statement("uint sl = ctz(svc);");
+			statement("ulong opL = spvA64Bcast(operand, sl);");
+			statement("ulong cmpL = (OP == 3u) ? spvA64Bcast(comparator, sl) : 0ul;");
+			statement("ulong prev = cur;");
+			statement("if (lane == leader)");
+			begin_scope();
+			statement("switch (OP)");
+			begin_scope();
+			statement("case 2u: cur = opL; break;");
+			statement("case 3u: if (cur == cmpL) { cur = opL; dirty = true; } break;");
+			statement("case 4u: cur = cur + opL; break;");
+			statement("case 5u: cur = cur - opL; break;");
+			statement("case 6u: if (opL < cur) { cur = opL; dirty = true; } break;");
+			statement("case 7u: if (opL > cur) { cur = opL; dirty = true; } break;");
+			statement("case 8u: if (as_type<long>(opL) < as_type<long>(cur)) { cur = opL; dirty = true; } break;");
+			statement("case 9u: if (as_type<long>(opL) > as_type<long>(cur)) { cur = opL; dirty = true; } break;");
+			statement("case 10u: cur = cur & opL; break;");
+			statement("case 11u: cur = cur | opL; break;");
+			statement("case 12u: cur = cur ^ opL; break;");
+			statement("default: break;");
+			end_scope();
+			end_scope();
+			statement("ulong prevB = spvA64Bcast(prev, leader);");
+			statement("if (lane == sl) { result = prevB; }");
+			statement("svc &= (svc - 1u);");
+			end_scope();
+			end_scope();
+			if (!a64_lock_free)
+			{
+				statement("if (lane == leader) { if (dirty) { *lp = cur; } spvA64Release(locks, cell); }");
+			}
+			else
+			{
+				statement("if (lane == leader && dirty) { *lp = cur; }");
+			}
+			statement("pending &= ~grp;");
+			end_scope();
+			statement("return result;");
+			end_scope();
+			statement("");
+			break;
+		}
 
 		case SPVFuncImplAccelerationStructureFromAddress:
 			// The Metal structure behind a
@@ -26069,6 +26330,127 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		                            ptr_type.storage == StorageClassUniform;
 
 		// Full 64-bit atomic emulation through the driver's lock table
+		// (emulate_device_atomic64; elected-lane SIMD-serialized lock-table protocol).
+		// Owns EVERY 64-bit device-family atomic when enabled: the native min/max fast
+		// path below must not coexist (mixed native/locked access to one address would
+		// not exclude each other), which the driver enforces by never enabling both.
+		if (msl_options.emulate_device_atomic64 && is_device_family_ptr)
+		{
+			add_spv_func_and_recompile(SPVFuncImplAtomic64Emu);
+
+			// Usage classification for the driver's warnings: does this module stay
+			// within the shape the native min/max fast path could have served?
+			// (atomic64_result_unused is valid here — its preprocessor scan arms on
+			// the Int64Atomics capability, independent of which lowering owns the ops.)
+			uses_emulated_atomic64 = true;
+			if (!(is_unsigned_minmax && atomic64_result_unused.count(result_id) != 0))
+				emulated_atomic64_beyond_min_max = true;
+
+			// Template selector matching spvAtomic64Op<OP> (emit_custom_functions).
+			uint32_t a64_op;
+			bool has_operand = true;
+			switch (opcode)
+			{
+			case OpAtomicLoad:            a64_op = 0;  has_operand = false; break;
+			case OpAtomicStore:           a64_op = 1;  break;
+			case OpAtomicExchange:        a64_op = 2;  break;
+			case OpAtomicCompareExchange: a64_op = 3;  break;
+			case OpAtomicIIncrement:      a64_op = 4;  has_operand = false; break;
+			case OpAtomicIDecrement:      a64_op = 5;  has_operand = false; break;
+			case OpAtomicIAdd:            a64_op = 4;  break;
+			case OpAtomicISub:            a64_op = 5;  break;
+			case OpAtomicUMin:            a64_op = 6;  break;
+			case OpAtomicUMax:            a64_op = 7;  break;
+			case OpAtomicSMin:            a64_op = 8;  break;
+			case OpAtomicSMax:            a64_op = 9;  break;
+			case OpAtomicAnd:             a64_op = 10; break;
+			case OpAtomicOr:              a64_op = 11; break;
+			case OpAtomicXor:             a64_op = 12; break;
+			default:
+				SPIRV_CROSS_THROW("MSL 64-bit atomics: unsupported opcode for lock-table emulation: " +
+				                  std::to_string(uint32_t(opcode)) + ".");
+			}
+
+			// Operand / comparator, both as ulong bit patterns. Increment/decrement have
+			// no SPIR-V operand and lower to add/sub of 1. CAS arrives as op1 =
+			// comparator, op2 = value (see the OpAtomicCompareExchange dispatch).
+			// Unpack first so std140 ulong2/long2 UBO elements resolve to scalar ulong.
+			auto to_a64_ulong = [this](uint32_t id) -> string {
+				string expr = to_unpacked_expression(id);
+				auto &src_type = expression_type(id);
+				if (src_type.basetype != SPIRType::UInt64)
+				{
+					auto target = src_type;
+					target.basetype = SPIRType::UInt64;
+					expr = bitcast_expression(target, src_type.basetype, expr);
+				}
+				return expr;
+			};
+			string a64_operand = "0ul", a64_comparator = "0ul";
+			if (opcode == OpAtomicIIncrement || opcode == OpAtomicIDecrement)
+				a64_operand = "1ul";
+			else if (opcode == OpAtomicCompareExchange)
+			{
+				a64_operand = to_a64_ulong(op2);
+				a64_comparator = to_a64_ulong(op1);
+			}
+			else if (has_operand)
+				a64_operand = op1_is_literal ? join(op1, "ul") : to_a64_ulong(op1);
+
+			// Lock-table address: every stage resolves the implicit variable — non-RT
+			// stages bind it as an API-provided `constant ulong&` argument, RT stages
+			// alias the context/scheduler-params field under the same name in their
+			// stage prologue. Helper-function scopes receive it
+			// as a by-value parameter (extract_global_variables_from_function +
+			// argument_decl), so this expression is valid in every scope — a raw
+			// "spvCtx./spvParams." spelling here is NOT (those exist only in the
+			// entry wrapper; nested raygen wrappers can hit exactly that).
+			string a64_participate = "true";
+			if (get_execution_model() == ExecutionModelFragment)
+			{
+				// C4: helper threads' (and post-discard threads') device atomics have no
+				// effect (MSL 6.11.1), so they must never lead or be serviced. The
+				// tracked HelperInvocation state covers demote; simd_is_helper_thread()
+				// covers plain helpers.
+				a64_participate = needs_frag_discard_checks() ?
+					join("!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput)) :
+					"!simd_is_helper_thread()";
+			}
+			if (atomic64_lock_table_addr_id == 0)
+				SPIRV_CROSS_THROW("MSL 64-bit atomics: emulation requires the implicit lock-table "
+				                  "argument (internal inconsistency).");
+			string a64_lock_addr = to_expression(atomic64_lock_table_addr_id);
+
+			string a64_lane_arg;
+			if (atomic64_uses_simd_lane_builtin())
+			{
+				if (builtin_subgroup_invocation_id_id == 0)
+					SPIRV_CROSS_THROW("MSL 64-bit atomics: SIMD lane builtin requires "
+					                  "SubgroupLocalInvocationId (internal inconsistency).");
+				string lane_expr = to_expression(builtin_subgroup_invocation_id_id);
+				if (get_variable_data_type(get<SPIRVariable>(builtin_subgroup_invocation_id_id)).basetype == SPIRType::Int)
+					lane_expr = join("uint(", lane_expr, ")");
+				a64_lane_arg = join(lane_expr, ", ");
+			}
+
+			string a64_exp = join("spvAtomic64Op<", a64_op, "u>((const volatile device void*)",
+			                      to_enclosed_pointer_expression(obj), ", ", a64_operand, ", ",
+			                      a64_comparator, ", ", a64_lock_addr, ", ", a64_lane_arg, a64_participate, ")");
+
+			if (opcode == OpAtomicStore)
+			{
+					statement(a64_exp, ";");
+			}
+			else
+			{
+				if (type.basetype != SPIRType::UInt64)
+					a64_exp = bitcast_expression(type, SPIRType::UInt64, a64_exp);
+				emit_op(result_type, result_id, a64_exp, false);
+			}
+			flush_all_atomic_capable_variables();
+			return;
+		}
+
 		if (msl_options.supports_device_atomic64_min_max && is_unsigned_minmax && is_device_family_ptr &&
 		    atomic64_result_unused.count(result_id) != 0)
 		{
@@ -40938,7 +41320,10 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 			else
 				addr_space = "constant";
 		}
-		else if (!argument)
+		else if (!argument ||
+		         (atomic64_lock_table_addr_id != 0 &&
+		          (id == atomic64_lock_table_addr_id ||
+		           (var && var->basevariable == atomic64_lock_table_addr_id))))
 		{
 			// This is used for helper UBOs we insert ourselves. The 64-bit-atomics lock-table
 			// address is such a helper (a `constant ulong&` implicit argument), and it is the
@@ -41245,6 +41630,13 @@ bool CompilerMSL::stage_supports_subgroup_lane_builtin() const
 	default:
 		return false; // NEVER RT [[visible]]/[[intersection]], plain Vertex, or TessellationEvaluation!
 	}
+}
+
+bool CompilerMSL::atomic64_uses_simd_lane_builtin() const
+{
+	if (msl_options.use_quadgroup_operation())
+		return false;
+	return stage_supports_subgroup_lane_builtin();
 }
 
 bool CompilerMSL::use_32bit_subgroup_active_mask() const
@@ -43926,6 +44318,11 @@ string CompilerMSL::argument_decl(const SPIRFunction::Parameter &arg)
 		return join("threadgroup spvUnsafeArray<", tg_packed_u16_elem_type_name(), ", ", to_array_size(arr_t, 0),
 		            ">& ", vname);
 	}
+
+	if (atomic64_lock_table_addr_id != 0 &&
+	    (arg.id == atomic64_lock_table_addr_id || var.basevariable == atomic64_lock_table_addr_id))
+		return join("const ulong ", to_name(var.basevariable != 0 ? uint32_t(var.basevariable) : uint32_t(var.self)));
+
 	// Physical pointer types are passed by pointer, not reference.
 	auto &data_type = get_variable_data_type(var);
 	bool passed_by_value = arg.alias_global_variable ? false : is_physical_or_buffer_pointer(var_type);
@@ -50371,6 +50768,20 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		}
 		else
 			check_resource_write(args[2]);
+		// Emulated 64-bit atomics reference the implicit lock-table
+		// address variable in every stage — non-RT stages bind it as an API argument,
+		// RT stages alias it from their context blocks in the stage prologue (the
+		// variable must exist either way so helper functions can receive it as a
+		// parameter). Value-returning ops are detected exactly through the result
+		// type's width (args[0] is the result type id).
+		if (self.msl_options.emulate_device_atomic64 &&
+		    !self.needs_atomic64_lock_table_addr)
+		{
+			auto *a64_result_type = self.maybe_get<SPIRType>(args[0]);
+			if (a64_result_type && a64_result_type->width == 64 &&
+			    (a64_result_type->basetype == SPIRType::UInt64 || a64_result_type->basetype == SPIRType::Int64))
+				self.needs_atomic64_lock_table_addr = true;
+		}
 		break;
 	}
 
@@ -50385,6 +50796,24 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		}
 		else
 			check_resource_write(args[0]);
+		// OpAtomicStore has no result type and its operands are
+		// unmaterialized SSA ids here, so gate the 64-bit-type fallback on
+		// scan_atomic64_usage (CapabilityInt64Atomics, required by SPIR-V for
+		// every 64-bit integer atomic including OpAtomicStore). Without that
+		// gate, any module declaring a 64-bit integer type (e.g. BDA/uint64_t
+		// SSBO member) with a 32-bit OpAtomicStore spuriously demands
+		// spvAtomic64LockTableAddr and [[thread_index_in_simdgroup]].
+		if (scan_atomic64_usage &&
+		    self.msl_options.emulate_device_atomic64 &&
+		    !self.needs_atomic64_lock_table_addr)
+		{
+			bool a64_has_int64 = false;
+			self.ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &t) {
+				if (t.basetype == SPIRType::UInt64 || t.basetype == SPIRType::Int64)
+					a64_has_int64 = true;
+			});
+			self.needs_atomic64_lock_table_addr = a64_has_int64;
+		}
 		break;
 	}
 
@@ -50395,6 +50824,15 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		if (it != image_pointers_emulated.end())
 		{
 			self.atomic_image_vars_emulated.insert(it->second);
+		}
+		// See the RMW block above.
+		if (self.msl_options.emulate_device_atomic64 &&
+		    !self.needs_atomic64_lock_table_addr)
+		{
+			auto *a64_result_type = self.maybe_get<SPIRType>(args[0]);
+			if (a64_result_type && a64_result_type->width == 64 &&
+			    (a64_result_type->basetype == SPIRType::UInt64 || a64_result_type->basetype == SPIRType::Int64))
+				self.needs_atomic64_lock_table_addr = true;
 		}
 		break;
 	}

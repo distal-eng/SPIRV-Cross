@@ -694,6 +694,7 @@ struct CLIArguments
 	bool msl_agx_sanitize_infinite_position_w = false;
 	bool msl_force_position_invariant = false;
 	bool msl_device_atomic64_min_max = false;
+	bool msl_emulate_int64_atomics = false;
 	bool msl_demote_fp64_to_fp32 = false;
 	bool msl_rt_procedural_hit_groups = false;
 	bool msl_rt_plain_triangle_pass = false;
@@ -1370,6 +1371,7 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.agx_sanitize_infinite_position_w = args.msl_agx_sanitize_infinite_position_w;
 		msl_opts.force_position_invariant = args.msl_force_position_invariant;
 		msl_opts.supports_device_atomic64_min_max = args.msl_device_atomic64_min_max;
+		msl_opts.emulate_device_atomic64 = args.msl_emulate_int64_atomics;
 		msl_opts.demote_fp64_to_fp32 = args.msl_demote_fp64_to_fp32;
 		msl_opts.rt_procedural_hit_groups = args.msl_rt_procedural_hit_groups;
 		msl_opts.rt_plain_triangle_pass = args.msl_rt_plain_triangle_pass;
@@ -2009,6 +2011,7 @@ static int main_inner(int argc, char *argv[])
 	cbs.add("--msl-agx-sanitize-infinite-position-w", [&args](CLIParser &) { args.msl_agx_sanitize_infinite_position_w = true; });
 	cbs.add("--msl-force-position-invariant", [&args](CLIParser &) { args.msl_force_position_invariant = true; });
 	cbs.add("--msl-device-atomic64-min-max", [&args](CLIParser &) { args.msl_device_atomic64_min_max = true; });
+	cbs.add("--msl-emulate-int64-atomics", [&args](CLIParser &) { args.msl_emulate_int64_atomics = true; });
 	cbs.add("--msl-demote-fp64-to-fp32", [&args](CLIParser &) { args.msl_demote_fp64_to_fp32 = true; });
 	cbs.add("--msl-rt-procedural-hit-groups",
 	        [&args](CLIParser &) { args.msl_rt_procedural_hit_groups = true; });

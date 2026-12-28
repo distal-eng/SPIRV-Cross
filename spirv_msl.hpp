@@ -667,6 +667,44 @@ public:
 		// structured reject.
 		bool supports_device_atomic64_min_max = false;
 
+		// Lower every 64-bit Storage/PhysicalStorageBuffer atomic through a
+		// driver-owned 32-bit-CAS lock table with elected-lane SIMD serialization
+		// (elected-lane SIMD-serialized lock-table protocol). Mutually exclusive with
+		// supports_device_atomic64_min_max — the driver enables exactly one owner.
+		// Non-RT stages receive the table's device address through the implicit
+		// spvAtomic64LockTableAddr argument (needs_atomic64_lock_table()); RT stages read
+		// it from their context/scheduler-params blocks.
+		bool emulate_device_atomic64 = false;
+		uint32_t atomic64_lock_table_buffer_index = 26;
+
+		// Log2 of the lock table's cell count, i.e. the emitted hash keeps
+		// this many top bits of the Fibonacci product. MUST equal the log2 of the cell
+		// count the driver actually allocates (MVKDevice.mm, mvkAtomic64LockCellsLog2) —
+		// a shader emitted for a larger table than exists indexes off the end of the
+		// buffer and corrupts whatever follows it. The driver is the single source of
+		// truth and passes this down; it is serialized into the pipeline-cache key so a
+		// size change cannot rehydrate MSL built for the old size.
+		// 12 = 4096 cells = the shipped default this option generalizes.
+		uint32_t atomic64_lock_table_cells_log2 = 12;
+
+		// MEASUREMENT MODE — emit the emulation with the lock and its two
+		// device seq_cst fences REMOVED, keeping the elected-lane protocol, the ballots,
+		// the broadcasts and the read-modify-write itself. RACY BY CONSTRUCTION: two
+		// SIMD-groups touching one address concurrently can lose an update, so this is
+		// NOT a correctness configuration and must never be a default. (Within a
+		// SIMD-group the leader still serializes the group's lanes, so intra-group
+		// same-address work stays exact; distinct addresses stay exact outright.)
+		//
+		// Diagnostic mode for isolating lock-contention cost from the elected-lane
+		// protocol and ballot/broadcast overhead during profiling.
+		//
+		// Delivery proof, because "no effect" and "never delivered" look identical in a
+		// result: the emitted MSL carries the SPV_A64_LOCK_FREE_UNSAFE banner and loses
+		// spvA64Acquire entirely, so a shader dump settles which arm actually ran.
+		// Serialized into the pipeline-cache key so a cache written in one arm cannot
+		// rehydrate into the other.
+		bool atomic64_lock_free_unsafe = false;
+
 		// Demote every 64-bit float in the module to 32-bit before
 		// emission. MSL has no double type at any language version on any Metal
 		// device, and shaderFloat64 is never advertised — a module carrying
@@ -990,6 +1028,34 @@ public:
 	bool needs_buffer_size_buffer() const
 	{
 		return !buffers_requiring_array_length.empty();
+	}
+
+	// Provide feedback to calling API to allow it to pass the device address
+	// of the 64-bit-atomics lock table (emulate_device_atomic64; non-RT stages only — RT
+	// stages receive the address through their context/scheduler-params blocks and alias
+	// it in the stage prologue, so the internal variable exists there too but no API
+	// argument must be bound).
+	bool needs_atomic64_lock_table() const
+	{
+		return needs_atomic64_lock_table_addr && !is_ray_tracing_stage();
+	}
+
+	// True when at least one atomic actually lowered through the emulated
+	// lock-table path (any stage). Lets the driver surface a cardinality-limited
+	// perf warning — the emulated path is orders of magnitude slower than native
+	// atomics under contention.
+	bool uses_emulated_int64_atomics() const
+	{
+		return uses_emulated_atomic64;
+	}
+
+	// True when the emulated path fired AND every 64-bit atomic in the
+	// module was the native-eligible shape (unused-result unsigned min/max on device
+	// memory, the InterlockedMax-without-return idiom) — i.e. the module would have
+	// been served entirely by supports_device_atomic64_min_max with emulation off.
+	bool emulated_int64_atomics_min_max_only() const
+	{
+		return uses_emulated_atomic64 && !emulated_atomic64_beyond_min_max;
 	}
 
 	// Provide feedback to calling API to determine if the vertex shader writes
@@ -1325,6 +1391,7 @@ protected:
 		SPVFuncImplDynamicImageSampler,
 		SPVFuncImplRayQueryIntersectionParams,
 		SPVFuncImplRayQueryAdjustTMax,
+		SPVFuncImplAtomic64Emu,
 		SPVFuncImplVariableDescriptor,
 		SPVFuncImplVariableSizedDescriptor,
 		SPVFuncImplVariableDescriptorArray,
@@ -1727,6 +1794,15 @@ protected:
 	bool ray_query_param_needs_shadow(const SPIRFunction::Parameter &arg) const;
 	std::string ray_query_flags_shadow(uint32_t query_ptr_id, const char *op);
 	bool ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const;
+	// 64-bit-atomics emulation lock table (emulate_device_atomic64); set
+	// during preprocessing for non-RT stages containing a device-family 64-bit atomic.
+	bool needs_atomic64_lock_table_addr = false;
+	uint32_t atomic64_lock_table_addr_id = 0;
+	bool atomic64_uses_simd_lane_builtin() const;
+	// Emission-time usage classification for the driver's cardinality-limited warnings
+	// (uses_emulated_int64_atomics / emulated_int64_atomics_min_max_only above).
+	bool uses_emulated_atomic64 = false;
+	bool emulated_atomic64_beyond_min_max = false;
 
 
 	// Result ids of 64-bit OpAtomicUMin/UMax instructions whose result no
