@@ -1371,7 +1371,7 @@ void CompilerGLSL::emit_struct(SPIRType &type)
 	add_resource_name(type.self);
 	auto name = type_to_glsl(type);
 
-	statement(!backend.explicit_struct_type ? "struct " : "", name);
+	statement(!backend.explicit_struct_type ? "struct " : "", struct_decl_attribute(type), name);
 	begin_scope();
 
 	type.member_name_cache.clear();
@@ -11369,7 +11369,11 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			// If the physical type has an unnatural vecsize,
 			// we must assume it's a faked struct where the .data member
 			// is used for the real payload.
-			if (physical_type && (is_vector(*type) || is_scalar(*type)))
+			// Only unwrap at the INNERMOST level: is_scalar/is_vector do not exclude array types
+			// (a SPIRType array carries its element's basetype/vecsize), so a multi-level array
+			// walk used to unwrap one level early — emitting ._m0[0].data[0].data where ._m0[0]
+			// is still spvPaddedStd140<T>[N] and the correct chain is ._m0[0][0].data.
+			if (physical_type && (is_vector(*type) || is_scalar(*type)) && type->array.empty())
 			{
 				auto &phys = get<SPIRType>(physical_type);
 				if (phys.vecsize > 4)

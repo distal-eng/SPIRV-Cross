@@ -941,6 +941,7 @@ protected:
 	                        const std::string &qualifier = "", uint32_t base_offset = 0) override;
 	std::string type_to_glsl(const SPIRType &type, uint32_t id, bool member, bool allow_restrict = true);
 	std::string type_to_glsl(const SPIRType &type, uint32_t id = 0) override;
+	std::string struct_decl_attribute(const SPIRType &type) override;
 	void emit_block_hints(const SPIRBlock &block) override;
 	void emit_mesh_entry_point();
 	void emit_mesh_outputs();
@@ -1182,6 +1183,7 @@ protected:
 	uint32_t get_declared_struct_size_msl(const SPIRType &struct_type) const;
 
 	std::string to_component_argument(uint32_t id);
+	void settle_non_struct_members_msl(SPIRType &element_type);
 	void align_struct(SPIRType &ib_type, std::unordered_set<uint32_t> &aligned_structs);
 	bool struct_member_overruns_next_offset(const SPIRType &type, uint32_t index, uint32_t spirv_offset,
 	                                        uint32_t spirv_offset_next) const;

@@ -695,6 +695,8 @@ protected:
 	}
 
 	void emit_struct(SPIRType &type);
+	// Attribute text placed between "struct" and the type name, e.g. MSL's __attribute__((packed)).
+	virtual std::string struct_decl_attribute(const SPIRType &) { return ""; }
 	void emit_resources();
 	void emit_extension_workarounds(ExecutionModel model);
 	void emit_subgroup_arithmetic_workaround(const std::string &func, Op op, GroupOperation group_op);

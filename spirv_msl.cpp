@@ -5201,6 +5201,18 @@ bool CompilerMSL::struct_member_overruns_next_offset(const SPIRType &type, uint3
 {
 	return spirv_offset + get_declared_struct_member_size_msl(type, index) > spirv_offset_next;
 }
+
+void CompilerMSL::settle_non_struct_members_msl(SPIRType &element_type)
+{
+	uint32_t inner_cnt = uint32_t(element_type.member_types.size());
+	for (uint32_t inner = 0; inner < inner_cnt; inner++)
+	{
+		const auto &mt = get<SPIRType>(element_type.member_types[inner]);
+		if (mt.basetype == SPIRType::Struct && !(mt.pointer && mt.storage == StorageClassPhysicalStorageBuffer))
+			continue;
+		ensure_member_packing_rules_msl(element_type, inner);
+	}
+}
 void CompilerMSL::mark_scalar_layout_structs(const SPIRType &type)
 {
 	uint32_t mbr_cnt = uint32_t(type.member_types.size());
@@ -5278,9 +5290,37 @@ void CompilerMSL::mark_scalar_layout_structs(const SPIRType &type)
 				if (aligned_misaligned || aligned_overruns || aligned_array_too_large)
 					unset_extended_decoration(struct_type->self, SPIRVCrossDecorationPackedStructAlignment);
 			}
+
+			if (mbr_type.array.empty() && i + 1 < mbr_cnt &&
+			    struct_member_overruns_next_offset(type, i, spirv_offset, spirv_offset_next))
+			{
+				set_extended_decoration(struct_type->self, SPIRVCrossDecorationTightlyPackedStruct);
+				unset_extended_decoration(struct_type->self, SPIRVCrossDecorationPackedStructAlignment);
+				if (struct_member_overruns_next_offset(type, i, spirv_offset, spirv_offset_next))
+					unset_extended_decoration(struct_type->self, SPIRVCrossDecorationTightlyPackedStruct);
+			}
+
 			if (struct_needs_explicit_padding)
 			{
 				msl_size = get_declared_struct_size_msl(*struct_type);
+
+				// An element measuring exactly ArrayStride needs no padding -- unless it is about
+				// to shrink. That happens when the struct's own members overlap their SPIR-V
+				// offsets, because ensure_member_packing_rules_msl packs them later, after this
+				// decision has already been made. The element then really is smaller than the
+				// stride with no padding to make up the difference, and every element after the
+				// first sits at the wrong offset. Settle the packing here so the measurement
+				// below is the final one. Only the exactly-equal case is ambiguous this way: a
+				// stride already larger than the element is padded regardless of any shrinking.
+				if (array_stride == msl_size)
+				{
+					// Resolve exactly the members that need it, the same way align_struct will
+					// later: packing the whole struct instead would shrink members that were
+					// already fitting and pessimize their access.
+					auto &element_type = get<SPIRType>(struct_type->self);
+					settle_non_struct_members_msl(element_type);
+					msl_size = get_declared_struct_size_msl(element_type);
+				}
 
 				if (array_stride > msl_size)
 				{
@@ -5489,7 +5529,8 @@ void CompilerMSL::ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t in
 
 		if (elems_per_stride == 3)
 			SPIRV_CROSS_THROW("Cannot use ArrayStride of 3 elements in remapping scenarios.");
-		else if (elems_per_stride > 4 && elems_per_stride != 8)
+		else if (elems_per_stride > 4 && elems_per_stride != 8 &&
+		         !(elems_per_stride == 16 && mbr_type.width == 8))
 			SPIRV_CROSS_THROW("Cannot represent vectors with more than 4 elements in MSL.");
 
 		if (elems_per_stride == 8)
@@ -5498,6 +5539,14 @@ void CompilerMSL::ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t in
 				add_spv_func_and_recompile(SPVFuncImplPaddedStd140);
 			else
 				SPIRV_CROSS_THROW("Unexpected type in std140 wide array resolve.");
+		}
+		else if (elems_per_stride == 16)
+		{
+			// An 8-bit std140 array: stride 16 over 1-byte elements. The physical vecsize (16)
+			// is the same wrapper fiction as the 16-bit vecsize-8 case — every consumer keys on
+			// vecsize > 4 and reaches the payload through spvPaddedStd140<T>::data, so the
+			// 16-wide "vector" is never printed as a raw MSL type.
+			add_spv_func_and_recompile(SPVFuncImplPaddedStd140);
 		}
 
 		auto physical_type = mbr_type;
@@ -8790,8 +8839,18 @@ void CompilerMSL::emit_custom_functions()
 
 		case SPVFuncImplPaddedArrayElement:
 			// .data is used in access chain.
+			// The padding amount derives from the REAL sizeof(T), so a conservative
+			// (under-measured) stride decision self-corrects here — except when the element's
+			// final MSL size already equals the stride, where the plain template would declare a
+			// zero-length array (illegal in C++). The zero specialization closes that hole; a
+			// stride SMALLER than the element stays a loud negative-array-size compile error
+			// (never silent garbage).
+			statement("template <typename T, int pad>");
+			statement("struct spvPaddedArrayElementImpl { T data; char padding[pad]; };");
+			statement("template <typename T>");
+			statement("struct spvPaddedArrayElementImpl<T, 0> { T data; };");
 			statement("template <typename T, int stride>");
-			statement("struct spvPaddedArrayElement { T data; char padding[stride - sizeof(T)]; };");
+			statement("using spvPaddedArrayElement = spvPaddedArrayElementImpl<T, stride - int(sizeof(T))>;");
 			statement("");
 			break;
 
@@ -9046,15 +9105,24 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 	unordered_set<uint32_t> declared_structs;
 	unordered_set<uint32_t> aligned_structs;
 
+	// Very particular use of the soft loop lock.
+	// The scalar block layout pass below and align_struct further down may both need to create
+	// custom types on the fly, but we don't care about these types for purpose of iterating over
+	// them in ir.ids_for_type and friends.
+	auto loop_lock = ir.create_loop_soft_lock();
+
 	// First, we need to deal with scalar block layout.
 	// It is possible that a struct may have to be placed at an alignment which does not match the innate alignment of the struct itself.
 	// In that case, if such a case exists for a struct, we must force that all elements of the struct become packed_ types.
 	// This makes the struct alignment as small as physically possible.
 	// When we actually align the struct later, we can insert padding as necessary to make the packed members behave like normally aligned types.
+	// The candidates are gathered first because resolving them can create types, which
+	// for_each_typed_id forbids while it is iterating.
+	SmallVector<uint32_t> scalar_layout_structs;
 	ir.for_each_typed_id<SPIRType>([&](uint32_t type_id, const SPIRType &type) {
 		if (type.basetype == SPIRType::Struct &&
 		    has_extended_decoration(type_id, SPIRVCrossDecorationBufferBlockRepacked))
-			mark_scalar_layout_structs(type);
+			scalar_layout_structs.push_back(type_id);
 	});
 
 	bool builtin_block_type_is_required = is_mesh_shader();
@@ -9065,11 +9133,6 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 		if (is_array(type) && has_decoration(type.self, DecorationBlock) && is_builtin_type(type))
 			builtin_block_type_is_required = true;
 	});
-
-	// Very particular use of the soft loop lock.
-	// align_struct may need to create custom types on the fly, but we don't care about
-	// these types for purpose of iterating over them in ir.ids_for_type and friends.
-	auto loop_lock = ir.create_loop_soft_lock();
 
 	// Physical storage buffer pointers can have cyclical references,
 	// so emit forward declarations of them before other structs.
@@ -29479,8 +29542,34 @@ uint32_t CompilerMSL::get_declared_type_alignment_msl(TypeID type_id, const SPIR
 	}
 }
 
+std::string CompilerMSL::struct_decl_attribute(const SPIRType &type)
+{
+	SmallVector<std::string> attrs;
+	if (has_extended_decoration(type.self, SPIRVCrossDecorationTightlyPackedStruct))
+	{
+		attrs.push_back("packed");
+		if (has_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment))
+		{
+			uint32_t align = get_extended_decoration(type.self, SPIRVCrossDecorationPackedStructAlignment);
+			if (align > 1u)
+				attrs.push_back(join("aligned(", align, ")"));
+		}
+	}
+	if (has_extended_decoration(type.self, SPIRVCrossDecorationMayAliasStruct))
+		attrs.push_back("__may_alias__");
+	if (attrs.empty())
+		return "";
+	return join("__attribute__((", merge(attrs), ")) ");
+}
+
 uint32_t CompilerMSL::get_declared_struct_member_alignment_msl(const SPIRType &type, uint32_t index) const
 {
+	// Inside a __attribute__((packed)) struct every member sits at alignment 1, and is placed by
+	// explicit padding rather than by natural alignment. Reporting that here is what makes the
+	// struct's own size collapse to its tight extent: get_declared_struct_size_msl and
+	// get_declared_type_alignment_msl both derive a struct's alignment as the max over this.
+	if (has_extended_decoration(type.self, SPIRVCrossDecorationTightlyPackedStruct))
+		return 1;
 	return get_declared_type_alignment_msl(get_physical_member_type_id(type, index), nullptr,
 	                                       member_is_packed_physical_type(type, index),
 	                                       has_member_decoration(type.self, index, DecorationRowMajor));
