@@ -3750,7 +3750,10 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 
 		// Return value may be a temporary.
 		if (compiler.get_type(args[0]).basetype != SPIRType::Void)
+		{
 			notify_variable_access(args[1], current_block->self);
+			call_result_to_callee[args[1]] = args[2];
+		}
 
 		length -= 3;
 		args += 3;
@@ -4234,9 +4237,11 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 			continue;
 		}
 
-		// There is no point in doing domination analysis for opaque types.
+		// There is no point in doing domination analysis for opaque types, unless the backend can hoist call temporaries.
 		auto &type = get<SPIRType>(itr->second);
-		if (type_is_opaque_value(type))
+		bool is_hoistable_opaque_call = can_hoist_opaque_call_temporary(type) &&
+		                                handler.call_result_to_callee.count(var.first) != 0;
+		if (type_is_opaque_value(type) && !is_hoistable_opaque_call)
 			continue;
 
 		DominatorBuilder builder(cfg);
@@ -4893,6 +4898,7 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 		}
 	}
 	function_cfgs = std::move(handler.function_cfgs);
+	call_result_to_callee.clear();
 	bool single_function = function_cfgs.size() <= 1;
 
 	for (auto &f : function_cfgs)
@@ -4900,6 +4906,7 @@ void Compiler::build_function_control_flow_graphs_and_analyze()
 		auto &func = get<SPIRFunction>(f.first);
 		AnalyzeVariableScopeAccessHandler scope_handler(*this, func);
 		analyze_variable_scope(func, scope_handler);
+		call_result_to_callee.insert(begin(scope_handler.call_result_to_callee), end(scope_handler.call_result_to_callee));
 		find_function_local_luts(func, scope_handler, single_function);
 
 		// Check if we can actually use the loop variables we found in analyze_variable_scope.
@@ -4979,6 +4986,8 @@ bool Compiler::CFGBuilder::follow_function_call(const SPIRFunction &func)
 
 void Compiler::CombinedImageSamplerUsageHandler::add_dependency(uint32_t dst, uint32_t src)
 {
+	if (compiler.maybe_get<SPIRUndef>(src))
+		return;
 	dependency_hierarchy[dst].insert(src);
 	// Propagate up any comparison state if we're loading from one such variable.
 	if (comparison_ids.count(src))
@@ -5003,10 +5012,34 @@ bool Compiler::CombinedImageSamplerUsageHandler::begin_function_scope(const uint
 	return true;
 }
 
+bool Compiler::CombinedImageSamplerUsageHandler::end_function_scope(const uint32_t *args, uint32_t length)
+{
+	if (length < 3)
+		return false;
+
+	if (compiler.get_type(args[0]).basetype != SPIRType::Void)
+	{
+		uint32_t call_result = args[1];
+		auto &callee = compiler.get<SPIRFunction>(args[2]);
+		add_dependency(call_result, callee.self);
+		for (auto block_id : callee.blocks)
+		{
+			const auto &block = compiler.get<SPIRBlock>(block_id);
+			if (block.terminator == SPIRBlock::Return && block.return_value)
+				add_dependency(callee.self, block.return_value);
+		}
+		if (dref_combined_samplers.count(call_result) != 0)
+			add_hierarchy_to_comparison_ids(call_result);
+	}
+
+	return true;
+}
+
 void Compiler::CombinedImageSamplerUsageHandler::add_hierarchy_to_comparison_ids(uint32_t id)
 {
 	// Traverse the variable dependency hierarchy and tag everything in its path with comparison ids.
-	comparison_ids.insert(id);
+	if (!comparison_ids.insert(id).second)
+		return;
 
 	for (auto &dep_id : dependency_hierarchy[id])
 		add_hierarchy_to_comparison_ids(dep_id);
@@ -5039,6 +5072,42 @@ bool Compiler::CombinedImageSamplerUsageHandler::handle(Op opcode, const uint32_
 		// If we load a SampledImage and it will be used with Dref, propagate the state up.
 		if (dref_combined_samplers.count(args[1]) != 0)
 			add_hierarchy_to_comparison_ids(args[1]);
+		break;
+	}
+
+	case OpCopyObject:
+	{
+		if (length < 3)
+			return false;
+
+		add_dependency(args[1], args[2]);
+		if (dref_combined_samplers.count(args[1]) != 0)
+			add_hierarchy_to_comparison_ids(args[1]);
+		break;
+	}
+
+	case OpCompositeExtract:
+	{
+		if (length < 4)
+			return false;
+
+		const auto &type = compiler.get<SPIRType>(args[0]);
+		if (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage ||
+		    type.basetype == SPIRType::Sampler)
+		{
+			add_dependency(args[1], args[2]);
+			if (dref_combined_samplers.count(args[1]) != 0)
+				add_hierarchy_to_comparison_ids(args[1]);
+		}
+		break;
+	}
+
+	case OpImage:
+	{
+		if (length < 3)
+			return false;
+
+		add_dependency(args[1], args[2]);
 		break;
 	}
 

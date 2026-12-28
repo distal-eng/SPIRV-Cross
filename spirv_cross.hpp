@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -1025,6 +1026,7 @@ protected:
 		}
 
 		bool begin_function_scope(const uint32_t *args, uint32_t length) override;
+		bool end_function_scope(const uint32_t *args, uint32_t length) override;
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
 		const std::unordered_set<uint32_t> &dref_combined_samplers;
 
@@ -1074,6 +1076,7 @@ protected:
 		// Access chains used in multiple blocks mean hoisting all the variables used to construct the access chain as not all backends can use pointers.
 		// This is also relevant when forwarding opaque objects since we cannot lower these to temporaries.
 		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> rvalue_forward_children;
+		std::unordered_map<uint32_t, uint32_t> call_result_to_callee;
 		const SPIRBlock *current_block = nullptr;
 	};
 
@@ -1133,6 +1136,11 @@ protected:
 	void analyze_descriptor_heap_types();
 
 	void analyze_variable_scope(SPIRFunction &function, AnalyzeVariableScopeAccessHandler &handler);
+	virtual bool can_hoist_opaque_call_temporary(const SPIRType &) const
+	{
+		return false;
+	}
+	std::unordered_map<uint32_t, uint32_t> call_result_to_callee;
 	void find_function_local_luts(SPIRFunction &function, const AnalyzeVariableScopeAccessHandler &handler,
 	                              bool single_function);
 	bool may_read_undefined_variable_in_block(const SPIRBlock &block, uint32_t var);

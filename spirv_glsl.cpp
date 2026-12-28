@@ -5909,6 +5909,17 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 		// We cannot express this type. They only have meaning in other OpAccessChains, OpStore or OpLoad.
 		SPIRV_CROSS_THROW("Access chains have no default expression representation.");
 
+	case TypeUndef:
+	{
+		auto &undef = get<SPIRUndef>(id);
+		auto &type = get<SPIRType>(undef.basetype);
+		if (backend.can_declare_opaque_call_temporaries &&
+		    (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
+		     type.basetype == SPIRType::Sampler))
+			return join("(", type_to_glsl(type, id), "{})");
+		return to_name(id);
+	}
+
 	default:
 		return to_name(id);
 	}
@@ -13305,7 +13316,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			flush_variable_declaration(arg[i]);
 		}
 
-		if (!return_type.array.empty() && !backend.can_return_array)
+		if (!return_type.array.empty() && !type_can_return_array(return_type))
 		{
 			callee_has_out_variables = true;
 			emit_return_value_as_argument = true;
@@ -17037,6 +17048,38 @@ bool CompilerGLSL::type_can_zero_initialize(const SPIRType &type) const
 	return true;
 }
 
+
+bool CompilerGLSL::type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth) const
+{
+	if (depth > 16)
+		return true;
+
+	for (bool literal : type.array_size_literal)
+		if (!literal)
+			return true;
+
+	if (is_array(type) && type.parent_type != 0 &&
+	    type_contains_non_literal_array_size(get<SPIRType>(type.parent_type), depth + 1))
+		return true;
+
+	if (type.basetype == SPIRType::Struct)
+	{
+		for (uint32_t memb : type.member_types)
+			if (type_contains_non_literal_array_size(get<SPIRType>(memb), depth + 1))
+				return true;
+	}
+
+	return false;
+}
+
+bool CompilerGLSL::temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const
+{
+	if (copy_logical_temporaries.count(id) != 0 && hoisted_temporaries.count(id) == 0 &&
+	    !type_contains_non_literal_array_size(type))
+		return false;
+
+	return type_can_zero_initialize(type);
+}
 string CompilerGLSL::variable_decl(const SPIRVariable &variable)
 {
 	// Ignore the pointer type since GLSL doesn't have pointers.
@@ -18682,6 +18725,13 @@ void CompilerGLSL::flush_undeclared_variables(SPIRBlock &block)
 		flush_variable_declaration(v);
 }
 
+bool CompilerGLSL::can_hoist_opaque_call_temporary(const SPIRType &type) const
+{
+	return backend.can_declare_opaque_call_temporaries &&
+	       (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image) &&
+	       type_can_return_array(type);
+}
+
 void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &temporaries)
 {
 	// If we need to force temporaries for certain IDs due to continue blocks, do it before starting loop header.
@@ -18699,22 +18749,25 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		if (type.pointer && (!backend.native_pointers || type_is_opaque_value(get_pointee_type(type))))
 			continue;
 
-		// Anything involving opaque objects cannot be lowered to temporaries ever.
-		if (type_is_opaque_value(type))
+		// Anything involving opaque objects cannot be lowered to temporaries unless backend allows hoisting call results.
+		bool opaque_call = can_hoist_opaque_call_temporary(type) && call_result_to_callee.count(tmp.second) != 0;
+		if (type_is_opaque_value(type) && !opaque_call)
 			continue;
 
 		add_local_variable_name(tmp.second);
 		auto &flags = get_decoration_bitset(tmp.second);
 
-		// Not all targets support pointer literals, so don't bother with that case.
-		string initializer;
-		if (options.force_zero_initialized_variables && type_can_zero_initialize(type))
-			initializer = join(" = ", to_zero_initialized_expression(tmp.first));
-
-		statement(flags_to_qualifiers_glsl(type, tmp.second, flags), variable_decl(type, to_name(tmp.second)), initializer, ";");
-
 		hoisted_temporaries.insert(tmp.second);
 		forced_temporaries.insert(tmp.second);
+
+		// Not all targets support pointer literals, so don't bother with that case.
+		string initializer;
+		if (opaque_call)
+			initializer = " = {}";
+		else if (options.force_zero_initialized_variables && temporary_can_zero_initialize(tmp.second, type))
+			initializer = join(" = ", to_zero_initialized_expression(tmp.first));
+
+		emit_hoisted_temporary_side_declarations(tmp.first, tmp.second);
 
 		// The temporary might be read from before it's assigned, set up the expression now.
 		set<SPIRExpression>(tmp.second, to_name(tmp.second), tmp.first, true);
@@ -19301,7 +19354,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		if (block.return_value)
 		{
 			auto &type = expression_type(block.return_value);
-			if (!type.array.empty() && !backend.can_return_array)
+			if (!type.array.empty() && !type_can_return_array(type))
 			{
 				// If we cannot return arrays, we will have a special out argument we can write to instead.
 				// The backend is responsible for setting this up, and redirection the return values as appropriate.
@@ -19321,7 +19374,18 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			{
 				// An OpUndef return value is declared like any other undefined value, so return it
 				// rather than omitting the return statement and letting control fall through.
-				statement("return ", to_unpacked_expression(block.return_value), ";");
+				if (ir.ids[block.return_value].get_type() == TypeUndef &&
+				    backend.can_declare_opaque_call_temporaries &&
+				    (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image))
+				{
+					statement("return {};");
+				}
+				else
+				{
+					auto *combined = maybe_get<SPIRCombinedImageSampler>(block.return_value);
+					uint32_t ret_expr_id = combined ? uint32_t(combined->image) : uint32_t(block.return_value);
+					statement("return ", to_unpacked_expression(ret_expr_id), ";");
+				}
 			}
 		}
 		else if (!cfg.node_terminates_control_flow_in_sub_graph(current_function->entry_block, block.self) ||

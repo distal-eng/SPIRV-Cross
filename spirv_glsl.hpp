@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -684,7 +685,14 @@ protected:
 		bool implicit_c_integer_promotion_rules = false;
 		bool supports_spec_constant_array_size = true;
 		bool requires_phi_undef_zero_init = false;
+		bool can_declare_opaque_call_temporaries = false;
 	} backend;
+
+	bool can_hoist_opaque_call_temporary(const SPIRType &type) const override;
+	virtual bool type_can_return_array(const SPIRType &type) const
+	{
+		return type.array.empty() || backend.can_return_array;
+	}
 
 	void emit_struct(SPIRType &type);
 	void emit_resources();
@@ -726,6 +734,9 @@ protected:
 	void flush_undeclared_variables(SPIRBlock &block);
 	void emit_variable_temporary_copies(const SPIRVariable &var);
 
+	virtual void emit_hoisted_temporary_side_declarations(uint32_t, uint32_t)
+	{
+	}
 	bool should_dereference(uint32_t id);
 	bool should_dereference_caller_param(uint32_t id);
 	bool should_forward(uint32_t id) const;
@@ -875,7 +886,9 @@ protected:
 	virtual void emit_block_hints(const SPIRBlock &block);
 	virtual std::string to_initializer_expression(const SPIRVariable &var);
 	virtual std::string to_zero_initialized_expression(uint32_t type_id);
+	bool type_contains_non_literal_array_size(const SPIRType &type, uint32_t depth = 0) const;
 	bool type_can_zero_initialize(const SPIRType &type) const;
+	virtual bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const;
 
 	bool buffer_is_packing_standard(const SPIRType &type, BufferPackingStandard packing,
 	                                uint32_t *failed_index = nullptr, uint32_t start_offset = 0,
@@ -922,6 +935,9 @@ protected:
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
 	std::unordered_set<uint32_t> flushed_phi_variables;
+
+	// Temporaries produced by OpCopyLogical have every logical member explicitly stored.
+	std::unordered_set<uint32_t> copy_logical_temporaries;
 
 	std::unordered_set<uint32_t> flattened_buffer_blocks;
 	std::unordered_map<uint32_t, bool> flattened_structs;

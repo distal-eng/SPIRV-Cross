@@ -961,6 +961,7 @@ protected:
 	std::string to_function_args(const TextureFunctionArguments &args, bool *p_forward) override;
 	std::string to_initializer_expression(const SPIRVariable &var) override;
 	std::string to_zero_initialized_expression(uint32_t type_id) override;
+	bool temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const override;
 
 	std::string unpack_expression_type(std::string expr_str, const SPIRType &type, uint32_t physical_type_id,
 	                                   bool is_packed, bool row_major) override;
@@ -1078,7 +1079,7 @@ protected:
 	bool entry_point_is_vertex() const;
 	bool entry_point_returns_stage_output() const;
 	bool entry_point_requires_const_device_buffers() const;
-	std::string func_type_decl(SPIRType &type);
+	std::string func_type_decl(SPIRType &type, uint32_t id = 0);
 	std::string entry_point_args_classic(bool append_comma);
 	std::string entry_point_args_argument_buffer(bool append_comma);
 	std::string entry_point_arg_stage_in();
@@ -1325,6 +1326,12 @@ protected:
 	const MSLConstexprSampler *find_constexpr_sampler(uint32_t id) const;
 
 	std::unordered_set<uint32_t> buffers_requiring_array_length;
+	void emit_hoisted_temporary_side_declarations(uint32_t type_id, uint32_t id) override;
+	bool function_returns_sampled_image_sampler(const SPIRFunction &func) const;
+	bool function_returns_sampled_image_swizzle(const SPIRFunction &func) const;
+	bool type_can_return_array(const SPIRType &type) const override;
+	std::unordered_map<uint32_t, uint32_t> undef_opaque_ids;
+	uint32_t resolve_undef_opaque_id(uint32_t id) const;
 	SmallVector<uint32_t> buffer_aliases_discrete;
 	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
 	std::unordered_set<uint32_t> pull_model_inputs;
@@ -1341,6 +1348,8 @@ protected:
 	};
 	std::map<SetBindingPair, DynamicBuffer> buffers_requiring_dynamic_offset;
 
+	std::unordered_set<uint32_t> swizzle_pointer_temporaries;
+	std::unordered_set<std::string> swizzle_pointer_names;
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;

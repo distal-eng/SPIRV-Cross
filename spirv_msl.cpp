@@ -1731,6 +1731,7 @@ string CompilerMSL::compile()
 	backend.support_pointer_to_pointer = true;
 	backend.implicit_c_integer_promotion_rules = true;
 	backend.supports_spec_constant_array_size = false;
+	backend.can_declare_opaque_call_temporaries = msl_options.supports_msl_version(2, 0);
 
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
@@ -8664,7 +8665,27 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 			auto &type = get<SPIRType>(undef.basetype);
 			// OpUndef can be void for some reason ...
 			if (type.basetype == SPIRType::Void)
-				return;
+				continue;
+
+			// File-scope `constant` texture/sampler globals emit `llvm.global_ctors` rejected by `air-lld`;
+			// emit inline `{}` at use sites via `to_expression` / `to_sampler_expression` instead.
+			if (type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
+			    type.basetype == SPIRType::Sampler)
+			{
+				if (msl_options.swizzle_texture_samples && has_sampled_images && is_sampled_image_type(type))
+				{
+					if (type.array.size() > 1)
+						SPIRV_CROSS_THROW("Arrays of arrays of textures are not supported in MSL.");
+					if (type.array.empty())
+						statement("__attribute__((unused)) constant uint ", to_swizzle_expression(undef.self),
+						          " = 0u;");
+					else
+						statement("__attribute__((unused)) constant uint ", to_swizzle_expression(undef.self), "[",
+						          get_resource_array_size(type, undef.self), "] = {};");
+					emitted = true;
+				}
+				continue;
+			}
 
 			// Undefined global memory is not allowed in MSL.
 			// Declare constant and init to zeros. Use {}, as global constructors can break Metal.
@@ -9510,6 +9531,13 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	auto int_type = to_signed_basetype(integer_width);
 	auto uint_type = to_unsigned_basetype(integer_width);
 
+
+	if ((opcode == OpCopyObject && instruction.length >= 3) ||
+	    (opcode == OpCompositeExtract && instruction.length >= 4))
+	{
+		if (uint32_t u = resolve_undef_opaque_id(ops[2]))
+			undef_opaque_ids[ops[1]] = u;
+	}
 	switch (opcode)
 	{
 	case OpLoad:
@@ -12226,7 +12254,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	}
 	else
 	{
-		decl += func_type_decl(type);
+		decl += func_type_decl(type, func.self);
 	}
 
 	decl += " ";
@@ -12237,7 +12265,7 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 	{
 		// Fake arrays returns by writing to an out array instead.
 		decl += "thread ";
-		decl += type_to_glsl(type);
+		decl += type_to_glsl(type, func.self);
 		decl += " (&spvReturnValue)";
 		decl += type_to_array_glsl(type, 0);
 		if (!func.arguments.empty())
@@ -12355,6 +12383,27 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			decl += ", ";
 	}
 
+	// A function that RETURNS a bounded pointer hands its bound back
+	// through one `thread uint&` out-parameter.  MSL has one return value and the bound is a second
+	// one, so this is the only shape available; `append_function_call_return_bound` declares the
+	// caller's local and appends it at every call site, and the OpReturnValue hook writes it.
+	bool has_emitted_args = !func.arguments.empty() || (is_array(type) && !type_can_return_array(type));
+
+	if (function_returns_sampled_image_sampler(func))
+	{
+		if (has_emitted_args)
+			decl += ", ";
+		decl += join("thread ", sampler_type(type, func.self, false), "& spvReturnSampler");
+		has_emitted_args = true;
+	}
+
+	if (function_returns_sampled_image_swizzle(func))
+	{
+		if (has_emitted_args)
+			decl += ", ";
+		decl += "thread constant uint*& spvReturnSwzl";
+		has_emitted_args = true;
+	}
 	decl += ")";
 	statement(decl);
 }
@@ -13490,6 +13539,9 @@ string CompilerMSL::to_sampler_expression(uint32_t id)
 
 	uint32_t expr_id = combined ? uint32_t(combined->image) : id;
 
+	if (resolve_undef_opaque_id(expr_id) != 0)
+		return join("(", sampler_type(expression_type(expr_id), expr_id, false), "{})");
+
 	// Constexpr samplers are declared as local variables,
 	// so exclude any qualifier names on the image expression.
 	if (auto *var = maybe_get_backing_variable(expr_id))
@@ -13510,8 +13562,17 @@ string CompilerMSL::to_sampler_expression(uint32_t id)
 string CompilerMSL::to_swizzle_expression(uint32_t id)
 {
 	auto *combined = maybe_get<SPIRCombinedImageSampler>(id);
+	uint32_t expr_id = combined ? uint32_t(combined->image) : id;
 
-	auto expr = to_expression(combined ? combined->image : VariableID(id));
+	if (uint32_t u = resolve_undef_opaque_id(expr_id))
+	{
+		string base = Compiler::to_name(u) + swizzle_name_suffix;
+		if (!get<SPIRType>(get<SPIRUndef>(u).basetype).array.empty() && expression_type(expr_id).array.empty())
+			return base + "[0]";
+		return base;
+	}
+
+	auto expr = to_expression(expr_id);
 	auto index = expr.find_first_of('[');
 
 	// If an image is part of an argument buffer translate this to a legal identifier.
@@ -13520,7 +13581,11 @@ string CompilerMSL::to_swizzle_expression(uint32_t id)
 		expr[period] = '_';
 
 	if (index == string::npos)
+	{
+		if (swizzle_pointer_temporaries.count(expr_id) != 0 || swizzle_pointer_names.count(expr) != 0)
+			return join("(*", expr, swizzle_name_suffix, ")");
 		return expr + swizzle_name_suffix;
+	}
 	else
 	{
 		auto image_expr = expr.substr(0, index);
@@ -13580,6 +13645,82 @@ string CompilerMSL::to_buffer_size_expression(uint32_t id)
 	}
 }
 
+
+bool CompilerMSL::function_returns_sampled_image_sampler(const SPIRFunction &func) const
+{
+	if (func.self == ir.default_entry_point)
+		return false;
+	const auto &type = get<SPIRType>(func.return_type);
+	if (type.pointer || type.basetype != SPIRType::SampledImage || type.image.dim == DimBuffer)
+		return false;
+	if (type.array.size() > 1)
+		SPIRV_CROSS_THROW("Functions returning multi-dimensional arrays of sampled images are not supported in MSL.");
+	if (!msl_options.supports_msl_version(2, 0))
+		SPIRV_CROSS_THROW("Functions returning sampled images require MSL 2.0 or greater.");
+	return true;
+}
+
+bool CompilerMSL::function_returns_sampled_image_swizzle(const SPIRFunction &func) const
+{
+	if (func.self == ir.default_entry_point)
+		return false;
+	if (!msl_options.swizzle_texture_samples || !has_sampled_images)
+		return false;
+	const auto &type = get<SPIRType>(func.return_type);
+	bool sampled_img = (type.basetype == SPIRType::Image || type.basetype == SPIRType::SampledImage) &&
+	                   type.image.sampled == 1 && type.image.dim != DimBuffer;
+	if (type.pointer || !sampled_img)
+		return false;
+	if (type.array.size() > 1)
+		SPIRV_CROSS_THROW("Functions returning multi-dimensional arrays of sampled images are not supported in MSL.");
+	return true;
+}
+
+bool CompilerMSL::type_can_return_array(const SPIRType &type) const
+{
+	if (type.array.empty() || !msl_options.force_native_arrays)
+		return true;
+	return type.basetype == SPIRType::SampledImage || type.basetype == SPIRType::Image ||
+	       type.basetype == SPIRType::Sampler;
+}
+
+uint32_t CompilerMSL::resolve_undef_opaque_id(uint32_t id) const
+{
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(id))
+		id = combined->image;
+	if (auto *u = maybe_get<SPIRUndef>(id))
+	{
+		const auto &t = get<SPIRType>(u->basetype);
+		if (t.basetype == SPIRType::SampledImage || t.basetype == SPIRType::Image ||
+		    t.basetype == SPIRType::Sampler)
+			return u->self;
+	}
+	auto itr = undef_opaque_ids.find(id);
+	return itr != end(undef_opaque_ids) ? itr->second : 0u;
+}
+
+void CompilerMSL::emit_hoisted_temporary_side_declarations(uint32_t, uint32_t id)
+{
+	auto itr = call_result_to_callee.find(id);
+	if (itr == end(call_result_to_callee))
+		return;
+	const auto &callee = get<SPIRFunction>(itr->second);
+	const auto &ret_type = get<SPIRType>(callee.return_type);
+
+	if (function_returns_sampled_image_sampler(callee))
+	{
+		statement(sampler_type(ret_type, callee.self, false), " ", to_name(id), sampler_name_suffix, " = {};");
+	}
+	if (function_returns_sampled_image_swizzle(callee))
+	{
+		statement("constant uint* ", to_name(id), swizzle_name_suffix, " = {};");
+		if (ret_type.array.empty())
+		{
+			swizzle_pointer_temporaries.insert(id);
+			swizzle_pointer_names.insert(to_name(id));
+		}
+	}
+}
 // Checks whether the type is a Block all of whose members have DecorationPatch.
 bool CompilerMSL::is_patch_block(const SPIRType &type)
 {
@@ -14426,10 +14567,10 @@ bool CompilerMSL::entry_point_requires_const_device_buffers() const
 
 // Returns the type declaration for a function, including the
 // entry type if the current function is the entry point function
-string CompilerMSL::func_type_decl(SPIRType &type)
+string CompilerMSL::func_type_decl(SPIRType &type, uint32_t id)
 {
 	// The regular function return type. If not processing the entry point function, that's all we need
-	string return_type = type_to_glsl(type) + type_to_array_glsl(type, 0);
+	string return_type = type_to_glsl(type, id) + type_to_array_glsl(type, id);
 	if (!processing_entry_point)
 		return return_type;
 
@@ -17352,6 +17493,11 @@ string CompilerMSL::type_to_array_glsl(const SPIRType &type, uint32_t variable_i
 	case SPIRType::RayQuery:
 		return CompilerGLSL::type_to_array_glsl(type, variable_id);
 
+	case SPIRType::SampledImage:
+	case SPIRType::Image:
+	case SPIRType::Sampler:
+		return "";
+
 	default:
 		if (type_is_array_of_pointers(type) || using_builtin_array())
 		{
@@ -19095,6 +19241,9 @@ bool CompilerMSL::SampledImageScanner::handle(Op opcode, const uint32_t *args, u
 	case OpLoad:
 	case OpImage:
 	case OpSampledImage:
+	case OpFunctionCall:
+	case OpCopyObject:
+	case OpCompositeExtract:
 	{
 		if (length < 3)
 			return false;
@@ -20016,6 +20165,16 @@ string CompilerMSL::to_initializer_expression(const SPIRVariable &var)
 string CompilerMSL::to_zero_initialized_expression(uint32_t)
 {
 	return "{}";
+}
+
+
+bool CompilerMSL::temporary_can_zero_initialize(uint32_t id, const SPIRType &type) const
+{
+	if (copy_logical_temporaries.count(id) != 0 && hoisted_temporaries.count(id) == 0 &&
+	    !type_contains_non_literal_array_size(type))
+		return false;
+
+	return type_can_zero_initialize(type);
 }
 
 bool CompilerMSL::descriptor_set_is_argument_buffer(uint32_t desc_set) const
