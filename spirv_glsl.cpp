@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by distal-eng (AI-generated), 2026. Licensed under Apache-2.0; see NOTICE.
 
 /*
  * At your option, you may choose to accept this material under either:
@@ -13739,6 +13740,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 		auto *chain = maybe_get<SPIRAccessChain>(rhs);
 		auto *imgsamp = maybe_get<SPIRCombinedImageSampler>(rhs);
+		auto *chain_expr = pointer ? maybe_get<SPIRExpression>(rhs) : nullptr;
 		if (chain)
 		{
 			// Cannot lower to a SPIRExpression, just copy the object.
@@ -13754,6 +13756,43 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			auto &e = set<SPIRCombinedImageSampler>(id, *imgsamp);
 			e.self = id;
 		}
+		else if (chain_expr && chain_expr->access_chain && !chain_expr->buffer_pointer)
+		{
+			// Preserve SPIRExpression access-chain metadata so downstream stores, atomics, and nested chains treat it as an access chain.
+			auto &e = set<SPIRExpression>(id, *chain_expr);
+			e.self = id;
+			e.expression_type = result_type;
+
+			if (has_extended_decoration(rhs, SPIRVCrossDecorationPhysicalTypePacked))
+				set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
+			if (has_extended_decoration(rhs, SPIRVCrossDecorationPhysicalTypeID))
+				set_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID,
+				                        get_extended_decoration(rhs, SPIRVCrossDecorationPhysicalTypeID));
+			if (has_extended_decoration(rhs, SPIRVCrossDecorationInterfaceMemberIndex))
+				set_extended_decoration(id, SPIRVCrossDecorationInterfaceMemberIndex,
+				                        get_extended_decoration(rhs, SPIRVCrossDecorationInterfaceMemberIndex));
+			if (has_extended_decoration(rhs, SPIRVCrossDecorationInterpolantComponentExpr))
+				set_extended_decoration(id, SPIRVCrossDecorationInterpolantComponentExpr,
+				                        get_extended_decoration(rhs, SPIRVCrossDecorationInterpolantComponentExpr));
+			if (has_extended_decoration(rhs, SPIRVCrossDecorationTessIOOriginalInputTypeID))
+				set_extended_decoration(id, SPIRVCrossDecorationTessIOOriginalInputTypeID,
+				                        get_extended_decoration(rhs, SPIRVCrossDecorationTessIOOriginalInputTypeID));
+			if (has_decoration(rhs, DecorationInvariant))
+				set_decoration(id, DecorationInvariant);
+			if (has_decoration(rhs, DecorationBuiltIn))
+				set_decoration(id, DecorationBuiltIn, get_decoration(rhs, DecorationBuiltIn));
+			if (backend.requires_relaxed_precision_analysis && has_decoration(rhs, DecorationRelaxedPrecision))
+				set_decoration(id, DecorationRelaxedPrecision);
+			if (flattened_structs.count(rhs))
+				flattened_structs[id] = flattened_structs[rhs];
+
+			forwarded_temporaries.insert(id);
+			suppressed_usage_tracking.insert(id);
+			inherit_expression_dependencies(id, rhs);
+			add_implied_read_expression(e, rhs);
+			if (e.expression_dependencies.empty())
+				forwarded_temporaries.erase(id);
+		}
 		else if (expression_is_lvalue(rhs) && !pointer)
 		{
 			// Need a copy.
@@ -13765,7 +13804,8 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			// RHS expression is immutable, so just forward it.
 			// Copying these things really make no sense, but
 			// seems to be allowed anyways.
-			auto &e = emit_op(result_type, id, to_expression(rhs), true, true);
+			auto rhs_expr_str = (pointer && forced_temporaries.count(id)) ? to_pointer_expression(rhs) : to_expression(rhs);
+			auto &e = emit_op(result_type, id, rhs_expr_str, true, true);
 			if (pointer)
 			{
 				auto *var = maybe_get_backing_variable(rhs);
@@ -19279,9 +19319,9 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			}
 			else
 			{
-				// OpReturnValue can return Undef, so don't emit anything for this case.
-				if (ir.ids[block.return_value].get_type() != TypeUndef)
-					statement("return ", to_unpacked_expression(block.return_value), ";");
+				// An OpUndef return value is declared like any other undefined value, so return it
+				// rather than omitting the return statement and letting control fall through.
+				statement("return ", to_unpacked_expression(block.return_value), ";");
 			}
 		}
 		else if (!cfg.node_terminates_control_flow_in_sub_graph(current_function->entry_block, block.self) ||

@@ -3668,27 +3668,54 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 
 	case OpCopyObject:
 	{
-		// OpCopyObject copies the underlying non-pointer type,
-		// so any temp variable should be declared using the underlying type.
-		// If the type is a pointer, get its base type and overwrite the result type mapping.
-		auto &type = compiler.get<SPIRType>(result_type);
-		if (type.pointer)
-			result_id_to_type[result_id] = type.parent_type;
-
 		if (length < 3)
 			return false;
 
-		auto *var = compiler.maybe_get_backing_variable(args[2]);
-		if (var)
-			accessed_variables_to_block[var->self].insert(current_block->self);
+		auto &type = compiler.get<SPIRType>(result_type);
+		if (type.pointer)
+		{
+			// Preserve the pointer type so any hoisted temporary does not degrade into a value type.
+			result_id_to_type[result_id] = result_type;
 
-		// Might be an access chain which we have to keep track of.
-		notify_variable_access(args[1], current_block->self);
-		if (access_chain_expressions.count(args[2]))
-			access_chain_expressions.insert(args[1]);
+			const auto *var = compiler.maybe_get_backing_variable(args[2]);
+			if (var)
+			{
+				accessed_variables_to_block[var->self].insert(current_block->self);
+				if (var->storage == StorageClassFunction)
+					notify_variable_access(var->self, current_block->self);
+			}
 
-		// Might try to copy a Phi variable here.
-		notify_variable_access(args[2], current_block->self);
+			if (access_chain_expressions.count(args[2]))
+			{
+				access_chain_expressions.insert(args[1]);
+				if (args[1] != args[2])
+					rvalue_forward_children[args[1]].insert(args[2]);
+
+				auto &e = compiler.set<SPIRExpression>(args[1], "", args[0], true);
+				e.loaded_from = var ? VariableID(var->self) : VariableID(0);
+				compiler.ir.ids[args[1]].set_allow_type_rewrite();
+			}
+			else if (id_is_potential_temporary(args[2]))
+			{
+				notify_variable_access(args[2], current_block->self);
+			}
+
+			notify_variable_access(args[1], current_block->self);
+		}
+		else
+		{
+			auto *var = compiler.maybe_get_backing_variable(args[2]);
+			if (var)
+				accessed_variables_to_block[var->self].insert(current_block->self);
+
+			// Might be an access chain which we have to keep track of.
+			notify_variable_access(args[1], current_block->self);
+			if (access_chain_expressions.count(args[2]))
+				access_chain_expressions.insert(args[1]);
+
+			// Might try to copy a Phi variable here.
+			notify_variable_access(args[2], current_block->self);
+		}
 		break;
 	}
 
@@ -4284,7 +4311,7 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 					block_temporaries.emplace_back(handler.result_id_to_type[var.first], var.first);
 				}
 			}
-			else if (blocks.size() > 1)
+			else if (blocks.size() > 1 && !handler.access_chain_expressions.count(var.first))
 			{
 				// Keep track of the temporary as we might have to declare this temporary.
 				// This can happen if the loop header dominates a temporary, but we have a complex fallback loop.
