@@ -966,6 +966,8 @@ protected:
 		Kind kind = Member;
 		uint32_t index = 0;
 		uint32_t type_id = 0;
+		StageIOLeafStep() = default;
+		StageIOLeafStep(Kind k, uint32_t idx, uint32_t tid) : kind(k), index(idx), type_id(tid) {}
 	};
 	// Allow Metal to use the array<T> template to make arrays a value type
 	std::string type_to_array_glsl(const SPIRType &type, uint32_t variable_id) override;
@@ -1440,7 +1442,10 @@ protected:
 	VariableID mesh_out_per_vertex = 0;
 	VariableID mesh_out_per_primitive = 0;
 	std::unordered_map<uint32_t, SmallVector<StageIOLeafStep>> stage_io_leaf_paths;
+	SmallVector<StageIOLeafStep> active_stage_io_leaf_steps;
 	uint32_t next_stage_io_leaf_uid = 1;
+	uint32_t record_stage_io_leaf_path(SPIRType &ib_type, uint32_t ib_mbr_idx,
+	                                   const SmallVector<StageIOLeafStep> &steps);
 	std::unordered_map<uint32_t, std::unordered_set<std::string>> synthesized_struct_member_names;
 	std::unordered_set<std::string> hoisted_argbuf_ptr_names;
 	VariableID stage_out_masked_builtin_type_id = 0;

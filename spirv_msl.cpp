@@ -1803,6 +1803,7 @@ string CompilerMSL::compile()
 	replace_illegal_entry_point_names();
 	ir.fixup_reserved_names();
 	stage_io_leaf_paths.clear();
+	active_stage_io_leaf_steps.clear();
 	next_stage_io_leaf_uid = 1;
 	synthesized_struct_member_names.clear();
 	hoisted_argbuf_ptr_names.clear();
@@ -3058,12 +3059,23 @@ bool CompilerMSL::add_component_variable_to_interface_block(StorageClass storage
 		return false;
 }
 
+
+uint32_t CompilerMSL::record_stage_io_leaf_path(SPIRType &ib_type, uint32_t ib_mbr_idx,
+                                                const SmallVector<StageIOLeafStep> &steps)
+{
+	uint32_t uid = next_stage_io_leaf_uid++;
+	stage_io_leaf_paths[uid] = steps;
+	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceLeafUID, uid);
+	return uid;
+}
 void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, const string &ib_var_ref,
                                                         SPIRType &ib_type, SPIRVariable &var, InterfaceBlockMeta &meta)
 {
 	bool is_builtin = is_builtin_variable(var);
 	BuiltIn builtin = BuiltIn(get_decoration(var.self, DecorationBuiltIn));
-	bool is_flat = has_decoration(var.self, DecorationFlat);
+	bool is_per_prim_in = storage == StorageClassInput && get_execution_model() == ExecutionModelFragment &&
+	                      has_decoration(var.self, DecorationPerPrimitiveEXT);
+	bool is_flat = has_decoration(var.self, DecorationFlat) || is_per_prim_in;
 	bool is_noperspective = has_decoration(var.self, DecorationNoPerspective);
 	bool is_centroid = has_decoration(var.self, DecorationCentroid);
 	bool is_sample = has_decoration(var.self, DecorationSample);
@@ -3478,6 +3490,9 @@ void CompilerMSL::add_composite_member_variable_to_interface_block(StorageClass 
 
 	BuiltIn builtin = BuiltInMax;
 	bool is_builtin = is_member_builtin(var_type, mbr_idx, &builtin);
+	bool is_per_prim_in = storage == StorageClassInput && get_execution_model() == ExecutionModelFragment &&
+	                      (has_decoration(var.self, DecorationPerPrimitiveEXT) ||
+	                       has_member_decoration(var_type.self, mbr_idx, DecorationPerPrimitiveEXT));
 	bool is_flat = interpolation_qual.get(DecorationFlat) ||
 	               has_member_decoration(var_type.self, mbr_idx, DecorationFlat) ||
 	               has_decoration(var.self, DecorationFlat);
@@ -3909,6 +3924,8 @@ void CompilerMSL::add_plain_member_variable_to_interface_block(StorageClass stor
 
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceOrigID, var.self);
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceMemberIndex, var_mbr_idx);
+	if (!active_stage_io_leaf_steps.empty())
+		record_stage_io_leaf_path(ib_type, ib_mbr_idx, active_stage_io_leaf_steps);
 }
 
 // In Metal, the tessellation levels are stored as tightly packed half-precision floating point values.
@@ -4173,6 +4190,7 @@ void CompilerMSL::add_variable_to_interface_block(StorageClass storage, const st
 	// but this happens in the setup stage, before we hit compilation loops.
 	// The name cache is cleared before we actually emit code, so this is safe.
 	add_resource_name(var.self);
+	active_stage_io_leaf_steps.clear();
 
 	if (var_type.basetype == SPIRType::Struct)
 	{
@@ -4579,7 +4597,10 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
 
 							// For variables sharing location, decorations and base type must match.
 							location_meta.base_type_id = type.self;
-							location_meta.flat = has_decoration(var.self, DecorationFlat);
+							bool is_per_prim_in = storage == StorageClassInput &&
+							                      get_execution_model() == ExecutionModelFragment &&
+							                      has_decoration(var.self, DecorationPerPrimitiveEXT);
+							location_meta.flat = has_decoration(var.self, DecorationFlat) || is_per_prim_in;
 							location_meta.noperspective = has_decoration(var.self, DecorationNoPerspective);
 							location_meta.centroid = has_decoration(var.self, DecorationCentroid);
 							location_meta.sample = has_decoration(var.self, DecorationSample);
@@ -10200,10 +10221,20 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 	if (workgroup_size_id == 0 && is_mesh_shader())
 	{
 		auto &execution = get_entry_point();
-		statement("constant uint3 ", builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup),
-		          " [[maybe_unused]] = ", "uint3(", execution.workgroup_size.x, ", ", execution.workgroup_size.y, ", ",
-		          execution.workgroup_size.z, ");");
-		statement("");
+		if (execution.flags.get(ExecutionModeLocalSizeId))
+		{
+			// LocalSizeId stores its dimension IDs in id_x/id_y/id_z (whether literal SPIRConstants,
+			// specialization constants, or OpSpecConstantOps) and leaves literal workgroup_size.x/y/z
+			// at 0. Always defer emission past spec constant declarations and resolve via dim_expr().
+			wg_size_deferred = true;
+		}
+		else
+		{
+			statement("constant uint3 ", builtin_to_glsl(BuiltInWorkgroupSize, StorageClassWorkgroup),
+			          " [[maybe_unused]] = ", "uint3(", execution.workgroup_size.x, ", ", execution.workgroup_size.y, ", ",
+			          execution.workgroup_size.z, ");");
+			statement("");
+		}
 	}
 
 	bool emitted = false;
@@ -10773,9 +10804,9 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 				if (!t.array_size_literal[i] && t.array[i])
 					directly_used_spec_consts.insert(t.array[i]);
 		});
-		if (workgroup_size_id)
+		if (workgroup_size_id && !wg_size_deferred)
 			expand_emitted_spec_node(workgroup_size_id, false, false, false);
-		if (false)
+		if (wg_size_deferred)
 		{
 			const auto &ex = get_entry_point();
 			for (uint32_t wid : { ex.workgroup_size.id_x, ex.workgroup_size.id_y, ex.workgroup_size.id_z })
@@ -36011,7 +36042,38 @@ void CompilerMSL::emit_mesh_outputs()
 
 				BuiltIn builtin = BuiltInMax;
 				std::string access;
-				if (orig_type.basetype == SPIRType::Struct)
+				if (has_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceLeafUID))
+				{
+					uint32_t leaf_uid =
+					    get_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceLeafUID);
+					const auto &steps = stage_io_leaf_paths.at(leaf_uid);
+					auto &orig_elem_t = get_variable_element_type(orig);
+					uint32_t cur_tid = orig_elem_t.self;
+					for (const auto &st : steps)
+					{
+						if (st.kind == StageIOLeafStep::Member)
+						{
+							auto &st_type = get<SPIRType>(cur_tid);
+							BuiltIn mbi = BuiltInMax;
+							if (has_member_decoration(st_type.self, st.index, DecorationBuiltIn))
+								mbi = BuiltIn(get_member_decoration(st_type.self, st.index, DecorationBuiltIn));
+							if (mbi != BuiltInMax)
+							{
+								builtin = mbi;
+								access += "." + builtin_to_glsl(mbi, StorageClassOutput);
+							}
+							else
+								access += "." + to_member_name(st_type, st.index);
+							cur_tid = st.type_id;
+						}
+						else if (st.kind == StageIOLeafStep::ArrayElem || st.kind == StageIOLeafStep::MatrixCol)
+						{
+							access += join("[", st.index, "]");
+							cur_tid = st.type_id;
+						}
+					}
+				}
+				else if (orig_type.basetype == SPIRType::Struct)
 				{
 					if (has_member_decoration(orig_type.self, orig_id, DecorationBuiltIn))
 						builtin = BuiltIn(get_member_decoration(orig_type.self, orig_id, DecorationBuiltIn));

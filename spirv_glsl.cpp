@@ -22363,8 +22363,8 @@ uint32_t CompilerGLSL::get_accumulated_member_location(const SPIRVariable &var, 
 		auto &mbr_type = get<SPIRType>(type.member_types[i]);
 
 		// Start counting from any place we have a new location decoration.
-		if (has_member_decoration(type.self, mbr_idx, DecorationLocation))
-			location = get_member_decoration(type.self, mbr_idx, DecorationLocation);
+		if (has_member_decoration(type.self, i, DecorationLocation))
+			location = get_member_decoration(type.self, i, DecorationLocation);
 
 		uint32_t location_count = type_to_location_count(mbr_type);
 		location += location_count;
