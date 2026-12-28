@@ -1444,8 +1444,20 @@ protected:
 	std::unordered_map<uint32_t, SmallVector<StageIOLeafStep>> stage_io_leaf_paths;
 	SmallVector<StageIOLeafStep> active_stage_io_leaf_steps;
 	uint32_t next_stage_io_leaf_uid = 1;
+	uint32_t cached_uint_vec_type_ids[4] = {};
 	uint32_t record_stage_io_leaf_path(SPIRType &ib_type, uint32_t ib_mbr_idx,
 	                                   const SmallVector<StageIOLeafStep> &steps);
+	bool is_i64_stage_io_leaf(const SPIRType &type, StorageClass storage) const;
+	uint32_t get_or_create_uint_vec_type_id(uint32_t vecsize);
+	std::string format_i64_pack_slot(const SPIRType &orig_t, const std::string &val_expr, uint32_t half_idx) const;
+	std::string format_i64_unpack_expr(const SPIRType &orig_t, const std::string &lo_expr, uint32_t lo_vecsize,
+	                                   const std::string &hi_expr, uint32_t hi_vecsize);
+	void add_i64_split_leaf_to_interface_block(StorageClass storage, const std::string &ib_var_ref, SPIRType &ib_type,
+	                                           SPIRVariable &var, uint32_t orig_leaf_type_id,
+	                                           const std::string &base_mbr_name, const std::string &local_var_suffix,
+	                                           bool use_var_name_prefix, uint32_t locn, uint32_t comp, bool has_locn,
+	                                           bool is_per_vertex, bool emit_local_fixups, uint32_t var_mbr_idx,
+	                                           bool has_var_mbr_idx);
 	std::unordered_map<uint32_t, std::unordered_set<std::string>> synthesized_struct_member_names;
 	std::unordered_set<std::string> hoisted_argbuf_ptr_names;
 	VariableID stage_out_masked_builtin_type_id = 0;

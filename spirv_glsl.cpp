@@ -22464,7 +22464,8 @@ uint32_t CompilerGLSL::type_to_location_count(const SPIRType &type) const
 	}
 	else
 	{
-		count = type.columns > 1 ? type.columns : 1;
+		uint32_t per_col = (type.width == 64 && type.vecsize >= 3) ? 2u : 1u;
+		count = (type.columns > 1 ? type.columns : 1u) * per_col;
 	}
 
 	uint32_t dim_count = uint32_t(type.array.size());

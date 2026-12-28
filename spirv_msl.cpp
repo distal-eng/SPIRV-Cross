@@ -1856,6 +1856,8 @@ string CompilerMSL::compile()
 	capture_output_to_buffer = msl_options.capture_output_to_buffer;
 	is_rasterization_disabled = msl_options.disable_rasterization || capture_output_to_buffer;
 	deferred_wg_size_const_id = 0;
+	for (auto &id : cached_uint_vec_type_ids)
+		id = 0;
 
 	if (is_mesh_shader() && !get_entry_point().flags.get(ExecutionModeOutputPoints))
 		msl_options.enable_point_size_builtin = false;
@@ -3067,6 +3069,85 @@ uint32_t CompilerMSL::record_stage_io_leaf_path(SPIRType &ib_type, uint32_t ib_m
 	stage_io_leaf_paths[uid] = steps;
 	set_extended_member_decoration(ib_type.self, ib_mbr_idx, SPIRVCrossDecorationInterfaceLeafUID, uid);
 	return uid;
+}
+
+bool CompilerMSL::is_i64_stage_io_leaf(const SPIRType &type, StorageClass storage) const
+{
+	if (type.basetype != SPIRType::Int64 && type.basetype != SPIRType::UInt64)
+		return false;
+	if (type.width != 64 || !type.array.empty() || type.columns != 1 || type.pointer)
+		return false;
+	if (!variable_storage_requires_stage_io(storage))
+		return false;
+	auto model = get_execution_model();
+	if (storage == StorageClassOutput)
+		return model == ExecutionModelMeshEXT || model == ExecutionModelVertex ||
+		       model == ExecutionModelTessellationEvaluation;
+	if (storage == StorageClassInput)
+		return model == ExecutionModelFragment;
+	return false;
+}
+
+uint32_t CompilerMSL::get_or_create_uint_vec_type_id(uint32_t vecsize)
+{
+	if (vecsize < 1 || vecsize > 4)
+		SPIRV_CROSS_THROW("MSL: invalid 32-bit unsigned vector width for 64-bit stage I/O split.");
+	uint32_t &slot = cached_uint_vec_type_ids[vecsize - 1];
+	if (slot != 0)
+		return slot;
+	uint32_t id = ir.increase_bound_by(1);
+	auto &t = set<SPIRType>(id, vecsize == 1 ? OpTypeInt : OpTypeVector);
+	t.basetype = SPIRType::UInt;
+	t.width = 32;
+	t.vecsize = vecsize;
+	t.columns = 1;
+	slot = id;
+	return id;
+}
+
+string CompilerMSL::format_i64_pack_slot(const SPIRType &orig_t, const string &val_expr, uint32_t half_idx) const
+{
+	if (orig_t.vecsize == 1)
+		return join("as_type<uint2>(", val_expr, ")");
+	if (orig_t.vecsize == 2)
+		return join("as_type<uint4>(", val_expr, ")");
+	if (half_idx == 0)
+		return join("as_type<uint4>((", val_expr, ").xy)");
+	if (orig_t.vecsize == 3)
+		return join("as_type<uint2>((", val_expr, ").z)");
+	return join("as_type<uint4>((", val_expr, ").zw)");
+}
+
+string CompilerMSL::format_i64_unpack_expr(const SPIRType &orig_t, const string &lo_expr, uint32_t lo_vecsize,
+                                           const string &hi_expr, uint32_t hi_vecsize)
+{
+	const char *s_name = (orig_t.basetype == SPIRType::Int64) ? "long" : "ulong";
+	const char *v2_name = (orig_t.basetype == SPIRType::Int64) ? "long2" : "ulong2";
+	auto to_u2 = [](const string &expr, uint32_t vs) -> string {
+		if (vs == 2)
+			return expr;
+		if (vs > 2)
+			return join("(", expr, ").xy");
+		return join("uint2(", expr, ", 0u)");
+	};
+	auto to_u4 = [](const string &expr, uint32_t vs) -> string {
+		if (vs == 4)
+			return expr;
+		if (vs == 3)
+			return join("uint4(", expr, ", 0u)");
+		if (vs == 2)
+			return join("uint4(", expr, ", 0u, 0u)");
+		return join("uint4(", expr, ", 0u, 0u, 0u)");
+	};
+	if (orig_t.vecsize == 1)
+		return join("as_type<", s_name, ">(", to_u2(lo_expr, lo_vecsize), ")");
+	if (orig_t.vecsize == 2)
+		return join("as_type<", v2_name, ">(", to_u4(lo_expr, lo_vecsize), ")");
+	if (orig_t.vecsize == 3)
+		return join(type_to_glsl(orig_t), "(as_type<", v2_name, ">(", to_u4(lo_expr, lo_vecsize), "), as_type<",
+		            s_name, ">(", to_u2(hi_expr, hi_vecsize), "))");
+	return join(type_to_glsl(orig_t), "(as_type<", v2_name, ">(", to_u4(lo_expr, lo_vecsize), "), as_type<",
+	            v2_name, ">(", to_u4(hi_expr, hi_vecsize), "))");
 }
 void CompilerMSL::add_plain_variable_to_interface_block(StorageClass storage, const string &ib_var_ref,
                                                         SPIRType &ib_type, SPIRVariable &var, InterfaceBlockMeta &meta)
@@ -36042,6 +36123,8 @@ void CompilerMSL::emit_mesh_outputs()
 
 				BuiltIn builtin = BuiltInMax;
 				std::string access;
+				uint32_t i64_orig_tid = 0;
+				uint32_t i64_half_idx = 0;
 				if (has_extended_member_decoration(type_prim.self, index, SPIRVCrossDecorationInterfaceLeafUID))
 				{
 					uint32_t leaf_uid =
@@ -36070,6 +36153,11 @@ void CompilerMSL::emit_mesh_outputs()
 						{
 							access += join("[", st.index, "]");
 							cur_tid = st.type_id;
+						}
+						else if (st.kind == StageIOLeafStep::Split64Half)
+						{
+							i64_orig_tid = st.type_id;
+							i64_half_idx = st.index;
 						}
 					}
 				}
@@ -36109,7 +36197,10 @@ void CompilerMSL::emit_mesh_outputs()
 					// source composite (mirror of the per-vertex branch above).
 					access = join("[", orig_id, "]");
 				}
-				statement("spvP.", to_member_name(type_prim, index), " = ", to_name(orig_var), "[spvPI]", access, ";");
+				std::string prim_rhs = join(to_name(orig_var), "[spvPI]", access);
+				if (i64_orig_tid != 0)
+					prim_rhs = format_i64_pack_slot(get<SPIRType>(i64_orig_tid), prim_rhs, i64_half_idx);
+				statement("spvP.", to_member_name(type_prim, index), " = ", prim_rhs, ";");
 			}
 			statement("spvMesh.set_primitive(spvPI, spvP);");
 		}
