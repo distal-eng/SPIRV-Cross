@@ -5124,6 +5124,73 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		break;
 	}
 
+	case OpRayQueryInitializeKHR:
+	case OpRayQueryTerminateKHR:
+	case OpRayQueryGenerateIntersectionKHR:
+	case OpRayQueryConfirmIntersectionKHR:
+	{
+		if (length < 1)
+			return false;
+		uint32_t rq_ptr = args[0];
+		auto *var = compiler.maybe_get_backing_variable(rq_ptr);
+		if (var)
+		{
+			accessed_variables_to_block[var->self].insert(current_block->self);
+			auto &var_type = compiler.get<SPIRType>(var->basetype);
+			if (op == OpRayQueryInitializeKHR && var->self == rq_ptr && var_type.array.empty())
+				complete_write_variables_to_block[var->self].insert(current_block->self);
+			else
+				partial_write_variables_to_block[var->self].insert(current_block->self);
+		}
+		for (uint32_t i = 0; i < length; i++)
+			notify_variable_access(args[i], current_block->self);
+		break;
+	}
+
+	case OpRayQueryProceedKHR:
+	case OpRayQueryGetIntersectionTypeKHR:
+	case OpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+	case OpRayQueryGetIntersectionClusterIdNV:
+	case OpRayQueryGetIntersectionSpherePositionNV:
+	case OpRayQueryGetIntersectionSphereRadiusNV:
+	case OpRayQueryGetIntersectionLSSPositionsNV:
+	case OpRayQueryGetIntersectionLSSRadiiNV:
+	case OpRayQueryGetIntersectionLSSHitValueNV:
+	case OpRayQueryIsSphereHitNV:
+	case OpRayQueryIsLSSHitNV:
+	case OpRayQueryGetRayTMinKHR:
+	case OpRayQueryGetRayFlagsKHR:
+	case OpRayQueryGetIntersectionTKHR:
+	case OpRayQueryGetIntersectionInstanceCustomIndexKHR:
+	case OpRayQueryGetIntersectionInstanceIdKHR:
+	case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+	case OpRayQueryGetIntersectionGeometryIndexKHR:
+	case OpRayQueryGetIntersectionPrimitiveIndexKHR:
+	case OpRayQueryGetIntersectionBarycentricsKHR:
+	case OpRayQueryGetIntersectionFrontFaceKHR:
+	case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+	case OpRayQueryGetIntersectionObjectRayDirectionKHR:
+	case OpRayQueryGetIntersectionObjectRayOriginKHR:
+	case OpRayQueryGetWorldRayDirectionKHR:
+	case OpRayQueryGetWorldRayOriginKHR:
+	case OpRayQueryGetIntersectionObjectToWorldKHR:
+	case OpRayQueryGetIntersectionWorldToObjectKHR:
+	{
+		if (length < 3)
+			return false;
+		notify_variable_access(args[1], current_block->self);
+		auto *var = compiler.maybe_get_backing_variable(args[2]);
+		if (var)
+		{
+			accessed_variables_to_block[var->self].insert(current_block->self);
+			if (op == OpRayQueryProceedKHR)
+				partial_write_variables_to_block[var->self].insert(current_block->self);
+		}
+		for (uint32_t i = 2; i < length; i++)
+			notify_variable_access(args[i], current_block->self);
+		break;
+	}
+
 	case OpSelect:
 	{
 		// In case of variable pointers, we might access a variable here.
@@ -5635,8 +5702,9 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 				// so we will have to lift the dominator up to the relevant loop header instead.
 				builder.add_block(ir.continue_block_to_loop_header[block]);
 
-				// Arrays or structs cannot be loop variables.
-				if (type.vecsize == 1 && type.columns == 1 && type.basetype != SPIRType::Struct && type.array.empty())
+				// Arrays, structs, or opaque/ray-query types cannot be loop variables.
+				if (type.vecsize == 1 && type.columns == 1 && type.basetype != SPIRType::Struct &&
+				    type.basetype != SPIRType::RayQuery && !type_is_opaque_value(type) && type.array.empty())
 				{
 					// The variable is used in multiple continue blocks, this is not a loop
 					// candidate, signal that by setting block to -1u.
@@ -5986,6 +6054,69 @@ bool Compiler::may_read_undefined_variable_in_block(const SPIRBlock &block, uint
 			for (uint32_t i = 0; i < count; i++)
 				if (ops[i + 3] == var)
 					return true;
+			break;
+		}
+
+		case OpRayQueryInitializeKHR:
+		{
+			if (op.length < 1)
+				break;
+			if (ops[0] == var)
+				return false;
+			if (auto *backing = maybe_get_backing_variable(ops[0]))
+				if (backing->self == var)
+					return true;
+			break;
+		}
+
+		case OpRayQueryTerminateKHR:
+		case OpRayQueryGenerateIntersectionKHR:
+		case OpRayQueryConfirmIntersectionKHR:
+		{
+			if (op.length >= 1)
+			{
+				if (auto *backing = maybe_get_backing_variable(ops[0]))
+					if (backing->self == var)
+						return true;
+			}
+			break;
+		}
+
+		case OpRayQueryProceedKHR:
+		case OpRayQueryGetIntersectionTypeKHR:
+		case OpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+		case OpRayQueryGetIntersectionClusterIdNV:
+		case OpRayQueryGetIntersectionSpherePositionNV:
+		case OpRayQueryGetIntersectionSphereRadiusNV:
+		case OpRayQueryGetIntersectionLSSPositionsNV:
+		case OpRayQueryGetIntersectionLSSRadiiNV:
+		case OpRayQueryGetIntersectionLSSHitValueNV:
+		case OpRayQueryIsSphereHitNV:
+		case OpRayQueryIsLSSHitNV:
+		case OpRayQueryGetRayTMinKHR:
+		case OpRayQueryGetRayFlagsKHR:
+		case OpRayQueryGetIntersectionTKHR:
+		case OpRayQueryGetIntersectionInstanceCustomIndexKHR:
+		case OpRayQueryGetIntersectionInstanceIdKHR:
+		case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+		case OpRayQueryGetIntersectionGeometryIndexKHR:
+		case OpRayQueryGetIntersectionPrimitiveIndexKHR:
+		case OpRayQueryGetIntersectionBarycentricsKHR:
+		case OpRayQueryGetIntersectionFrontFaceKHR:
+		case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+		case OpRayQueryGetIntersectionObjectRayDirectionKHR:
+		case OpRayQueryGetIntersectionObjectRayOriginKHR:
+		case OpRayQueryGetWorldRayDirectionKHR:
+		case OpRayQueryGetWorldRayOriginKHR:
+		case OpRayQueryGetIntersectionObjectToWorldKHR:
+		case OpRayQueryGetIntersectionWorldToObjectKHR:
+		{
+			if (op.length >= 3)
+			{
+				if (auto *backing = maybe_get_backing_variable(ops[2]))
+					if (backing->self == var)
+						return true;
+			}
 			break;
 		}
 

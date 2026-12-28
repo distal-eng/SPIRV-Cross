@@ -2052,6 +2052,7 @@ string CompilerMSL::compile()
 	localize_global_variables();
 	analyze_address_escaped_input_vars();
 	extract_global_variables_from_functions();
+	analyze_ray_query_scoping();
 
 	// Mark any non-stage-in structs to be tightly packed.
 	mark_packable_structs();
@@ -19178,7 +19179,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 	}
 	case OpRayQueryProceedKHR:
 	{
-		flush_variable_declaration(ops[0]);
+		flush_variable_declaration(ops[2]);
 		register_write(ops[2]);
 		if (stateless_ray_query_vars.count(ops[2]) != 0)
 			emit_op(ops[0], ops[1], "false", false);
@@ -19275,8 +19276,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
 	{
-		flush_variable_declaration(ops[0]);
-		emit_op(ops[0], ops[1], join(to_expression(ops[2]), ".is_candidate_non_opaque_bounding_box()"), false);
+		// Vulkan returns whether the candidate AABB is considered OPAQUE; Metal's query is
+		// the NON-opaque predicate (there is no positive form), so negate it. Both sides
+		// already account for instance-level and ray-level opacity forcing identically
+		// (verified on device across force/cull modes with an instanced two-AABB probe).
+		flush_variable_declaration(ops[2]);
+		emit_op(ops[0], ops[1], join("(!", to_expression(ops[2]), ".is_candidate_non_opaque_bounding_box())"), false);
 		break;
 	}
 	case OpRayQueryConfirmIntersectionKHR:
@@ -22617,6 +22622,17 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 
 		decl += argument_decl(arg);
 
+		if (ray_query_param_needs_flags_shadow(arg))
+		{
+			auto &q_type = get<SPIRType>(arg.type);
+			if (q_type.array.empty())
+				decl += join(", thread uint& ", to_name(name_id), "_spv_flags");
+			else
+				decl += join(", thread uint (&", to_name(name_id), "_spv_flags)", type_to_array_glsl(q_type, name_id));
+			declared_ray_query_shadows.insert(arg.id);
+			declared_ray_query_shadows.insert(name_id);
+		}
+
 		bool is_dynamic_img_sampler = has_extended_decoration(arg.id, SPIRVCrossDecorationDynamicImageSampler);
 
 		auto &arg_type = get<SPIRType>(arg.type);
@@ -23843,7 +23859,51 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 		arg_str += ", " + to_expression(var_id) + "_atomic";
 	}
 
+	if (ray_query_param_needs_flags_shadow(arg))
+		arg_str += ", " + ray_query_flags_shadow(id, "a ray-query function argument");
+
 	return arg_str;
+}
+
+
+bool CompilerMSL::ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const
+{
+	if (!uses_ray_query_get_flags)
+		return false;
+	auto &type = get<SPIRType>(arg.type);
+	return type.basetype == SPIRType::RayQuery;
+}
+
+string CompilerMSL::ray_query_flags_shadow(uint32_t id, const char *op)
+{
+	auto *var = maybe_get_backing_variable(id);
+	uint32_t base_id = var ? uint32_t(var->self) : 0u;
+	if (var && var->basevariable)
+		base_id = var->basevariable;
+	if (base_id == 0 || declared_ray_query_shadows.count(base_id) == 0)
+		SPIRV_CROSS_THROW(join(op, ": the ray-flags shadow cannot follow this query shape (a query "
+		                       "pointer with no co-declared shadow — neither a variable, an alias of one, "
+		                       "nor a subscript chain of one)."));
+	string base_name = to_name(base_id);
+	string shadow = base_name + "_spv_flags";
+	if (is_forcing_recompilation())
+		return shadow;
+	if (var && id == var->self)
+		return shadow;
+	string expr = to_expression(id);
+	if (expr == base_name)
+		return shadow;
+	if (expr.compare(0, base_name.size() + 1, base_name + "[") == 0)
+		return shadow + expr.substr(base_name.size());
+	if (var && var->basevariable)
+	{
+		string self_name = to_name(var->self);
+		if (expr.compare(0, self_name.size() + 1, self_name + "[") == 0)
+			return shadow + expr.substr(self_name.size());
+	}
+	SPIRV_CROSS_THROW(join(op, ": the ray-flags shadow cannot follow the access chain `", expr,
+	                       "` of query variable `", base_name, "` (id ", id, ", base ", base_id,
+	                       "; expected the variable itself or a subscript chain of it)."));
 }
 
 // If the ID represents a sampled image that has been assigned a sampler already,
@@ -27640,6 +27700,15 @@ static bool is_ray_query_spirv_op(Op op)
 	case OpRayQueryGetIntersectionObjectRayOriginKHR:
 	case OpRayQueryGetIntersectionObjectToWorldKHR:
 	case OpRayQueryGetIntersectionWorldToObjectKHR:
+	case OpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+	case OpRayQueryGetIntersectionClusterIdNV:
+	case OpRayQueryGetIntersectionSpherePositionNV:
+	case OpRayQueryGetIntersectionSphereRadiusNV:
+	case OpRayQueryGetIntersectionLSSPositionsNV:
+	case OpRayQueryGetIntersectionLSSRadiiNV:
+	case OpRayQueryGetIntersectionLSSHitValueNV:
+	case OpRayQueryIsSphereHitNV:
+	case OpRayQueryIsLSSHitNV:
 		return true;
 	default:
 		return false;
@@ -41214,6 +41283,62 @@ bool CompilerMSL::type_is_pointer_holder_struct(const SPIRType &type) const
 	};
 	return has_ptr_field(type, 0u);
 }
+
+std::string CompilerMSL::variable_decl(const SPIRVariable &variable)
+{
+	if (mesh_direct_plan.tg_indices_packed_u16 &&
+	    (variable.self == builtin_mesh_primitive_indices_id ||
+	     variable.basevariable == builtin_mesh_primitive_indices_id))
+	{
+		auto &arr_t = get_variable_data_type(variable);
+		string quals = to_qualifiers_glsl(variable.self);
+		string vname = to_name(variable.self);
+		if (using_builtin_array())
+			return join(quals, tg_packed_u16_elem_type_name(), " ", vname, type_to_array_glsl(arr_t, variable.self));
+		add_spv_func_and_recompile(SPVFuncImplUnsafeArray);
+		return join(quals, "spvUnsafeArray<", tg_packed_u16_elem_type_name(), ", ", to_array_size(arr_t, 0), "> ",
+		            vname);
+	}
+	std::string decl = CompilerGLSL::variable_decl(variable);
+	auto &type = get_variable_data_type(variable);
+	if (variable.storage == StorageClassFunction && !variable.parameter && !variable.phi_variable &&
+	    !variable.loop_variable && current_function && analyzed_fusion_func_id == current_function->self &&
+	    !func_sink_read_var_ids.count(variable.self) &&
+	    (is_pointer_to_native_array(type) || type_is_array_of_pointers(type) ||
+	     type_is_pointer_holder_struct(type)))
+	{
+		decl = join("[[maybe_unused]] ", decl);
+	}
+	// Co-declare the ray-flags shadow with each ray-query variable
+	// (scalar or array of any rank), mirroring _spv_tlas below so helper parameters (including
+	// MeshEXT / GS->Mesh wrapper callees) and query arrays forward their own flags shadow.
+	if (uses_ray_query_get_flags && type.basetype == SPIRType::RayQuery)
+	{
+		if (type.array.empty())
+			decl += join("; uint ", to_name(variable.self), "_spv_flags = 0u");
+		else
+			decl += join("; uint ", to_name(variable.self), "_spv_flags", type_to_array_glsl(type, variable.self), " = {}");
+		declared_ray_query_shadows.insert(variable.self);
+	}
+	// The TLAS-address shadow, co-declared the
+	// same way, and — unlike the flags shadow — following a one-dimensional query array with a
+	// parallel array indexed by the same subscript (ray_query_tlas_shadow rewrites the access).
+	if (type.basetype == SPIRType::RayQuery && type.array.empty())
+	{
+		auto sq_it = stateless_ray_query_vars.find(variable.self);
+		if (sq_it != end(stateless_ray_query_vars))
+		{
+			if (sq_it->second.needs_tmin)
+				decl += join("; float ", to_name(variable.self), "_spv_tmin = 0.0");
+			if (sq_it->second.needs_wro)
+				decl += join("; float3 ", to_name(variable.self), "_spv_wro = float3(0.0)");
+			if (sq_it->second.needs_wrd)
+				decl += join("; float3 ", to_name(variable.self), "_spv_wrd = float3(0.0)");
+		}
+	}
+	return decl;
+}
+
 std::string CompilerMSL::sampler_type(const SPIRType &type, uint32_t id, bool member)
 {
 	auto *var = maybe_get<SPIRVariable>(id);
@@ -43187,6 +43312,11 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		suppress_missing_prototypes = true;
 		break;
 
+	case OpRayQueryGetRayFlagsKHR:
+		// Gates the ray-query flags-shadow lowering (see uses_ray_query_get_flags).
+		self.uses_ray_query_get_flags = true;
+		break;
+
 	case OpDemoteToHelperInvocationEXT:
 		uses_discard = true;
 		break;
@@ -44124,6 +44254,2195 @@ bool CompilerMSL::type_can_zero_initialize(const SPIRType &type) const
 			return false;
 
 	return true;
+}
+
+bool CompilerMSL::variable_has_analyzed_private_scope(const SPIRVariable &var) const
+{
+	return ray_query_analyzed_private_vars.count(var.self) != 0;
+}
+
+BlockID CompilerMSL::get_scoped_variable_close_block(uint32_t var_id, BlockID open_block_id) const
+{
+	auto it = ray_query_scoped_ranges.find(var_id);
+	if (it == ray_query_scoped_ranges.end() || it->second.first != open_block_id)
+		return 0;
+	return it->second.second;
+}
+
+void CompilerMSL::analyze_ray_query_scoping()
+{
+	ray_query_analyzed_private_vars.clear();
+	ray_query_scoped_ranges.clear();
+	stateless_ray_query_vars.clear();
+
+	if (proxy_wrapped_entry_point != 0 || is_tesc_shader())
+		return;
+
+	auto ray_query_ptr_operand_index = [](Op op, uint32_t length) -> int {
+		switch (op)
+		{
+		case OpRayQueryInitializeKHR:
+		case OpRayQueryTerminateKHR:
+		case OpRayQueryGenerateIntersectionKHR:
+		case OpRayQueryConfirmIntersectionKHR:
+			return length >= 1 ? 0 : -1;
+		default:
+			return (is_ray_query_spirv_op(op) && length >= 3) ? 2 : -1;
+		}
+	};
+
+	auto collect_non_literal_op_ids = [&](const Instruction &inst, SmallVector<uint32_t> &out_ids) {
+		out_ids.clear();
+		auto op = static_cast<Op>(inst.op);
+		const uint32_t *ops = stream(inst);
+		uint32_t rt = 0, rid = 0;
+		bool has_res = instruction_to_result_type(rt, rid, op, ops, inst.length);
+		uint32_t start = has_res ? 2u : 0u;
+		uint32_t end = inst.length;
+		switch (op)
+		{
+		case OpExtInst:
+			start = std::min(end, 4u);
+			break;
+		case OpCompositeExtract:
+			end = std::min(end, 3u);
+			break;
+		case OpCompositeInsert:
+		case OpVectorShuffle:
+			end = std::min(end, 4u);
+			break;
+		case OpLoad:
+		case OpCooperativeMatrixLoadKHR:
+			end = std::min(end, 3u);
+			break;
+		case OpStore:
+		case OpCooperativeMatrixStoreKHR:
+		case OpCopyMemory:
+			end = std::min(end, 2u);
+			break;
+		case OpCopyMemorySized:
+			end = std::min(end, 3u);
+			break;
+		case OpLine:
+		case OpNoLine:
+			start = end;
+			break;
+		default:
+			break;
+		}
+		for (uint32_t i = start; i < end; i++)
+			out_ids.push_back(ops[i]);
+	};
+
+	const auto reachable_funcs = collect_reachable_functions();
+	unordered_map<uint32_t, uint32_t> candidate_fn;
+	unordered_set<uint32_t> escaped_vars;
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		for (uint32_t vid : fn.local_variables)
+		{
+			auto *var = maybe_get<SPIRVariable>(vid);
+			if (!var)
+				continue;
+			const auto &vtype = get_variable_data_type(*var);
+			if (vtype.basetype != SPIRType::RayQuery)
+				continue;
+
+			candidate_fn[vid] = fn_id;
+			if (!vtype.array.empty() || var->initializer != 0 || var->phi_variable || var->remapped_variable)
+				escaped_vars.insert(vid);
+			if (var->storage != StorageClassFunction &&
+			    (var->storage != StorageClassPrivate || fn_id != uint32_t(ir.default_entry_point)))
+				escaped_vars.insert(vid);
+		}
+		for (const auto &arg : fn.arguments)
+		{
+			if (auto *avar = maybe_get<SPIRVariable>(arg.id))
+			{
+				if (get_variable_data_type(*avar).basetype == SPIRType::RayQuery)
+					escaped_vars.insert(arg.id);
+			}
+		}
+	}
+
+	if (candidate_fn.empty())
+		return;
+
+	for (const auto &kv : function_global_vars)
+	{
+		if (kv.first == uint32_t(ir.default_entry_point))
+			continue;
+		for (uint32_t gvid : kv.second)
+		{
+			if (candidate_fn.count(gvid) != 0)
+				escaped_vars.insert(gvid);
+		}
+	}
+
+	// Track per-variable access blocks and earliest RayQuery op index in each block.
+	unordered_map<uint32_t, unordered_set<BlockID>> var_access_blocks;
+	unordered_map<uint32_t, unordered_map<BlockID, uint32_t>> first_rq_op_in_block;
+	SmallVector<uint32_t> op_ids;
+
+	auto mark_if_candidate_escape = [&](uint32_t id, uint32_t current_fn_id, bool allow_direct_only) {
+		if (id == 0 || id >= ir.ids.size())
+			return;
+		if (candidate_fn.count(id) != 0)
+		{
+			if (!allow_direct_only || candidate_fn[id] != current_fn_id)
+				escaped_vars.insert(id);
+			return;
+		}
+		if (auto *backing = maybe_get_backing_variable(id))
+		{
+			if (candidate_fn.count(backing->self) != 0)
+				escaped_vars.insert(backing->self);
+		}
+	};
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		const auto &fn = get<SPIRFunction>(fn_id);
+		const auto &cfg = get_cfg_for_function(fn_id);
+
+		// Collect all blocks inside any loop continue construct in this function.
+		unordered_set<BlockID> continue_blocks;
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &hdr = get<SPIRBlock>(bid);
+			if (hdr.merge != SPIRBlock::MergeLoop || hdr.continue_block == 0)
+				continue;
+			BlockID cblk = hdr.continue_block;
+			continue_blocks.insert(cblk);
+			if (cblk != hdr.self && cblk != hdr.next_block)
+			{
+				for (uint32_t other_bid : fn.blocks)
+				{
+					if (other_bid != hdr.self && other_bid != hdr.merge_block &&
+					    cfg.find_common_dominator(cblk, other_bid) == cblk)
+						continue_blocks.insert(other_bid);
+				}
+			}
+		}
+
+		for (uint32_t bid : fn.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(bid);
+			for (const auto &phi : blk.phi_variables)
+			{
+				mark_if_candidate_escape(phi.function_variable, fn_id, false);
+				mark_if_candidate_escape(phi.local_variable, fn_id, false);
+			}
+			if (blk.condition)
+				mark_if_candidate_escape(blk.condition, fn_id, false);
+			if (blk.return_value)
+				mark_if_candidate_escape(blk.return_value, fn_id, false);
+
+			for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); oi++)
+			{
+				const Instruction &inst = blk.ops[oi];
+				auto op = static_cast<Op>(inst.op);
+				const uint32_t *ops = stream(inst);
+				collect_non_literal_op_ids(inst, op_ids);
+
+				if (is_ray_query_spirv_op(op))
+				{
+					int rq_idx = ray_query_ptr_operand_index(op, inst.length);
+					uint32_t rq_arg = rq_idx >= 0 ? ops[rq_idx] : 0u;
+					if (rq_arg != 0 && candidate_fn.count(rq_arg) != 0 && candidate_fn[rq_arg] == fn_id)
+					{
+						if (continue_blocks.count(bid) != 0)
+							escaped_vars.insert(rq_arg);
+						var_access_blocks[rq_arg].insert(bid);
+						auto &fmap = first_rq_op_in_block[rq_arg];
+						if (fmap.find(bid) == fmap.end())
+							fmap[bid] = oi;
+					}
+					else if (rq_arg != 0)
+					{
+						mark_if_candidate_escape(rq_arg, fn_id, false);
+					}
+
+					uint32_t start = (rq_idx == 2) ? 2u : 0u;
+					for (uint32_t i = start; i < inst.length; i++)
+					{
+						if (int(i) == rq_idx)
+							continue;
+						mark_if_candidate_escape(ops[i], fn_id, false);
+					}
+				}
+				else
+				{
+					for (uint32_t id : op_ids)
+						mark_if_candidate_escape(id, fn_id, false);
+				}
+			}
+		}
+	}
+
+	// Wave M (Rank #2): Promote non-escaping plain RayQuery variables that require no candidate
+	// interaction to stateless raytracing::intersector<instancing, triangle_data[, world_space_data]>,
+	// eliminating per-thread hardware intersection_query scratch allocation.
+	if (msl_options.supports_msl_version(2, 3) && !is_intersection_function_stage())
+	{
+		auto is_non_spec_const_bool = [&](uint32_t id, bool &out_val) -> bool {
+			if (const auto *c = maybe_get<SPIRConstant>(id))
+			{
+				if (!c->specialization && get<SPIRType>(c->constant_type).basetype == SPIRType::Boolean)
+				{
+					out_val = (c->scalar() != 0);
+					return true;
+				}
+			}
+			return false;
+		};
+
+		auto is_non_spec_const_u32 = [&](uint32_t id, uint32_t &out_val) -> bool {
+			if (const auto *c = maybe_get<SPIRConstant>(id))
+			{
+				if (!c->specialization)
+				{
+					auto bt = get<SPIRType>(c->constant_type).basetype;
+					if (bt == SPIRType::UInt || bt == SPIRType::Int)
+					{
+						out_val = c->scalar();
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+
+		auto is_rq_side_effect_op = [](Op op) -> bool {
+			switch (op)
+			{
+			case OpControlBarrier:
+			case OpMemoryBarrier:
+			case OpImageWrite:
+			case OpCopyMemory:
+			case OpCopyMemorySized:
+			case OpKill:
+			case OpTerminateInvocation:
+			case OpDemoteToHelperInvocation:
+			case OpTraceRayKHR:
+			case OpExecuteCallableKHR:
+			case OpEmitVertex:
+			case OpEndPrimitive:
+			case OpEmitStreamVertex:
+			case OpEndStreamPrimitive:
+			case OpSetMeshOutputsEXT:
+			case OpAtomicLoad:
+			case OpAtomicStore:
+			case OpAtomicExchange:
+			case OpAtomicCompareExchange:
+			case OpAtomicCompareExchangeWeak:
+			case OpAtomicIIncrement:
+			case OpAtomicIDecrement:
+			case OpAtomicIAdd:
+			case OpAtomicISub:
+			case OpAtomicSMin:
+			case OpAtomicUMin:
+			case OpAtomicSMax:
+			case OpAtomicUMax:
+			case OpAtomicAnd:
+			case OpAtomicOr:
+			case OpAtomicXor:
+			case OpAtomicFAddEXT:
+			case OpAtomicFMinEXT:
+			case OpAtomicFMaxEXT:
+			case OpAtomicFlagTestAndSet:
+			case OpAtomicFlagClear:
+			case OpCooperativeMatrixStoreKHR:
+			case OpCooperativeMatrixStoreNV:
+			case OpCooperativeMatrixStoreTensorNV:
+				return true;
+			default:
+				return false;
+			}
+		};
+
+		auto is_pointer_typed_id = [&](uint32_t oid, const unordered_map<uint32_t, uint32_t> &ssa_res_type) -> bool {
+			if (oid == 0 || oid >= ir.ids.size())
+				return false;
+			uint32_t tid = 0;
+			switch (ir.ids[oid].get_type())
+			{
+			case TypeVariable:
+				tid = get<SPIRVariable>(oid).basetype;
+				break;
+			case TypeConstant:
+				tid = get<SPIRConstant>(oid).constant_type;
+				break;
+			case TypeConstantOp:
+				tid = get<SPIRConstantOp>(oid).basetype;
+				break;
+			case TypeUndef:
+				tid = get<SPIRUndef>(oid).basetype;
+				break;
+			case TypeExpression:
+				tid = get<SPIRExpression>(oid).expression_type;
+				break;
+			case TypeAccessChain:
+				tid = get<SPIRAccessChain>(oid).basetype;
+				break;
+			default:
+			{
+				auto it = ssa_res_type.find(oid);
+				if (it != ssa_res_type.end())
+					tid = it->second;
+				break;
+			}
+			}
+			if (tid != 0)
+			{
+				if (const auto *t = maybe_get<SPIRType>(tid))
+					return t->pointer;
+			}
+			return false;
+		};
+
+		auto is_immutable_ro_global_var = [&](uint32_t var_id) -> bool {
+			const auto *v = maybe_get<SPIRVariable>(var_id);
+			if (!v || v->parameter || has_decoration(v->self, DecorationVolatile))
+				return false;
+			if (v->storage == StorageClassPushConstant || v->storage == StorageClassInput)
+				return !get_variable_data_type(*v).pointer;
+			if (v->storage == StorageClassUniform)
+				return false;
+			return false;
+		};
+
+		std::function<bool(uint32_t, unordered_set<uint32_t> &, unordered_set<uint32_t> &, uint32_t)>
+		    callee_is_local_only_side_effect_free = [&](uint32_t callee_id, unordered_set<uint32_t> &written_params,
+		                                                unordered_set<uint32_t> &visiting, uint32_t depth) -> bool {
+			if (depth > 4 || !visiting.insert(callee_id).second)
+				return false;
+			const auto *cfn = maybe_get<SPIRFunction>(callee_id);
+			if (!cfn || cfn->blocks.empty())
+			{
+				visiting.erase(callee_id);
+				return false;
+			}
+
+			unordered_map<uint32_t, uint32_t> param_idx;
+			for (uint32_t pi = 0; pi < uint32_t(cfn->arguments.size()); pi++)
+			{
+				const auto &arg = cfn->arguments[pi];
+				const auto &at = get<SPIRType>(arg.type);
+				if (at.pointer)
+				{
+					const auto &pt = get_pointee_type(at);
+					if (at.storage != StorageClassFunction || pt.pointer || false)
+					{
+						visiting.erase(callee_id);
+						return false;
+					}
+				}
+				else if (false)
+				{
+					visiting.erase(callee_id);
+					return false;
+				}
+				param_idx[arg.id] = pi;
+			}
+
+			unordered_set<uint32_t> local_vars;
+			for (uint32_t lvid : cfn->local_variables)
+			{
+				const auto *lv = maybe_get<SPIRVariable>(lvid);
+				if (!lv || lv->storage != StorageClassFunction || lv->parameter || lv->phi_variable ||
+				    has_decoration(lvid, DecorationVolatile))
+					continue;
+				const auto &lvt = get_variable_data_type(*lv);
+				if (!lvt.pointer && !false)
+					local_vars.insert(lvid);
+			}
+
+			unordered_map<uint32_t, const Instruction *> c_chains;
+			unordered_map<uint32_t, uint32_t> c_ssa_res_type;
+			for (uint32_t bid : cfn->blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const auto &inst : blk.ops)
+				{
+					auto op = static_cast<Op>(inst.op);
+					const uint32_t *ops = stream(inst);
+					uint32_t rt = 0, rid = 0;
+					if (instruction_to_result_type(rt, rid, op, ops, inst.length) && rid != 0 && rt != 0)
+						c_ssa_res_type[rid] = rt;
+					if ((op == OpAccessChain || op == OpInBoundsAccessChain || op == OpCopyObject) && inst.length >= 3)
+						c_chains[ops[1]] = &inst;
+				}
+			}
+
+			auto trace_c_var = [&](uint32_t ptr_id) -> uint32_t {
+				uint32_t cur = ptr_id;
+				for (uint32_t step = 0; step < 32; step++)
+				{
+					if (const auto *v = maybe_get<SPIRVariable>(cur))
+						return v->self;
+					auto it = c_chains.find(cur);
+					if (it == c_chains.end())
+						return 0;
+					cur = stream(*it->second)[2];
+				}
+				return 0;
+			};
+
+			SmallVector<uint32_t> c_op_ids;
+			bool ok = true;
+			for (uint32_t bid : cfn->blocks)
+			{
+				if (!ok)
+					break;
+				const auto &blk = get<SPIRBlock>(bid);
+				if (blk.terminator == SPIRBlock::Kill || blk.terminator == SPIRBlock::Unreachable ||
+				    blk.merge == SPIRBlock::MergeLoop)
+				{
+					ok = false;
+					break;
+				}
+				for (const auto &inst : blk.ops)
+				{
+					auto op = static_cast<Op>(inst.op);
+					const uint32_t *ops = stream(inst);
+					if (is_rq_side_effect_op(op) || is_ray_query_spirv_op(op))
+					{
+						ok = false;
+						break;
+					}
+					if (op == OpStore && inst.length >= 2)
+					{
+						if (inst.length >= 3 && (ops[2] & MemoryAccessVolatileMask))
+						{
+							ok = false;
+							break;
+						}
+						uint32_t root = trace_c_var(ops[0]);
+						auto pit = param_idx.find(root);
+						if (pit != param_idx.end())
+							written_params.insert(pit->second);
+						else if (local_vars.count(root) == 0)
+						{
+							ok = false;
+							break;
+						}
+					}
+					else if (op == OpLoad && inst.length >= 3)
+					{
+						if (inst.length >= 4 && (ops[3] & MemoryAccessVolatileMask))
+						{
+							ok = false;
+							break;
+						}
+						uint32_t root = trace_c_var(ops[2]);
+						if (root == 0 || (param_idx.count(root) == 0 && local_vars.count(root) == 0 &&
+						                  !is_immutable_ro_global_var(root)))
+						{
+							ok = false;
+							break;
+						}
+					}
+					else if (op == OpFunctionCall && inst.length >= 3)
+					{
+						unordered_set<uint32_t> sub_written;
+						if (!callee_is_local_only_side_effect_free(ops[2], sub_written, visiting, depth + 1))
+						{
+							ok = false;
+							break;
+						}
+						for (uint32_t wi : sub_written)
+						{
+							if (3u + wi >= inst.length)
+							{
+								ok = false;
+								break;
+							}
+							uint32_t aroot = trace_c_var(ops[3u + wi]);
+							auto pit = param_idx.find(aroot);
+							if (pit != param_idx.end())
+								written_params.insert(pit->second);
+							else if (local_vars.count(aroot) == 0)
+							{
+								ok = false;
+								break;
+							}
+						}
+						if (!ok)
+							break;
+					}
+					else if (op == OpAccessChain || op == OpInBoundsAccessChain ||
+					         op == OpCopyObject || op == OpArrayLength)
+					{
+						collect_non_literal_op_ids(inst, c_op_ids);
+						for (uint32_t oid : c_op_ids)
+						{
+							if (const auto *v = maybe_get<SPIRVariable>(oid))
+							{
+								if (get<SPIRType>(v->basetype).pointer &&
+								    param_idx.count(v->self) == 0 && local_vars.count(v->self) == 0 &&
+								    !is_immutable_ro_global_var(v->self))
+								{
+									ok = false;
+									break;
+								}
+							}
+						}
+						if (!ok)
+							break;
+					}
+					else
+					{
+						collect_non_literal_op_ids(inst, c_op_ids);
+						for (uint32_t oid : c_op_ids)
+						{
+							if (is_pointer_typed_id(oid, c_ssa_res_type))
+							{
+								ok = false;
+								break;
+							}
+						}
+						if (!ok)
+							break;
+					}
+				}
+			}
+
+			if (ok && !cfn->blocks.empty())
+			{
+				// Reject unstructured CFG cycles inside pure helpers so folding
+				// OpRayQueryProceedKHR to false cannot silently elide a non-terminating callee.
+				unordered_map<BlockID, uint8_t> c_color;
+				std::function<bool(BlockID)> c_dfs = [&](BlockID b) -> bool {
+					c_color[b] = 1;
+					const auto &blk = get<SPIRBlock>(b);
+					auto check_succ = [&](BlockID s) -> bool {
+						uint8_t col = c_color[s];
+						if (col == 1)
+							return false;
+						if (col == 0 && !c_dfs(s))
+							return false;
+						return true;
+					};
+					if (blk.terminator == SPIRBlock::Direct)
+					{
+						if (!check_succ(blk.next_block))
+							return false;
+					}
+					else if (blk.terminator == SPIRBlock::Select)
+					{
+						if (!check_succ(blk.true_block) || !check_succ(blk.false_block))
+							return false;
+					}
+					else if (blk.terminator == SPIRBlock::MultiSelect)
+					{
+						if (!check_succ(blk.default_block))
+							return false;
+						for (const auto &c : blk.cases_32bit)
+							if (!check_succ(c.block))
+								return false;
+						for (const auto &c : blk.cases_64bit)
+							if (!check_succ(c.block))
+								return false;
+					}
+					else if (blk.terminator != SPIRBlock::Return)
+						return false;
+					c_color[b] = 2;
+					return true;
+				};
+				for (uint32_t bid : cfn->blocks)
+				{
+					if (c_color[bid] == 0 && !c_dfs(bid))
+					{
+						ok = false;
+						break;
+					}
+				}
+			}
+
+			visiting.erase(callee_id);
+			return ok;
+		};
+
+		for (uint32_t fn_id : reachable_funcs)
+		{
+			SmallVector<uint32_t> sl_candidates;
+			for (uint32_t vid : get<SPIRFunction>(fn_id).local_variables)
+			{
+				if (candidate_fn.count(vid) != 0 && candidate_fn[vid] == fn_id && escaped_vars.count(vid) == 0 &&
+				    !var_access_blocks[vid].empty())
+					sl_candidates.push_back(vid);
+			}
+			if (sl_candidates.empty())
+				continue;
+
+			const auto &fn = get<SPIRFunction>(fn_id);
+			unordered_set<BlockID> fn_block_set(begin(fn.blocks), end(fn.blocks));
+
+			// Compute live blocks from entry respecting non-spec constant boolean branches.
+			unordered_set<BlockID> live_blocks;
+			{
+				SmallVector<BlockID> bq;
+				if (fn_block_set.count(fn.entry_block) && live_blocks.insert(fn.entry_block).second)
+					bq.push_back(fn.entry_block);
+				for (size_t qi = 0; qi < bq.size(); qi++)
+				{
+					const auto &blk = get<SPIRBlock>(bq[qi]);
+					auto push_live = [&](BlockID t) {
+						if (t && fn_block_set.count(t) && live_blocks.insert(t).second)
+							bq.push_back(t);
+					};
+					if (blk.terminator == SPIRBlock::Direct)
+					{
+						push_live(blk.next_block);
+					}
+					else if (blk.terminator == SPIRBlock::Select)
+					{
+						bool cval = false;
+						if (is_non_spec_const_bool(blk.condition, cval))
+							push_live(cval ? blk.true_block : blk.false_block);
+						else
+						{
+							push_live(blk.true_block);
+							push_live(blk.false_block);
+						}
+					}
+					else if (blk.terminator == SPIRBlock::MultiSelect)
+					{
+						push_live(blk.default_block);
+						for (const auto &c : blk.cases_32bit)
+							push_live(c.block);
+						for (const auto &c : blk.cases_64bit)
+							push_live(c.block);
+					}
+				}
+			}
+
+			// Precompute per-function SSA/var def-use maps and loop header lookup.
+			unordered_map<uint32_t, const Instruction *> fn_chains;
+			unordered_map<uint32_t, BlockID> ssa_def_block;
+			unordered_map<uint32_t, const Instruction *> ssa_def_inst;
+			unordered_map<uint32_t, uint32_t> fn_ssa_res_type;
+			unordered_map<uint32_t, unordered_set<BlockID>> ssa_use_blocks;
+			unordered_map<uint32_t, uint32_t> ssa_use_count;
+			unordered_map<uint32_t, unordered_set<BlockID>> var_use_blocks;
+			unordered_map<uint32_t, uint32_t> var_store_count;
+			unordered_map<BlockID, BlockID> direct_loop_hdr_of;
+
+			for (uint32_t bid : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				if (blk.merge == SPIRBlock::MergeLoop)
+				{
+					direct_loop_hdr_of[bid] = bid;
+					if (blk.terminator == SPIRBlock::Direct && blk.next_block && blk.ops.empty() &&
+					    blk.phi_variables.empty())
+						direct_loop_hdr_of[blk.next_block] = bid;
+				}
+				for (const auto &inst : blk.ops)
+				{
+					auto op = static_cast<Op>(inst.op);
+					if ((op == OpAccessChain || op == OpInBoundsAccessChain || op == OpCopyObject) && inst.length >= 3)
+						fn_chains[stream(inst)[1]] = &inst;
+				}
+			}
+
+			auto trace_fn_var = [&](uint32_t ptr_id) -> uint32_t {
+				uint32_t cur = ptr_id;
+				for (uint32_t step = 0; step < 32; step++)
+				{
+					if (const auto *v = maybe_get<SPIRVariable>(cur))
+						return v->self;
+					auto it = fn_chains.find(cur);
+					if (it == fn_chains.end())
+						return 0;
+					cur = stream(*it->second)[2];
+				}
+				return 0;
+			};
+
+			unordered_set<uint32_t> fn_local_plain_vars;
+			for (uint32_t lvid : fn.local_variables)
+			{
+				const auto *lv = maybe_get<SPIRVariable>(lvid);
+				if (!lv || lv->storage != StorageClassFunction || lv->parameter || lv->phi_variable ||
+				    has_decoration(lvid, DecorationVolatile))
+					continue;
+				const auto &lvt = get_variable_data_type(*lv);
+				if (!lvt.pointer && !false)
+					fn_local_plain_vars.insert(lvid);
+			}
+
+			SmallVector<uint32_t> f_op_ids;
+			auto record_id_use = [&](uint32_t id, BlockID bid) {
+				if (id == 0 || id >= ir.ids.size())
+					return;
+				ssa_use_blocks[id].insert(bid);
+				ssa_use_count[id]++;
+				uint32_t vroot = trace_fn_var(id);
+				if (vroot != 0)
+					var_use_blocks[vroot].insert(bid);
+			};
+
+			for (uint32_t bid : fn.blocks)
+			{
+				const auto &blk = get<SPIRBlock>(bid);
+				for (const auto &phi : blk.phi_variables)
+				{
+					record_id_use(phi.function_variable, bid);
+					record_id_use(phi.local_variable, bid);
+				}
+				if (blk.condition)
+					record_id_use(blk.condition, bid);
+				if (blk.return_value)
+					record_id_use(blk.return_value, bid);
+
+				for (const auto &inst : blk.ops)
+				{
+					auto op = static_cast<Op>(inst.op);
+					const uint32_t *ops = stream(inst);
+					uint32_t rt = 0, rid = 0;
+					if (instruction_to_result_type(rt, rid, op, ops, inst.length) && rid != 0)
+					{
+						ssa_def_block[rid] = bid;
+						ssa_def_inst[rid] = &inst;
+						if (rt != 0)
+							fn_ssa_res_type[rid] = rt;
+					}
+					if (op == OpStore && inst.length >= 2)
+					{
+						uint32_t sroot = trace_fn_var(ops[0]);
+						if (sroot != 0)
+							var_store_count[sroot]++;
+					}
+					collect_non_literal_op_ids(inst, f_op_ids);
+					for (uint32_t oid : f_op_ids)
+						record_id_use(oid, bid);
+				}
+			}
+
+			for (uint32_t vid : sl_candidates)
+			{
+				StatelessRayQueryInfo info;
+				bool eligible = true;
+				bool all_inits_force_opaque = true;
+				bool all_inits_skip_aabbs = true;
+				uint32_t init_count = 0;
+				struct ProceedSite
+				{
+					BlockID bid;
+					uint32_t oi;
+					uint32_t rid;
+				};
+				SmallVector<ProceedSite> live_proceeds;
+
+				// Checks 2.2, 2.3, 2.4 over ALL blocks of fn (so even dead blocks stay valid MSL).
+				for (uint32_t bid : fn.blocks)
+				{
+					if (!eligible)
+						break;
+					const auto &blk = get<SPIRBlock>(bid);
+					for (uint32_t oi = 0; oi < uint32_t(blk.ops.size()); oi++)
+					{
+						const Instruction &inst = blk.ops[oi];
+						auto op = static_cast<Op>(inst.op);
+						if (!is_ray_query_spirv_op(op))
+							continue;
+						const uint32_t *ops = stream(inst);
+						int rq_idx = ray_query_ptr_operand_index(op, inst.length);
+						if (rq_idx < 0 || ops[rq_idx] != vid)
+							continue;
+
+						if (op == OpRayQueryInitializeKHR)
+						{
+							if (inst.length < 8)
+							{
+								eligible = false;
+								break;
+							}
+							uint32_t fval = 0;
+							if (!is_non_spec_const_u32(ops[2], fval))
+							{
+								eligible = false;
+								break;
+							}
+							const uint32_t cull_opacity_mask = RayFlagsCullOpaqueKHRMask | RayFlagsCullNoOpaqueKHRMask;
+							const uint32_t known_mask = 0x3FFu;
+							if ((fval & cull_opacity_mask) != 0 || (fval & ~known_mask) != 0 ||
+							    (fval & RayFlagsNoOpaqueKHRMask) != 0 ||
+							    (fval & RayFlagsSkipTrianglesKHRMask) != 0 ||
+							    ((fval & RayFlagsCullBackFacingTrianglesKHRMask) != 0 &&
+							     (fval & RayFlagsCullFrontFacingTrianglesKHRMask) != 0))
+							{
+								eligible = false;
+								break;
+							}
+							if ((fval & RayFlagsOpaqueKHRMask) == 0)
+								all_inits_force_opaque = false;
+							if ((fval & RayFlagsSkipAABBsKHRMask) == 0)
+								all_inits_skip_aabbs = false;
+							init_count++;
+						}
+						else if (op == OpRayQueryProceedKHR)
+						{
+							if (live_blocks.count(bid) != 0)
+								live_proceeds.push_back({ bid, oi, ops[1] });
+						}
+						else if (op == OpRayQueryConfirmIntersectionKHR)
+						{
+							// Allowed; verified in Check 2.6 below.
+						}
+						else if (op == OpRayQueryTerminateKHR || op == OpRayQueryGenerateIntersectionKHR ||
+						         op == OpRayQueryGetIntersectionCandidateAABBOpaqueKHR)
+						{
+							eligible = false;
+							break;
+						}
+						else if (op == OpRayQueryGetRayTMinKHR)
+						{
+							info.needs_tmin = true;
+						}
+						else if (op == OpRayQueryGetWorldRayOriginKHR)
+						{
+							info.needs_wro = true;
+						}
+						else if (op == OpRayQueryGetWorldRayDirectionKHR)
+						{
+							info.needs_wrd = true;
+						}
+						else if (op == OpRayQueryGetRayFlagsKHR)
+						{
+							// Handled by existing _spv_flags shadow.
+						}
+						else
+						{
+							// Intersection getter: ops[3] must be non-spec constant (0 = Candidate, 1 = Committed).
+							uint32_t isect_kind = 0;
+							if (inst.length < 4 || !is_non_spec_const_u32(ops[3], isect_kind))
+							{
+								eligible = false;
+								break;
+							}
+							if (isect_kind == 0u)
+							{
+								if (op != OpRayQueryGetIntersectionTypeKHR)
+								{
+									eligible = false;
+									break;
+								}
+							}
+							else
+							{
+								if (op == OpRayQueryGetIntersectionTKHR)
+									info.needs_t_committed = true;
+								else if (op == OpRayQueryGetIntersectionObjectToWorldKHR ||
+								         op == OpRayQueryGetIntersectionWorldToObjectKHR)
+									info.needs_world_space_data = true;
+								else if (op == OpRayQueryGetIntersectionObjectRayOriginKHR)
+								{
+									info.needs_world_space_data = true;
+									info.needs_wro = true;
+								}
+								else if (op == OpRayQueryGetIntersectionObjectRayDirectionKHR)
+								{
+									info.needs_world_space_data = true;
+									info.needs_wrd = true;
+								}
+							}
+						}
+					}
+				}
+
+				if (!eligible || init_count == 0 || live_proceeds.empty())
+					continue;
+
+				// Check 2.5: Forward CFG dataflow on live_blocks ensuring no Committed getter
+				// can execute before an OpRayQueryProceedKHR after OpRayQueryInitializeKHR.
+				{
+					unordered_map<BlockID, bool> unproc_in;
+					SmallVector<BlockID> wl;
+					if (live_blocks.count(fn.entry_block) != 0)
+					{
+						unproc_in[fn.entry_block] = true;
+						wl.push_back(fn.entry_block);
+					}
+					for (size_t wi = 0; wi < wl.size() && eligible; wi++)
+					{
+						BlockID bid = wl[wi];
+						const auto &blk = get<SPIRBlock>(bid);
+						bool unproc = unproc_in[bid];
+						for (const auto &inst : blk.ops)
+						{
+							auto op = static_cast<Op>(inst.op);
+							if (!is_ray_query_spirv_op(op))
+								continue;
+							const uint32_t *ops = stream(inst);
+							int rq_idx = ray_query_ptr_operand_index(op, inst.length);
+							if (rq_idx < 0 || ops[rq_idx] != vid)
+								continue;
+							if (op == OpRayQueryInitializeKHR)
+								unproc = true;
+							else if (op == OpRayQueryProceedKHR)
+								unproc = false;
+							else if (op != OpRayQueryConfirmIntersectionKHR && op != OpRayQueryGetRayTMinKHR &&
+							         op != OpRayQueryGetWorldRayOriginKHR && op != OpRayQueryGetWorldRayDirectionKHR &&
+							         op != OpRayQueryGetRayFlagsKHR && inst.length >= 4)
+							{
+								uint32_t isect_kind = 0;
+								if (is_non_spec_const_u32(ops[3], isect_kind) && isect_kind != 0u && unproc)
+								{
+									eligible = false;
+									break;
+								}
+							}
+						}
+						if (!eligible)
+							break;
+						auto prop_succ = [&](BlockID succ) {
+							if (!succ || live_blocks.count(succ) == 0)
+								return;
+							auto it = unproc_in.find(succ);
+							if (it == unproc_in.end() || (!it->second && unproc))
+							{
+								unproc_in[succ] = (it == unproc_in.end()) ? unproc : (it->second || unproc);
+								wl.push_back(succ);
+							}
+						};
+						if (blk.terminator == SPIRBlock::Direct)
+							prop_succ(blk.next_block);
+						else if (blk.terminator == SPIRBlock::Select)
+						{
+							bool cval = false;
+							if (is_non_spec_const_bool(blk.condition, cval))
+								prop_succ(cval ? blk.true_block : blk.false_block);
+							else
+							{
+								prop_succ(blk.true_block);
+								prop_succ(blk.false_block);
+							}
+						}
+						else if (blk.terminator == SPIRBlock::MultiSelect)
+						{
+							prop_succ(blk.default_block);
+							for (const auto &c : blk.cases_32bit)
+								prop_succ(c.block);
+							for (const auto &c : blk.cases_64bit)
+								prop_succ(c.block);
+						}
+					}
+				}
+				if (!eligible)
+					continue;
+
+				// Check 2.6: Verify every live OpRayQueryProceedKHR(vid) controls only a
+				// side-effect-free candidate region (and in Case B unconditionally confirms triangles).
+				for (const auto &ps : live_proceeds)
+				{
+					if (!eligible)
+						break;
+					const auto &pblk = get<SPIRBlock>(ps.bid);
+					uint32_t use_cnt = ssa_use_count[ps.rid];
+					if (use_cnt == 0)
+					{
+						// Discarded Proceed() is only guaranteed to complete traversal in a single
+						// call when both OpaqueKHR and SkipAABBsKHR prevent pausing on any candidate.
+						if (!all_inits_force_opaque || !all_inits_skip_aabbs)
+							eligible = false;
+						continue;
+					}
+
+					// Follow single-block boolean-polarity chain from ps.rid to pblk.condition.
+					uint32_t cur_id = ps.rid;
+					bool polarity = true;
+					uint32_t spill_bool_var = 0;
+					bool chain_ok = true;
+					unordered_set<uint32_t> proceed_chain_ois;
+					proceed_chain_ois.insert(ps.oi);
+					for (uint32_t step = 0; step < 16; step++)
+					{
+						if (pblk.terminator == SPIRBlock::Select && pblk.condition == cur_id &&
+						    ssa_use_count[cur_id] == 1)
+							break;
+
+						if (ssa_use_count[cur_id] != 1)
+						{
+							chain_ok = false;
+							break;
+						}
+
+						// Find the single consumer instruction inside pblk.
+						const Instruction *user = nullptr;
+						uint32_t user_oi = 0;
+						for (uint32_t oi = ps.oi + 1; oi < uint32_t(pblk.ops.size()); oi++)
+						{
+							const auto &uinst = pblk.ops[oi];
+							collect_non_literal_op_ids(uinst, f_op_ids);
+							if (find(begin(f_op_ids), end(f_op_ids), cur_id) != end(f_op_ids))
+							{
+								user = &uinst;
+								user_oi = oi;
+								break;
+							}
+						}
+						if (!user)
+						{
+							chain_ok = false;
+							break;
+						}
+						auto uop = static_cast<Op>(user->op);
+						const uint32_t *uops = stream(*user);
+						if (uop == OpStore && user->length >= 2 && uops[1] == cur_id && spill_bool_var == 0)
+						{
+							if (user->length >= 3 && (uops[2] & MemoryAccessVolatileMask))
+							{
+								chain_ok = false;
+								break;
+							}
+							uint32_t tvar = uops[0];
+							// Require exact total uses == 2 (this single OpStore + single OpLoad in ps.bid)
+							// so extra uses such as passing tvar to an OpFunctionCall are rejected.
+							if (fn_local_plain_vars.count(tvar) == 0 || var_store_count[tvar] != 1 ||
+							    ssa_use_count[tvar] != 2 || var_use_blocks[tvar].size() != 1 ||
+							    *var_use_blocks[tvar].begin() != ps.bid)
+							{
+								chain_ok = false;
+								break;
+							}
+							uint32_t load_rid = 0;
+							uint32_t load_cnt = 0;
+							uint32_t load_oi = 0;
+							bool load_volatile = false;
+							for (uint32_t li = user_oi + 1; li < uint32_t(pblk.ops.size()); li++)
+							{
+								const auto &linst = pblk.ops[li];
+								if (static_cast<Op>(linst.op) == OpLoad && linst.length >= 3 &&
+								    stream(linst)[2] == tvar)
+								{
+									if (linst.length >= 4 && (stream(linst)[3] & MemoryAccessVolatileMask))
+										load_volatile = true;
+									load_rid = stream(linst)[1];
+									load_oi = li;
+									load_cnt++;
+								}
+							}
+							if (load_volatile || load_cnt != 1 || load_rid == 0)
+							{
+								chain_ok = false;
+								break;
+							}
+							proceed_chain_ois.insert(user_oi);
+							proceed_chain_ois.insert(load_oi);
+							spill_bool_var = tvar;
+							cur_id = load_rid;
+							continue;
+						}
+						else if (uop == OpLogicalNot && user->length >= 3 && uops[2] == cur_id)
+						{
+							proceed_chain_ois.insert(user_oi);
+							polarity = !polarity;
+							cur_id = uops[1];
+							continue;
+						}
+						else if ((uop == OpLogicalEqual || uop == OpLogicalNotEqual) && user->length >= 4)
+						{
+							uint32_t other = (uops[2] == cur_id) ? uops[3] : ((uops[3] == cur_id) ? uops[2] : 0u);
+							bool cbool = false;
+							if (other != 0 && is_non_spec_const_bool(other, cbool))
+							{
+								proceed_chain_ois.insert(user_oi);
+								if ((uop == OpLogicalEqual && !cbool) || (uop == OpLogicalNotEqual && cbool))
+									polarity = !polarity;
+								cur_id = uops[1];
+								continue;
+							}
+						}
+						chain_ok = false;
+						break;
+					}
+
+					if (!chain_ok || pblk.terminator != SPIRBlock::Select || pblk.condition != cur_id ||
+					    ssa_use_count[cur_id] != 1)
+					{
+						eligible = false;
+						break;
+					}
+
+					BlockID b_cand_entry = polarity ? pblk.true_block : pblk.false_block;
+					BlockID b_done_entry = polarity ? pblk.false_block : pblk.true_block;
+
+					bool is_while_loop = false;
+					BlockID b_stop = 0;
+					BlockID loop_hdr_id = 0;
+					auto lhit = direct_loop_hdr_of.find(ps.bid);
+					if (lhit != direct_loop_hdr_of.end())
+					{
+						const auto &hdr = get<SPIRBlock>(lhit->second);
+						if (hdr.merge == SPIRBlock::MergeLoop && hdr.merge_block == b_done_entry &&
+						    hdr.continue_block != 0)
+						{
+							is_while_loop = true;
+							loop_hdr_id = lhit->second;
+							b_stop = hdr.continue_block;
+						}
+					}
+					if (!is_while_loop)
+					{
+						// Single-call if (Proceed) is allowed in Case A (all_inits_force_opaque):
+						// once all observable side effects and OpPhi merges in cand_blocks are
+						// forbidden below, Vulkan's unspecified BVH traversal order allows every
+						// opaque triangle intersection to be resolved before any candidate pause,
+						// making a single-call if (Proceed) indistinguishable from intersect().
+						if (pblk.merge == SPIRBlock::MergeSelection && pblk.next_block == b_done_entry)
+							b_stop = pblk.next_block;
+						else
+						{
+							eligible = false;
+							break;
+						}
+					}
+					if ((!all_inits_force_opaque || !all_inits_skip_aabbs) && !is_while_loop)
+					{
+						eligible = false;
+						break;
+					}
+
+					// For while-loops, verify loop_hdr_id, pblk, and the continue block have no
+					// loop-carried OpPhi or repeated side effects (since folding Proceed -> false
+					// reduces iteration count from N+1 to 1).
+					if (is_while_loop)
+					{
+						const auto &hdr = get<SPIRBlock>(loop_hdr_id);
+						if (!hdr.phi_variables.empty())
+						{
+							eligible = false;
+							break;
+						}
+						if (ps.bid != loop_hdr_id && (!hdr.ops.empty() || !pblk.phi_variables.empty()))
+						{
+							eligible = false;
+							break;
+						}
+						for (uint32_t oi = 0; oi < uint32_t(pblk.ops.size()); oi++)
+						{
+							if (proceed_chain_ois.count(oi) != 0)
+								continue;
+							const auto &pinst = pblk.ops[oi];
+							auto pop = static_cast<Op>(pinst.op);
+							const uint32_t *pops = stream(pinst);
+							if (is_rq_side_effect_op(pop) || is_ray_query_spirv_op(pop) ||
+							    pop == OpStore || pop == OpFunctionCall)
+							{
+								eligible = false;
+								break;
+							}
+							if (pop == OpLoad)
+							{
+								if (pinst.length >= 4 && (pops[3] & MemoryAccessVolatileMask))
+								{
+									eligible = false;
+									break;
+								}
+								uint32_t lroot = pinst.length >= 3 ? trace_fn_var(pops[2]) : 0u;
+								if (lroot != 0 && has_decoration(lroot, DecorationVolatile))
+								{
+									eligible = false;
+									break;
+								}
+							}
+							else if (pop != OpAccessChain && pop != OpInBoundsAccessChain &&
+							         pop != OpCopyObject && pop != OpArrayLength)
+							{
+								collect_non_literal_op_ids(pinst, f_op_ids);
+								for (uint32_t oid : f_op_ids)
+								{
+									if (is_pointer_typed_id(oid, fn_ssa_res_type))
+									{
+										eligible = false;
+										break;
+									}
+								}
+								if (!eligible)
+									break;
+							}
+						}
+						if (!eligible)
+							break;
+
+						const auto &cblk = get<SPIRBlock>(b_stop);
+						if (!cblk.ops.empty() || !cblk.phi_variables.empty() ||
+						    cblk.terminator != SPIRBlock::Direct || cblk.next_block != loop_hdr_id)
+						{
+							eligible = false;
+							break;
+						}
+					}
+
+					// Collect closed candidate-region blocks from b_cand_entry stopping at b_stop.
+					unordered_set<BlockID> cand_blocks;
+					SmallVector<BlockID> cq;
+					if (b_cand_entry != b_stop)
+					{
+						if (fn_block_set.count(b_cand_entry) && cand_blocks.insert(b_cand_entry).second)
+							cq.push_back(b_cand_entry);
+					}
+					bool region_closed = true;
+					for (size_t ci = 0; ci < cq.size() && region_closed; ci++)
+					{
+						const auto &cblk = get<SPIRBlock>(cq[ci]);
+						if (cblk.terminator == SPIRBlock::Return || cblk.terminator == SPIRBlock::Kill ||
+						    cblk.terminator == SPIRBlock::Unreachable)
+						{
+							region_closed = false;
+							break;
+						}
+						auto visit_cand_succ = [&](BlockID succ) {
+							if (!succ || !fn_block_set.count(succ))
+							{
+								region_closed = false;
+								return;
+							}
+							if (succ == b_stop)
+								return;
+							if (succ == b_done_entry || succ == loop_hdr_id || succ == ps.bid)
+							{
+								region_closed = false;
+								return;
+							}
+							if (cand_blocks.insert(succ).second)
+								cq.push_back(succ);
+						};
+						if (cblk.terminator == SPIRBlock::Direct)
+							visit_cand_succ(cblk.next_block);
+						else if (cblk.terminator == SPIRBlock::Select)
+						{
+							visit_cand_succ(cblk.true_block);
+							visit_cand_succ(cblk.false_block);
+						}
+						else if (cblk.terminator == SPIRBlock::MultiSelect)
+						{
+							visit_cand_succ(cblk.default_block);
+							for (const auto &c : cblk.cases_32bit)
+								visit_cand_succ(c.block);
+							for (const auto &c : cblk.cases_64bit)
+								visit_cand_succ(c.block);
+						}
+						else
+							region_closed = false;
+					}
+					if (!region_closed)
+					{
+						eligible = false;
+						break;
+					}
+
+					// Reject any OpPhi in b_done_entry that observes control flow from cand_blocks
+					// (or from the loop continue block b_stop when is_while_loop).
+					for (const auto &phi : get<SPIRBlock>(b_done_entry).phi_variables)
+					{
+						if (cand_blocks.count(phi.parent) != 0 || (is_while_loop && phi.parent == b_stop))
+						{
+							eligible = false;
+							break;
+						}
+					}
+					if (!eligible)
+						break;
+
+					// Verify zero externally visible side effects inside cand_blocks.
+					auto var_contained_in_cand = [&](uint32_t v) -> bool {
+						if (fn_local_plain_vars.count(v) == 0)
+							return false;
+						for (BlockID ub : var_use_blocks[v])
+						{
+							if (cand_blocks.count(ub) == 0)
+								return false;
+						}
+						return true;
+					};
+
+					bool cand_pure = true;
+					for (BlockID cbid : cand_blocks)
+					{
+						if (!cand_pure)
+							break;
+						const auto &cblk = get<SPIRBlock>(cbid);
+						for (const auto &phi : cblk.phi_variables)
+						{
+							for (BlockID ub : ssa_use_blocks[phi.function_variable])
+							{
+								if (cand_blocks.count(ub) == 0)
+								{
+									cand_pure = false;
+									break;
+								}
+							}
+							if (!cand_pure)
+								break;
+						}
+						if (!cand_pure)
+							break;
+						for (const auto &inst : cblk.ops)
+						{
+							auto op = static_cast<Op>(inst.op);
+							const uint32_t *ops = stream(inst);
+							uint32_t rt = 0, rid = 0;
+							if (instruction_to_result_type(rt, rid, op, ops, inst.length) && rid != 0)
+							{
+								for (BlockID ub : ssa_use_blocks[rid])
+								{
+									if (cand_blocks.count(ub) == 0)
+									{
+										cand_pure = false;
+										break;
+									}
+								}
+								if (!cand_pure)
+									break;
+							}
+
+							if (is_rq_side_effect_op(op))
+							{
+								cand_pure = false;
+								break;
+							}
+							if (is_ray_query_spirv_op(op))
+							{
+								int rq_idx = ray_query_ptr_operand_index(op, inst.length);
+								if (rq_idx < 0 || ops[rq_idx] != vid ||
+								    (op != OpRayQueryGetIntersectionTypeKHR && op != OpRayQueryConfirmIntersectionKHR))
+								{
+									cand_pure = false;
+									break;
+								}
+								continue;
+							}
+							if (op == OpStore && inst.length >= 2)
+							{
+								if (inst.length >= 3 && (ops[2] & MemoryAccessVolatileMask))
+								{
+									cand_pure = false;
+									break;
+								}
+								uint32_t sroot = trace_fn_var(ops[0]);
+								if (sroot == 0 || !var_contained_in_cand(sroot))
+								{
+									cand_pure = false;
+									break;
+								}
+							}
+							else if (op == OpLoad && inst.length >= 3)
+							{
+								if (inst.length >= 4 && (ops[3] & MemoryAccessVolatileMask))
+								{
+									cand_pure = false;
+									break;
+								}
+								uint32_t lroot = trace_fn_var(ops[2]);
+								if (lroot == 0 ||
+								    (fn_local_plain_vars.count(lroot) == 0 && !is_immutable_ro_global_var(lroot)))
+								{
+									cand_pure = false;
+									break;
+								}
+							}
+							else if (op == OpFunctionCall && inst.length >= 3)
+							{
+								unordered_set<uint32_t> written_params;
+								unordered_set<uint32_t> visiting;
+								if (!callee_is_local_only_side_effect_free(ops[2], written_params, visiting, 0))
+								{
+									cand_pure = false;
+									break;
+								}
+								for (uint32_t wi : written_params)
+								{
+									if (3u + wi >= inst.length)
+									{
+										cand_pure = false;
+										break;
+									}
+									uint32_t aroot = trace_fn_var(ops[3u + wi]);
+									if (aroot == 0 || !var_contained_in_cand(aroot))
+									{
+										cand_pure = false;
+										break;
+									}
+								}
+								if (!cand_pure)
+									break;
+							}
+							else if (op != OpAccessChain && op != OpInBoundsAccessChain &&
+							         op != OpCopyObject && op != OpArrayLength)
+							{
+								// Structurally reject any non-whitelisted instruction with a pointer
+								// operand (e.g. OpExtInst Modf/Frexp or other pointer-writing ops).
+								collect_non_literal_op_ids(inst, f_op_ids);
+								for (uint32_t oid : f_op_ids)
+								{
+									if (is_pointer_typed_id(oid, fn_ssa_res_type))
+									{
+										cand_pure = false;
+										break;
+									}
+								}
+								if (!cand_pure)
+									break;
+							}
+						}
+					}
+					if (!cand_pure)
+					{
+						eligible = false;
+						break;
+					}
+
+					// Prove cand_blocks is a strict DAG whenever Proceed() could pause at runtime
+					// (Case B non-opaque triangles, or Case A without RayFlagsSkipAABBsKHR where
+					// procedural AABB candidates still enter cand_blocks).
+					// For Case B (!all_inits_force_opaque), additionally prove every path with
+					// CandidateType == 0 executes OpRayQueryConfirmIntersectionKHR(vid) before
+					// reaching b_stop (with at least one reachable confirmed exit).
+					if (!all_inits_force_opaque || (!all_inits_skip_aabbs && b_cand_entry != b_stop))
+					{
+						if (!all_inits_force_opaque && b_cand_entry == b_stop)
+						{
+							eligible = false;
+							break;
+						}
+						bool dag_ok = true;
+						for (BlockID cbid : cand_blocks)
+						{
+							if (get<SPIRBlock>(cbid).merge == SPIRBlock::MergeLoop)
+							{
+								dag_ok = false;
+								break;
+							}
+						}
+						if (dag_ok)
+						{
+							unordered_map<BlockID, uint8_t> color;
+							std::function<bool(BlockID)> dfs_acyclic = [&](BlockID b) -> bool {
+								color[b] = 1;
+								const auto &blk = get<SPIRBlock>(b);
+								auto check_edge = [&](BlockID succ) -> bool {
+									if (succ == b_stop)
+										return true;
+									if (cand_blocks.count(succ) == 0)
+										return false;
+									uint8_t c = color[succ];
+									if (c == 1)
+										return false;
+									if (c == 0 && !dfs_acyclic(succ))
+										return false;
+									return true;
+								};
+								if (blk.terminator == SPIRBlock::Direct)
+								{
+									if (!check_edge(blk.next_block))
+										return false;
+								}
+								else if (blk.terminator == SPIRBlock::Select)
+								{
+									if (!check_edge(blk.true_block) || !check_edge(blk.false_block))
+										return false;
+								}
+								else if (blk.terminator == SPIRBlock::MultiSelect)
+								{
+									if (!check_edge(blk.default_block))
+										return false;
+									for (const auto &c : blk.cases_32bit)
+										if (!check_edge(c.block))
+											return false;
+									for (const auto &c : blk.cases_64bit)
+										if (!check_edge(c.block))
+											return false;
+								}
+								else
+									return false;
+								color[b] = 2;
+								return true;
+							};
+							if (!dfs_acyclic(b_cand_entry))
+								dag_ok = false;
+						}
+						if (!dag_ok)
+						{
+							eligible = false;
+							break;
+						}
+					}
+					if (!all_inits_force_opaque)
+					{
+
+						// State: (block_id, confirmed) — fail if (b_stop, false) is reachable or
+						// no (b_stop, true) exit is reachable.
+						unordered_set<uint64_t> seen_states;
+						SmallVector<pair<BlockID, bool>> st_q;
+						unordered_set<uint32_t> cand_type_ids;
+						unordered_map<uint32_t, bool> tri_bool_vals;
+						auto state_key = [](BlockID b, bool conf) -> uint64_t {
+							return (uint64_t(uint32_t(b)) << 1) | (conf ? 1ull : 0ull);
+						};
+						seen_states.insert(state_key(b_cand_entry, false));
+						st_q.push_back({ b_cand_entry, false });
+						bool unconfirmed_exit = false;
+						bool saw_confirmed_exit = false;
+						for (size_t si = 0; si < st_q.size() && !unconfirmed_exit; si++)
+						{
+							BlockID cbid = st_q[si].first;
+							bool conf = st_q[si].second;
+							if (cbid == b_stop)
+							{
+								if (!conf)
+									unconfirmed_exit = true;
+								else
+									saw_confirmed_exit = true;
+								continue;
+							}
+							const auto &cblk = get<SPIRBlock>(cbid);
+							for (const auto &inst : cblk.ops)
+							{
+								auto op = static_cast<Op>(inst.op);
+								const uint32_t *ops = stream(inst);
+								if (op == OpRayQueryConfirmIntersectionKHR && inst.length >= 1 && ops[0] == vid)
+								{
+									conf = true;
+								}
+								else if (op == OpRayQueryGetIntersectionTypeKHR && inst.length >= 4 && ops[2] == vid)
+								{
+									uint32_t ik = 0;
+									if (is_non_spec_const_u32(ops[3], ik) && ik == 0u)
+										cand_type_ids.insert(ops[1]);
+								}
+								else if ((op == OpIEqual || op == OpINotEqual) && inst.length >= 4)
+								{
+									uint32_t lhs = ops[2], rhs = ops[3];
+									uint32_t cval = 0;
+									if (cand_type_ids.count(lhs) && is_non_spec_const_u32(rhs, cval))
+										tri_bool_vals[ops[1]] = (op == OpIEqual) ? (cval == 0u) : (cval != 0u);
+									else if (cand_type_ids.count(rhs) && is_non_spec_const_u32(lhs, cval))
+										tri_bool_vals[ops[1]] = (op == OpIEqual) ? (cval == 0u) : (cval != 0u);
+								}
+								else if (op == OpLogicalNot && inst.length >= 3 && tri_bool_vals.count(ops[2]))
+								{
+									tri_bool_vals[ops[1]] = !tri_bool_vals[ops[2]];
+								}
+								else if ((op == OpLogicalEqual || op == OpLogicalNotEqual) && inst.length >= 4)
+								{
+									bool cbool = false;
+									if (tri_bool_vals.count(ops[2]) && is_non_spec_const_bool(ops[3], cbool))
+										tri_bool_vals[ops[1]] = (op == OpLogicalEqual)
+										                            ? (tri_bool_vals[ops[2]] == cbool)
+										                            : (tri_bool_vals[ops[2]] != cbool);
+									else if (tri_bool_vals.count(ops[3]) && is_non_spec_const_bool(ops[2], cbool))
+										tri_bool_vals[ops[1]] = (op == OpLogicalEqual)
+										                            ? (tri_bool_vals[ops[3]] == cbool)
+										                            : (tri_bool_vals[ops[3]] != cbool);
+								}
+							}
+							auto push_st = [&](BlockID succ) {
+								if (succ == b_stop)
+								{
+									if (!conf)
+										unconfirmed_exit = true;
+									else
+										saw_confirmed_exit = true;
+									return;
+								}
+								if (seen_states.insert(state_key(succ, conf)).second)
+									st_q.push_back({ succ, conf });
+							};
+							if (cblk.terminator == SPIRBlock::Direct)
+								push_st(cblk.next_block);
+							else if (cblk.terminator == SPIRBlock::Select)
+							{
+								bool known_b = false;
+								if (tri_bool_vals.count(cblk.condition))
+									push_st(tri_bool_vals[cblk.condition] ? cblk.true_block : cblk.false_block);
+								else if (is_non_spec_const_bool(cblk.condition, known_b))
+									push_st(known_b ? cblk.true_block : cblk.false_block);
+								else
+								{
+									push_st(cblk.true_block);
+									push_st(cblk.false_block);
+								}
+							}
+							else if (cblk.terminator == SPIRBlock::MultiSelect)
+							{
+								if (cand_type_ids.count(cblk.condition))
+								{
+									BlockID zero_blk = cblk.default_block;
+									for (const auto &c : cblk.cases_32bit)
+										if (c.value == 0u)
+											zero_blk = c.block;
+									for (const auto &c : cblk.cases_64bit)
+										if (c.value == 0ull)
+											zero_blk = c.block;
+									push_st(zero_blk);
+								}
+								else
+								{
+									push_st(cblk.default_block);
+									for (const auto &c : cblk.cases_32bit)
+										push_st(c.block);
+									for (const auto &c : cblk.cases_64bit)
+										push_st(c.block);
+								}
+							}
+						}
+						if (!saw_confirmed_exit || unconfirmed_exit)
+						{
+							eligible = false;
+							break;
+						}
+					}
+				}
+
+				if (eligible)
+					stateless_ray_query_vars[vid] = info;
+			}
+		}
+	}
+
+	// Decompose each reachable function containing non-escaped RayQuery variables into exact
+	// emit_block_chain spines and find valid {B_open, B_close} sub-scopes.
+	struct SpineNode
+	{
+		BlockID block_id = 0;
+		SmallVector<BlockID> owned_blocks;
+	};
+	struct Spine
+	{
+		SmallVector<SpineNode> nodes;
+	};
+
+	for (uint32_t fn_id : reachable_funcs)
+	{
+		SmallVector<uint32_t> fn_candidates;
+		for (uint32_t vid : get<SPIRFunction>(fn_id).local_variables)
+		{
+			if (candidate_fn.count(vid) != 0 && candidate_fn[vid] == fn_id && escaped_vars.count(vid) == 0 &&
+			    stateless_ray_query_vars.count(vid) == 0 && !var_access_blocks[vid].empty())
+				fn_candidates.push_back(vid);
+		}
+		if (fn_candidates.empty())
+			continue;
+
+		const auto &fn = get<SPIRFunction>(fn_id);
+		const auto &cfg = get_cfg_for_function(fn_id);
+		unordered_set<BlockID> fn_block_set(begin(fn.blocks), end(fn.blocks));
+
+		SmallVector<Spine> spines;
+		unordered_set<BlockID> visited_in_spines;
+		unordered_map<BlockID, pair<size_t, size_t>> block_to_spine_pos;
+
+		std::function<void(BlockID, const unordered_set<BlockID> &, SmallVector<BlockID> *)> decompose_spine =
+		    [&](BlockID head, const unordered_set<BlockID> &stop_blocks, SmallVector<BlockID> *parent_owned) {
+			    if (!head || !fn_block_set.count(head) || stop_blocks.count(head) || visited_in_spines.count(head))
+				    return;
+
+			    size_t spine_idx = spines.size();
+			    spines.emplace_back();
+			    SmallVector<SpineNode> local_nodes;
+
+			    BlockID cur = head;
+			    while (cur && fn_block_set.count(cur) && !stop_blocks.count(cur) && !visited_in_spines.count(cur))
+			    {
+				    visited_in_spines.insert(cur);
+				    size_t node_idx = local_nodes.size();
+				    local_nodes.emplace_back();
+				    local_nodes.back().block_id = cur;
+				    local_nodes.back().owned_blocks.push_back(cur);
+
+				    const auto &blk = get<SPIRBlock>(cur);
+				    BlockID next_on_spine = 0;
+
+				    if (blk.merge == SPIRBlock::MergeLoop)
+				    {
+					    unordered_set<BlockID> loop_stops = stop_blocks;
+					    loop_stops.insert(cur);
+					    if (blk.merge_block)
+						    loop_stops.insert(blk.merge_block);
+					    if (blk.continue_block)
+						    loop_stops.insert(blk.continue_block);
+
+					    if (blk.next_block)
+						    decompose_spine(blk.next_block, loop_stops, &local_nodes.back().owned_blocks);
+					    if (blk.terminator == SPIRBlock::Select)
+					    {
+						    if (blk.true_block)
+							    decompose_spine(blk.true_block, loop_stops, &local_nodes.back().owned_blocks);
+						    if (blk.false_block)
+							    decompose_spine(blk.false_block, loop_stops, &local_nodes.back().owned_blocks);
+					    }
+					    if (blk.continue_block && blk.continue_block != cur)
+					    {
+						    unordered_set<BlockID> cont_stops = stop_blocks;
+						    cont_stops.insert(cur);
+						    if (blk.merge_block)
+							    cont_stops.insert(blk.merge_block);
+						    decompose_spine(blk.continue_block, cont_stops, &local_nodes.back().owned_blocks);
+					    }
+
+					    if (blk.merge_block && !stop_blocks.count(blk.merge_block) && !is_continue(blk.merge_block))
+						    next_on_spine = blk.merge_block;
+				    }
+				    else if (blk.terminator == SPIRBlock::Select)
+				    {
+					    if (blk.merge == SPIRBlock::MergeSelection)
+					    {
+						    unordered_set<BlockID> inner_stops = stop_blocks;
+						    if (blk.next_block)
+							    inner_stops.insert(blk.next_block);
+						    decompose_spine(blk.true_block, inner_stops, &local_nodes.back().owned_blocks);
+						    decompose_spine(blk.false_block, inner_stops, &local_nodes.back().owned_blocks);
+						    if (blk.next_block && !stop_blocks.count(blk.next_block) &&
+						        !is_loop_break(blk.next_block) && !is_continue(blk.next_block))
+							    next_on_spine = blk.next_block;
+					    }
+					    else
+					    {
+						    decompose_spine(blk.true_block, stop_blocks, &local_nodes.back().owned_blocks);
+						    decompose_spine(blk.false_block, stop_blocks, &local_nodes.back().owned_blocks);
+					    }
+				    }
+				    else if (blk.terminator == SPIRBlock::MultiSelect)
+				    {
+					    if (blk.merge == SPIRBlock::MergeSelection)
+					    {
+						    auto &cases = get_case_list(blk);
+						    unordered_set<BlockID> base_stops = stop_blocks;
+						    if (blk.next_block)
+							    base_stops.insert(blk.next_block);
+
+						    SmallVector<BlockID> targets;
+						    unordered_set<BlockID> target_set;
+						    for (const auto &c : cases)
+						    {
+							    if (c.block && c.block != blk.next_block && !stop_blocks.count(c.block) &&
+							        target_set.insert(c.block).second)
+								    targets.push_back(c.block);
+						    }
+						    if (blk.default_block && blk.default_block != blk.next_block &&
+						        !stop_blocks.count(blk.default_block) &&
+						        target_set.insert(blk.default_block).second)
+						    {
+							    targets.push_back(blk.default_block);
+						    }
+
+						    for (BlockID t : targets)
+						    {
+							    unordered_set<BlockID> case_stops = base_stops;
+							    for (BlockID other : targets)
+							    {
+								    if (other != t)
+									    case_stops.insert(other);
+							    }
+							    decompose_spine(t, case_stops, &local_nodes.back().owned_blocks);
+						    }
+
+						    if (blk.next_block && !stop_blocks.count(blk.next_block) &&
+						        !is_loop_break(blk.next_block) && !is_continue(blk.next_block))
+							    next_on_spine = blk.next_block;
+					    }
+				    }
+				    else if (blk.terminator == SPIRBlock::Direct)
+				    {
+					    if (blk.next_block && blk.next_block != cur && blk.loop_dominator != blk.next_block &&
+					        !stop_blocks.count(blk.next_block) && !is_continue(blk.next_block) &&
+					        !is_break(blk.next_block) && !is_conditional(blk.next_block))
+						    next_on_spine = blk.next_block;
+				    }
+
+				    for (BlockID ob : local_nodes.back().owned_blocks)
+				    {
+					    if (block_to_spine_pos.find(ob) == block_to_spine_pos.end())
+						    block_to_spine_pos[ob] = { spine_idx, node_idx };
+					    if (parent_owned)
+						    parent_owned->push_back(ob);
+				    }
+
+				    cur = next_on_spine;
+			    }
+
+			    spines[spine_idx].nodes = std::move(local_nodes);
+		    };
+
+		unordered_set<BlockID> empty_stops;
+		decompose_spine(fn.entry_block, empty_stops, nullptr);
+
+		// Compute reachable blocks from fn.entry_block in raw CFG so dead unreachable blocks don't pollute checks.
+		unordered_set<BlockID> reachable_blocks;
+		{
+			SmallVector<BlockID> q;
+			if (fn_block_set.count(fn.entry_block) && reachable_blocks.insert(fn.entry_block).second)
+				q.push_back(fn.entry_block);
+			for (size_t qi = 0; qi < q.size(); qi++)
+			{
+				const auto &blk = get<SPIRBlock>(q[qi]);
+				auto push_blk = [&](BlockID target) {
+					if (target && fn_block_set.count(target) && reachable_blocks.insert(target).second)
+						q.push_back(target);
+				};
+				push_blk(blk.next_block);
+				push_blk(blk.true_block);
+				push_blk(blk.false_block);
+				push_blk(blk.default_block);
+				push_blk(blk.merge_block);
+				push_blk(blk.continue_block);
+				for (const auto &c : blk.cases_32bit)
+					push_blk(c.block);
+				for (const auto &c : blk.cases_64bit)
+					push_blk(c.block);
+			}
+		}
+
+		// Record all candidate variables per spine, checking exact SSA & dominated_variables confinement.
+		struct CandidateInterval
+		{
+			uint32_t var_id = 0;
+			size_t spine_idx = 0;
+			size_t open_idx = 0;
+			size_t close_idx = 0;
+		};
+		unordered_map<size_t, SmallVector<CandidateInterval>> spine_candidates;
+
+		for (uint32_t vid : fn_candidates)
+		{
+			const auto &ablocks = var_access_blocks[vid];
+			DominatorBuilder dom_builder(cfg);
+			for (BlockID ab : ablocks)
+			{
+				if (is_continue(ab))
+				{
+					auto hdr_itr = ir.continue_block_to_loop_header.find(ab);
+					if (hdr_itr != end(ir.continue_block_to_loop_header))
+						dom_builder.add_block(hdr_itr->second);
+				}
+				dom_builder.add_block(ab);
+			}
+			dom_builder.lift_continue_block_dominator();
+			BlockID dom_block = dom_builder.get_dominator();
+			if (dom_block)
+			{
+				const auto *block = &get<SPIRBlock>(dom_block);
+				if (may_read_undefined_variable_in_block(*block, vid))
+				{
+					while (block->loop_dominator != BlockID(SPIRBlock::NoDominator))
+						block = &get<SPIRBlock>(block->loop_dominator);
+					if (block->self != dom_block)
+					{
+						dom_builder.add_block(block->self);
+						dom_block = dom_builder.get_dominator();
+					}
+				}
+			}
+
+			if (!dom_block || get<SPIRBlock>(dom_block).merge == SPIRBlock::MergeLoop)
+				continue;
+
+			auto dpos_itr = block_to_spine_pos.find(dom_block);
+			if (dpos_itr == block_to_spine_pos.end())
+				continue;
+			size_t spine_idx = dpos_itr->second.first;
+			size_t open_idx = dpos_itr->second.second;
+			const auto &spine = spines[spine_idx];
+			if (spine.nodes[open_idx].block_id != dom_block)
+				continue;
+
+			size_t init_close_idx = open_idx;
+			bool all_on_spine = true;
+			for (BlockID ab : ablocks)
+			{
+				if (!cfg.get_immediate_dominator(ab))
+					continue;
+				// Find which top-level node of `spine` owns `ab`.
+				bool found_owner = false;
+				for (size_t ni = open_idx; ni < spine.nodes.size(); ni++)
+				{
+					const auto &owned = spine.nodes[ni].owned_blocks;
+					if (find(begin(owned), end(owned), ab) != end(owned))
+					{
+						init_close_idx = std::max(init_close_idx, ni);
+						found_owner = true;
+						break;
+					}
+				}
+				if (!found_owner)
+				{
+					all_on_spine = false;
+					break;
+				}
+			}
+			if (!all_on_spine)
+				continue;
+
+			// Compute tightest valid close_idx >= init_close_idx where zero SSA values /
+			// interior variables defined inside {B_open .. B_close} escape into Outside.
+			size_t close_idx = init_close_idx;
+			bool valid = true;
+			for (;;)
+			{
+				unordered_set<BlockID> region_blocks;
+				unordered_map<BlockID, size_t> post_close_spine_node;
+				for (size_t ni = open_idx; ni <= close_idx; ni++)
+				{
+					for (BlockID ob : spine.nodes[ni].owned_blocks)
+						region_blocks.insert(ob);
+				}
+				for (size_t ni = close_idx + 1; ni < spine.nodes.size(); ni++)
+				{
+					for (BlockID ob : spine.nodes[ni].owned_blocks)
+						post_close_spine_node[ob] = ni;
+				}
+
+				unordered_set<uint32_t> interior_defs;
+				BlockID open_bid = spine.nodes[open_idx].block_id;
+				const auto &fmap = first_rq_op_in_block[vid];
+				auto open_f_itr = fmap.find(open_bid);
+
+				for (size_t ni = open_idx; ni <= close_idx; ni++)
+				{
+					for (BlockID ob : spine.nodes[ni].owned_blocks)
+					{
+						const auto &oblk = get<SPIRBlock>(ob);
+						uint32_t start_oi = 0;
+						if (ob == open_bid)
+							start_oi = (open_f_itr != fmap.end()) ? open_f_itr->second : uint32_t(oblk.ops.size());
+
+						for (uint32_t oi = start_oi; oi < uint32_t(oblk.ops.size()); oi++)
+						{
+							const Instruction &inst = oblk.ops[oi];
+							const uint32_t *ops = stream(inst);
+							uint32_t rt = 0, rid = 0;
+							if (instruction_to_result_type(rt, rid, static_cast<Op>(inst.op), ops, inst.length) &&
+							    rid != 0)
+								interior_defs.insert(rid);
+						}
+
+						if (ob != open_bid)
+						{
+							for (uint32_t dvid : oblk.dominated_variables)
+								interior_defs.insert(dvid);
+							for (uint32_t lvid : oblk.loop_variables)
+								interior_defs.insert(lvid);
+							for (const auto &dt : oblk.declare_temporary)
+								interior_defs.insert(dt.second);
+							for (const auto &dt : oblk.potential_declare_temporary)
+								interior_defs.insert(dt.second);
+						}
+					}
+				}
+
+				bool grew = true;
+				while (grew)
+				{
+					grew = false;
+					for (size_t ni = open_idx; ni <= close_idx; ni++)
+					{
+						for (BlockID ob : spine.nodes[ni].owned_blocks)
+						{
+							const auto &oblk = get<SPIRBlock>(ob);
+							uint32_t start_oi = 0;
+							if (ob == open_bid)
+								start_oi = (open_f_itr != fmap.end()) ? open_f_itr->second : uint32_t(oblk.ops.size());
+
+							for (uint32_t oi = start_oi; oi < uint32_t(oblk.ops.size()); oi++)
+							{
+								const Instruction &inst = oblk.ops[oi];
+								auto op = static_cast<Op>(inst.op);
+								const uint32_t *ops = stream(inst);
+								if ((op == OpStore || op == OpCooperativeMatrixStoreKHR) && inst.length >= 2)
+								{
+									const auto *dst_var = maybe_get<SPIRVariable>(ops[0]);
+									if (dst_var && (dst_var->loop_variable || dst_var->statically_assigned) &&
+									    interior_defs.count(ops[1]) != 0)
+									{
+										if (interior_defs.insert(dst_var->self).second)
+											grew = true;
+									}
+								}
+								else if (op == OpCopyMemory && inst.length >= 2 && ops[0] != ops[1])
+								{
+									const auto *dst_var = maybe_get<SPIRVariable>(ops[0]);
+									if (dst_var && (dst_var->loop_variable || dst_var->statically_assigned))
+									{
+										if (interior_defs.insert(dst_var->self).second)
+											grew = true;
+									}
+								}
+							}
+
+							if (ob != open_bid)
+							{
+								for (const auto &phi : oblk.phi_variables)
+								{
+									const auto *pvar = maybe_get<SPIRVariable>(phi.function_variable);
+									if (pvar && (pvar->loop_variable || pvar->statically_assigned) &&
+									    interior_defs.count(phi.local_variable) != 0)
+									{
+										if (interior_defs.insert(phi.function_variable).second)
+											grew = true;
+									}
+								}
+							}
+						}
+					}
+				}
+
+				size_t needed_close_idx = close_idx;
+				for (BlockID ub : reachable_blocks)
+				{
+					if (region_blocks.count(ub) != 0)
+						continue;
+					const auto &ublk = get<SPIRBlock>(ub);
+					bool reads_interior = false;
+					for (uint32_t lv_id : ublk.loop_variables)
+					{
+						const auto *lvar = maybe_get<SPIRVariable>(lv_id);
+						if (interior_defs.count(lv_id) != 0 ||
+						    (lvar && lvar->static_expression != 0 &&
+						     interior_defs.count(lvar->static_expression) != 0))
+						{
+							reads_interior = true;
+							break;
+						}
+					}
+					for (const auto &phi : ublk.phi_variables)
+					{
+						if (reads_interior)
+							break;
+						const auto *pvar = maybe_get<SPIRVariable>(phi.function_variable);
+						bool deferred_phi_init = pvar && (pvar->loop_variable || pvar->statically_assigned);
+						if (interior_defs.count(phi.function_variable) != 0 ||
+						    ((region_blocks.count(phi.parent) == 0 || deferred_phi_init) &&
+						     interior_defs.count(phi.local_variable) != 0))
+						{
+							reads_interior = true;
+							break;
+						}
+					}
+					if (!reads_interior && ublk.condition && interior_defs.count(ublk.condition) != 0)
+						reads_interior = true;
+					if (!reads_interior && ublk.return_value && interior_defs.count(ublk.return_value) != 0)
+						reads_interior = true;
+					if (!reads_interior)
+					{
+						for (const auto &inst : ublk.ops)
+						{
+							collect_non_literal_op_ids(inst, op_ids);
+							for (uint32_t id : op_ids)
+							{
+								if (interior_defs.count(id) != 0)
+								{
+									reads_interior = true;
+									break;
+								}
+							}
+							if (reads_interior)
+								break;
+						}
+					}
+					if (reads_interior)
+					{
+						auto post_itr = post_close_spine_node.find(ub);
+						if (post_itr == post_close_spine_node.end())
+						{
+							valid = false;
+							break;
+						}
+						needed_close_idx = std::max(needed_close_idx, post_itr->second);
+					}
+				}
+				if (!valid)
+					break;
+				if (needed_close_idx == close_idx)
+					break;
+				close_idx = needed_close_idx;
+			}
+
+			if (valid)
+			{
+				CandidateInterval ci;
+				ci.var_id = vid;
+				ci.spine_idx = spine_idx;
+				ci.open_idx = open_idx;
+				ci.close_idx = close_idx;
+				spine_candidates[spine_idx].push_back(ci);
+			}
+		}
+
+		// Resolve partial overlaps & shared-open-different-close conflicts per spine so LIFO
+		// brace matching in emit_block_chain always holds cleanly.
+		for (auto &kv : spine_candidates)
+		{
+			auto &cands = kv.second;
+			sort(begin(cands), end(cands), [](const CandidateInterval &a, const CandidateInterval &b) {
+				if (a.open_idx != b.open_idx)
+					return a.open_idx < b.open_idx;
+				if (a.close_idx != b.close_idx)
+					return a.close_idx > b.close_idx;
+				return a.var_id < b.var_id;
+			});
+
+			SmallVector<CandidateInterval> accepted;
+			for (const auto &cand : cands)
+			{
+				bool conflict = false;
+				for (const auto &prev : accepted)
+				{
+					bool partial_overlap = (prev.open_idx < cand.open_idx && cand.open_idx <= prev.close_idx &&
+					                        prev.close_idx < cand.close_idx) ||
+					                       (cand.open_idx < prev.open_idx && prev.open_idx <= cand.close_idx &&
+					                        cand.close_idx < prev.close_idx);
+					bool mismatched_same_open = (prev.open_idx == cand.open_idx && prev.close_idx != cand.close_idx);
+					if (partial_overlap || mismatched_same_open)
+					{
+						conflict = true;
+						break;
+					}
+				}
+				if (conflict)
+					continue;
+				accepted.push_back(cand);
+			}
+
+			const auto &spine = spines[kv.first];
+			for (const auto &acc : accepted)
+			{
+				BlockID open_bid = spine.nodes[acc.open_idx].block_id;
+				BlockID close_bid = spine.nodes[acc.close_idx].block_id;
+				auto &var = get<SPIRVariable>(acc.var_id);
+				// Avoid emitting redundant `{ ... }` around the function's own body when the
+				// query opens in entry_block and stays live through the final spine block.
+				bool needs_braces = !(open_bid == fn.entry_block && acc.close_idx + 1 == spine.nodes.size());
+				if (needs_braces)
+					ray_query_scoped_ranges[acc.var_id] = { open_bid, close_bid };
+
+				if (var.storage == StorageClassPrivate)
+				{
+					ray_query_analyzed_private_vars.insert(acc.var_id);
+				}
+				else
+				{
+					for (uint32_t bid : fn.blocks)
+					{
+						if (bid == open_bid)
+							continue;
+						auto &dom = get<SPIRBlock>(bid).dominated_variables;
+						auto dit = find(begin(dom), end(dom), acc.var_id);
+						if (dit != end(dom))
+							dom.erase(dit);
+					}
+				}
+				auto &open_dom = get<SPIRBlock>(open_bid).dominated_variables;
+				if (find(begin(open_dom), end(open_dom), acc.var_id) == end(open_dom))
+					open_dom.push_back(acc.var_id);
+			}
+		}
+	}
 }
 
 void CompilerMSL::analyze_def_before_use()

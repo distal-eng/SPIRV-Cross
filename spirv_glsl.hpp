@@ -745,6 +745,17 @@ protected:
 	void flush_variable_declaration(uint32_t id);
 	void flush_undeclared_variables(SPIRBlock &block);
 	void emit_variable_temporary_copies(const SPIRVariable &var);
+	virtual bool variable_has_analyzed_private_scope(const SPIRVariable &var) const
+	{
+		(void)var;
+		return false;
+	}
+	virtual BlockID get_scoped_variable_close_block(uint32_t var_id, BlockID open_block_id) const
+	{
+		(void)var_id;
+		(void)open_block_id;
+		return 0;
+	}
 
 	virtual void emit_hoisted_temporary_side_declarations(uint32_t, uint32_t)
 	{
@@ -1011,6 +1022,8 @@ protected:
 	void rewrite_load_for_wrapped_row_major(std::string &expr, TypeID loaded_type, ID ptr);
 
 	uint32_t statement_count = 0;
+	SmallVector<BlockID> *active_lifetime_close_blocks = nullptr;
+	BlockID active_chain_block_id = 0;
 
 	inline bool is_legacy() const
 	{

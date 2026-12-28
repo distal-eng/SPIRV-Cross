@@ -1251,6 +1251,21 @@ protected:
 
 	// GCC workaround of lambdas calling protected functions (for older GCC versions)
 	std::string variable_decl(const SPIRType &type, const std::string &name, uint32_t id = 0) override;
+	std::string variable_decl(const SPIRVariable &variable) override;
+
+	// Metal's intersection_query neither stores the ray flags it was reset
+	// with nor tolerates being wrapped (opaque type: no inheritance, no struct fields), so
+	// OpRayQueryGetRayFlagsKHR — whose value the CTS supplies at RUNTIME through a UBO —
+	// is lowered through a parallel `uint <name>_spv_flags` shadow variable co-declared
+	// with each plain ray-query variable and written at OpRayQueryInitializeKHR. Gated on
+	// the module actually containing the getter (uses_ray_query_get_flags, set during
+	// preprocessing) so every other ray-query module emits exactly as before. Shapes the
+	// shadow cannot follow (queries in arrays, reached through function parameters, or
+	// used outside the entry function) throw structured errors, never emit garbage.
+	bool uses_ray_query_get_flags = false;
+	std::unordered_set<uint32_t> declared_ray_query_shadows;
+	std::string ray_query_flags_shadow(uint32_t query_ptr_id, const char *op);
+	bool ray_query_param_needs_flags_shadow(const SPIRFunction::Parameter &arg) const;
 
 	std::string image_type_glsl(const SPIRType &type, uint32_t id, bool member) override;
 	std::string sampler_type(const SPIRType &type, uint32_t id, bool member);
@@ -1270,6 +1285,10 @@ protected:
 	// Sound Def-Before-Use analysis for StorageClassFunction array OpVariables.
 	std::unordered_set<uint32_t> def_before_use_initialized_vars;
 	void analyze_def_before_use();
+	// Tight C++ scope placement for non-escaping RayQuery variables so Metal
+	// emits air.deallocate_intersection_query immediately after the last RayQuery use.
+	std::unordered_set<uint32_t> ray_query_analyzed_private_vars;
+	std::unordered_map<uint32_t, std::pair<BlockID, BlockID>> ray_query_scoped_ranges;
 	// Wave M (Rank #2): stateless raytracing::intersector promotion for non-escaping plain
 	// RayQuery variables whose traversal requires no candidate interaction.
 	struct StatelessRayQueryInfo
@@ -1281,6 +1300,9 @@ protected:
 		bool needs_t_committed = false;
 	};
 	std::unordered_map<uint32_t, StatelessRayQueryInfo> stateless_ray_query_vars;
+	void analyze_ray_query_scoping();
+	bool variable_has_analyzed_private_scope(const SPIRVariable &var) const override;
+	BlockID get_scoped_variable_close_block(uint32_t var_id, BlockID open_block_id) const override;
 	std::unordered_set<uint32_t> collect_reachable_functions() const;
 
 	std::string unpack_expression_type(std::string expr_str, const SPIRType &type, uint32_t physical_type_id,

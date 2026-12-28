@@ -398,6 +398,8 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	statement_count = 0;
 	indent = 0;
 	current_loop_level = 0;
+	active_lifetime_close_blocks = nullptr;
+	active_chain_block_id = 0;
 }
 
 void CompilerGLSL::remap_pls_variables()
@@ -13054,6 +13056,28 @@ void CompilerGLSL::flush_variable_declaration(uint32_t id)
 	auto *var = maybe_get<SPIRVariable>(id);
 	if (var && var->deferred_declaration)
 	{
+		BlockID close_block = 0;
+		if (active_lifetime_close_blocks && active_chain_block_id)
+			close_block = get_scoped_variable_close_block(var->self, active_chain_block_id);
+		if (close_block)
+		{
+			auto &open_block = get<SPIRBlock>(active_chain_block_id);
+			for (uint32_t co_id : open_block.dominated_variables)
+			{
+				if (co_id == var->self)
+					continue;
+				auto *co_var = maybe_get<SPIRVariable>(co_id);
+				if (co_var && co_var->deferred_declaration &&
+				    get_scoped_variable_close_block(co_id, active_chain_block_id) == 0)
+				{
+					flush_variable_declaration(co_id);
+				}
+			}
+
+			begin_scope();
+			active_lifetime_close_blocks->push_back(close_block);
+		}
+
 		string initializer;
 		if (options.force_zero_initialized_variables &&
 		    (var->storage == StorageClassFunction || var->storage == StorageClassGeneric ||
@@ -20328,13 +20352,36 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 
 void CompilerGLSL::emit_block_chain(SPIRBlock &block)
 {
+	SmallVector<BlockID> close_blocks;
+	ValueSaver<SmallVector<BlockID> *> close_saver(active_lifetime_close_blocks);
+	ValueSaver<BlockID> chain_block_saver(active_chain_block_id);
+	active_lifetime_close_blocks = &close_blocks;
+	active_chain_block_id = block.self;
 	SmallVector<BlockID> cleanup_stack;
 	BlockID next_block = emit_block_chain_inner(block);
+	while (!close_blocks.empty() && close_blocks.back() == block.self)
+	{
+		end_scope();
+		close_blocks.pop_back();
+	}
 
 	while (next_block != 0)
 	{
 		cleanup_stack.push_back(next_block);
-		next_block = emit_block_chain_inner(get<SPIRBlock>(next_block));
+		active_chain_block_id = next_block;
+		BlockID current_block_id = next_block;
+		next_block = emit_block_chain_inner(get<SPIRBlock>(current_block_id));
+		while (!close_blocks.empty() && close_blocks.back() == current_block_id)
+		{
+			end_scope();
+			close_blocks.pop_back();
+		}
+	}
+
+	while (!close_blocks.empty())
+	{
+		end_scope();
+		close_blocks.pop_back();
 	}
 
 	while (!cleanup_stack.empty())
