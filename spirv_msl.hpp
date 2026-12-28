@@ -310,6 +310,11 @@ static const uint32_t kMaxArgumentBuffers = 8;
 // constant true for the slab companion PSO, and leaves it undefined/false for the plain PSO.
 // A module spec constant with this SpecId throws at compile (index collision).
 static const uint32_t kMeshSlabFunctionConstantID = 65500;
+
+// Special constant used in a MSLResourceBinding binding
+// element to indicate the argument buffer id of a set's sampler records array (see add_dynamic_sampler_record()).
+static const uint32_t kSamplerRecordsBufferBinding = ~(4u);
+
 // Decompiles SPIR-V to Metal Shading Language
 class CompilerMSL : public CompilerGLSL
 {
@@ -946,6 +951,34 @@ public:
 		uint32_t vertex_bounds_buffer_index = 0;
 		uint32_t vertex_bounds_count = 0;
 
+		// Emulates sampler min/max reduction (VkSamplerReductionModeCreateInfo) where a device cannot apply it to a
+		// sampler. Requires MSL 2.2 on macOS and MSL 2.3 on iOS. Each sampler binding's record source is declared with
+		// add_dynamic_sampler_record() or add_constant_sampler_record(). Lowered: OpImageSample{Implicit,Explicit}Lod on
+		// 2D, 2D array, 3D and cube images (except cube arrays with emulate_cube_array), and on 1D images with
+		// texture_1D_as_2D; OpImageSampleProj{Implicit,Explicit}Lod on the non-cube forms. Never lowered: Dref, gather,
+		// fetch, sparse and multisampled sites, constexpr samplers, and samplers reached through spvDynamicImageSampler.
+		// Sites through a function's own sampler parameter are always lowered; callers pass a (0, 0) record for
+		// undeclared and constexpr samplers.
+		// A dynamic record's mode is tested at run time. Where a non-uniform sampler array index selects records with
+		// and without a reduction mode within one derivative group, implicit-LOD sites through it are in non-uniform
+		// control flow and their LOD is undefined there.
+		bool emulate_sampler_reduction = false;
+
+		// Buffer index of the per-stage sampler records array read by descriptor sets that do not use argument
+		// buffers (or by all descriptor sets when sampler_records_per_stage_buffer is enabled). See
+		// needs_sampler_records_buffer().
+		uint32_t sampler_records_buffer_index = 16;
+
+		// When set, descriptor sets that use argument buffers also read dynamic sampler records from the per-stage
+		// sampler records buffer at sampler_records_buffer_index rather than from an argument buffer member at
+		// kSamplerRecordsBufferBinding.
+		bool sampler_records_per_stage_buffer = false;
+
+		// Emulates VkSamplerCreateInfo::mipLodBias where native sampler LOD bias is unavailable or overridden.
+		// Reads the bias field (bits 16-31 of word1, signed 8.8 fixed point) from the same sampler record table
+		// and folds it into sample LOD, bias, gradient, fragment implicit sample, and OpImageQueryLod operands.
+		bool emulate_sampler_lod_bias = false;
+
 		// Enables fragment shader PerVertexKHR stage inputs lowered via Metal 4 vertex_value<T> (requires MSL 4.0+).
 		bool enable_per_vertex_inputs = false;
 
@@ -1148,6 +1181,14 @@ public:
 		return uses_emulated_atomic64 && !emulated_atomic64_beyond_min_max;
 	}
 
+	// Provide feedback to calling API to allow it to pass the per-stage sampler records
+	// buffer.
+	// Only meaningful after compile().
+	bool needs_sampler_records_buffer() const
+	{
+		return sampler_records_buffer_id != 0;
+	}
+
 	// Provide feedback to calling API to allow it to bind the 128B device zero buffer
 	// for branchless device SSBO robustBufferAccess loads (spvRobustZeroBuf).
 	// Only meaningful after compile().
@@ -1268,6 +1309,29 @@ public:
 	// Returns true after compile() iff any added dynamic-offset buffer binding
 	// corresponds to an active, non-hidden resource variable in this entry point.
 	bool has_active_dynamic_buffer() const;
+
+	// desc_set and binding are the SPIR-V descriptor set and binding of a sampler or combined image sampler.
+	// With emulate_sampler_reduction, sites through it read their record (a uint2) at element index + array
+	// element of spvSamplerRecords: in the argument buffer of desc_set, at the id of the MSLResourceBinding whose
+	// binding is kSamplerRecordsBufferBinding, or, for a discrete set (or when sampler_records_per_stage_buffer is
+	// enabled), in the buffer at sampler_records_buffer_index.
+	// A record is two words:
+	// - word0 bits 0-15 and 16-31: minLod and maxLod, each unsigned 8.8 fixed point and required to be a multiple
+	//   of 1/64. A maxLod below minLod reads as minLod.
+	// - word1 bits 0-1: the mode, as VkSamplerReductionMode: 0 for the original sample (weighted
+	//   average), 1 for MIN and 2 for MAX; 3 is reserved.
+	// - word1 bits 2, 3 and 4: set for a LINEAR mag, min and mip filter.
+	// - word1 bit 5: set for unnormalized coordinates.
+	// - word1 bits 6-8, 9-11 and 12-14: the U, V and W address modes, as VkSamplerAddressMode.
+	// - word1 bit 15: reserved, zero.
+	// - word1 bits 16-31: mipLodBias as signed 8.8 fixed point, rounded up.
+	// The record's bias plus a shader bias is clamped to [-15.999, 15.999].
+	void add_dynamic_sampler_record(uint32_t desc_set, uint32_t binding, uint32_t index);
+
+	// As add_dynamic_sampler_record(), but the record is the literal (word0, word1); for a single sampler only.
+	// A record whose mode field (word1 bits 0-1) is zero leaves sites unchanged.
+	void add_constant_sampler_record(uint32_t desc_set, uint32_t binding, uint32_t word0, uint32_t word1);
+
 	// desc_set and binding are the SPIR-V descriptor set and binding of a buffer resource
 	// in this shader. This function marks that resource as an inline uniform block
 	// (VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK_EXT). This function only has any effect if argument buffers
@@ -1426,6 +1490,14 @@ protected:
 		// It is very important that this come before *Swizzle, to ensure it's emitted before them.
 		SPVFuncImplGetSwizzle,
 		SPVFuncImplTextureSwizzle,
+		SPVFuncImplSampleReduceCore,
+		SPVFuncImplSampleReduceCube,
+		SPVFuncImplSampleReduceLevel,
+		SPVFuncImplSampleReduceImplicit,
+		SPVFuncImplSampleReduceBias,
+		SPVFuncImplSampleReduceGrad,
+		SPVFuncImplSampleReduceRecMinLod,
+		SPVFuncImplQueryLodBias,
 		SPVFuncImplGatherReturn,
 		SPVFuncImplGatherCompareReturn,
 		SPVFuncImplGatherSwizzle,
@@ -2144,6 +2216,8 @@ protected:
 	// `as_scalar` selects the record's byte-range word (`.x`) rather than the
 	// whole `spvDescMeta` record, for the callers that want a size and not a reference.
 	std::string to_buffer_size_expression(uint32_t id, bool as_scalar = false);
+	std::string to_sampler_record_param_name(uint32_t id);
+	std::string to_sampler_record_expression(uint32_t id);
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
 	bool is_ray_tracing_stage() const;
@@ -2278,6 +2352,8 @@ protected:
 	uint32_t build_constant_uint_array_pointer();
 	// The same, with the 8-byte `spvDescMeta` record as its element.
 	uint32_t build_constant_desc_meta_array_pointer();
+	uint32_t build_uint2_array_pointer_type();
+	uint32_t build_constant_uint2_array_pointer();
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();
 
@@ -2309,6 +2385,7 @@ protected:
 	uint32_t buffer_size_buffer_id = 0;
 	// The vertex-input bounds table (Options::vertex_input_robustness).
 	uint32_t vertex_bounds_buffer_id = 0;
+	uint32_t sampler_records_buffer_id = 0;
 	uint32_t robust_zero_buffer_id = 0;
 	uint32_t view_mask_buffer_id = 0;
 	uint32_t draw_index_buffer_id = 0;
@@ -2528,6 +2605,7 @@ protected:
 	std::string patch_stage_out_var_name = "patchOut";
 	std::string sampler_name_suffix = "Smplr";
 	std::string swizzle_name_suffix = "Swzl";
+	std::string sampler_record_name_suffix = "Rec";
 	std::string buffer_size_name_suffix = "BufferSize";
 	std::string plane_name_suffix = "Plane";
 	std::string input_wg_var_name = "gl_in";
@@ -3185,6 +3263,25 @@ protected:
 	};
 	std::map<SetBindingPair, DynamicBuffer> buffers_requiring_dynamic_offset;
 
+	// Where the sampler reduction record of a sampler or combined image sampler comes from.
+	struct SamplerRecordSource
+	{
+		enum Kind
+		{
+			None,
+			Constant,
+			Dynamic,
+			Parameter
+		};
+		Kind kind = None;
+		uint32_t index = 0;
+		uint32_t word0 = 0;
+		uint32_t word1 = 0;
+	};
+	std::unordered_map<SetBindingPair, SamplerRecordSource, InternalHasher> sampler_record_sources;
+	std::unordered_set<uint32_t> active_sampler_record_vars;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> active_sampler_record_func_globals;
+	std::unordered_set<uint32_t> active_sampler_record_params;
 	std::unordered_set<uint32_t> active_sampler_record_ids;
 	std::unordered_set<uint32_t> active_sampler_record_return_funcs;
 	std::unordered_set<uint32_t> explicit_sampler_param_ids;
@@ -3198,12 +3295,29 @@ protected:
 	std::unordered_map<uint32_t, std::string> sampler_record_expr_overrides;
 	std::unordered_map<uint32_t, std::string> sampler_record_var_overrides;
 	std::unordered_map<uint32_t, std::string> sampler_const_array_record_names;
+	std::unordered_map<uint32_t, uint32_t> active_sampler_record_var_usage_flags;
 	std::unordered_set<uint32_t> swizzle_pointer_temporaries;
 	std::unordered_set<std::string> swizzle_pointer_names;
+	bool uses_sampler_records() const
+	{
+		return msl_options.emulate_sampler_reduction || msl_options.emulate_sampler_lod_bias;
+	}
+	enum SamplerRecordUsageFlagBits : uint32_t
+	{
+		kSamplerRecordUsageReduction = 1u << 0,
+		kSamplerRecordUsageLodBias   = 1u << 1,
+		kSamplerRecordUsageQueryLod  = 1u << 2,
+	};
+	void analyze_sampler_record_usage();
+	void finalize_sampler_record_alias_params();
+	uint32_t instruction_sampler_record_usage_flags(const Instruction &i, const SPIRType &imgtype) const;
+	bool instruction_uses_sampler_record(const Instruction &i, const SPIRType &imgtype) const;
 	uint32_t unwrap_sampler_id(uint32_t id) const;
 	uint32_t resolve_sampler_backing_id(uint32_t id);
 	bool sampler_function_returns_record(const SPIRFunction &func) const;
 	std::string to_sampler_record_value_expression(uint32_t id);
+	SamplerRecordSource get_sampler_record_source(uint32_t id, uint32_t func_id = 0);
+	bool is_dynamic_sampler_record_variable(const SPIRVariable &var);
 
 	// Reachable image write/alias analysis and intra-BB spvImageFence coalescing.
 	struct FencedImageKey
@@ -3526,6 +3640,21 @@ protected:
 	                             SmallVector<uint64_t> &out_masks) const;
 	bool try_format_smod_pow2(uint32_t result_type_id, uint32_t lhs_id, uint32_t rhs_id, std::string &out_expr);
 	bool try_emit_smod_pow2(uint32_t result_type, uint32_t result_id, uint32_t lhs_id, uint32_t rhs_id);
+
+	// A sample lowered to a sampler reduction helper.
+	struct SamplerReduceSite
+	{
+		SPVFuncImpl family = SPVFuncImplNone;
+		std::string record;
+		bool record_is_constant = false;
+		bool has_min_lod = false;
+	};
+	SamplerReduceSite sampler_reduce_site;
+	SamplerReduceSite get_sampler_reduce_site(const Instruction &i);
+	std::string to_sampler_reduce_texture_op(const Instruction &i, bool sparse, bool *forward,
+	                                         SmallVector<uint32_t> &inherited_expressions,
+	                                         const SamplerReduceSite &site);
+
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;
@@ -3542,6 +3671,7 @@ protected:
 	uint32_t argument_buffer_device_storage_mask = 0;
 	uint32_t argument_buffer_sized_buffer_mask = 0;
 	std::unordered_map<uint32_t, std::string> argbuf_var_base_name;
+	std::unordered_set<uint32_t> constexpr_sampler_callee_params;
 
 	bool is_sized_buffer_descriptor_set(uint32_t desc_set) const;
 	bool is_sized_buffer_descriptor_var(const SPIRVariable &var) const;

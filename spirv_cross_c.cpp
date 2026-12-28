@@ -784,6 +784,23 @@ spvc_result spvc_compiler_options_set_uint(spvc_compiler_options options, spvc_c
 	case SPVC_COMPILER_OPTION_MSL_FORCE_FRAGMENT_WITH_SIDE_EFFECTS_EXECUTION:
 		options->msl.force_fragment_with_side_effects_execution = value != 0;
 		break;
+
+	case SPVC_COMPILER_OPTION_MSL_EMULATE_SAMPLER_REDUCTION:
+		options->msl.emulate_sampler_reduction = value != 0;
+		break;
+
+	case SPVC_COMPILER_OPTION_MSL_SAMPLER_RECORDS_BUFFER_INDEX:
+		options->msl.sampler_records_buffer_index = value;
+		break;
+
+	case SPVC_COMPILER_OPTION_MSL_SAMPLER_RECORDS_PER_STAGE_BUFFER:
+		options->msl.sampler_records_per_stage_buffer = value != 0;
+		break;
+
+	case SPVC_COMPILER_OPTION_MSL_EMULATE_SAMPLER_LOD_BIAS:
+		options->msl.emulate_sampler_lod_bias = value != 0;
+		break;
+
 	case SPVC_COMPILER_OPTION_MSL_ENABLE_PER_VERTEX_INPUTS:
 		options->msl.enable_per_vertex_inputs = value != 0;
 		break;
@@ -1188,6 +1205,23 @@ spvc_bool spvc_compiler_msl_needs_buffer_size_buffer(spvc_compiler compiler)
 #endif
 }
 
+spvc_bool spvc_compiler_msl_needs_sampler_records_buffer(spvc_compiler compiler)
+{
+#if SPIRV_CROSS_C_API_MSL
+	if (compiler->backend != SPVC_BACKEND_MSL)
+	{
+		compiler->context->report_error("MSL function used on a non-MSL backend.");
+		return SPVC_FALSE;
+	}
+
+	auto &msl = *static_cast<CompilerMSL *>(compiler->compiler.get());
+	return msl.needs_sampler_records_buffer() ? SPVC_TRUE : SPVC_FALSE;
+#else
+	compiler->context->report_error("MSL function used on a non-MSL backend.");
+	return SPVC_FALSE;
+#endif
+}
+
 spvc_bool spvc_compiler_msl_needs_aux_buffer(spvc_compiler compiler)
 {
 	return spvc_compiler_msl_needs_swizzle_buffer(compiler);
@@ -1436,6 +1470,51 @@ spvc_result spvc_compiler_msl_add_dynamic_buffer(spvc_compiler compiler, unsigne
 	(void)binding;
 	(void)desc_set;
 	(void)index;
+	compiler->context->report_error("MSL function used on a non-MSL backend.");
+	return SPVC_ERROR_INVALID_ARGUMENT;
+#endif
+}
+
+spvc_result spvc_compiler_msl_add_dynamic_sampler_record(spvc_compiler compiler, unsigned desc_set, unsigned binding,
+                                                         unsigned index)
+{
+#if SPIRV_CROSS_C_API_MSL
+	if (compiler->backend != SPVC_BACKEND_MSL)
+	{
+		compiler->context->report_error("MSL function used on a non-MSL backend.");
+		return SPVC_ERROR_INVALID_ARGUMENT;
+	}
+
+	auto &msl = *static_cast<CompilerMSL *>(compiler->compiler.get());
+	msl.add_dynamic_sampler_record(desc_set, binding, index);
+	return SPVC_SUCCESS;
+#else
+	(void)binding;
+	(void)desc_set;
+	(void)index;
+	compiler->context->report_error("MSL function used on a non-MSL backend.");
+	return SPVC_ERROR_INVALID_ARGUMENT;
+#endif
+}
+
+spvc_result spvc_compiler_msl_add_constant_sampler_record(spvc_compiler compiler, unsigned desc_set, unsigned binding,
+                                                          unsigned word0, unsigned word1)
+{
+#if SPIRV_CROSS_C_API_MSL
+	if (compiler->backend != SPVC_BACKEND_MSL)
+	{
+		compiler->context->report_error("MSL function used on a non-MSL backend.");
+		return SPVC_ERROR_INVALID_ARGUMENT;
+	}
+
+	auto &msl = *static_cast<CompilerMSL *>(compiler->compiler.get());
+	msl.add_constant_sampler_record(desc_set, binding, word0, word1);
+	return SPVC_SUCCESS;
+#else
+	(void)binding;
+	(void)desc_set;
+	(void)word0;
+	(void)word1;
 	compiler->context->report_error("MSL function used on a non-MSL backend.");
 	return SPVC_ERROR_INVALID_ARGUMENT;
 #endif

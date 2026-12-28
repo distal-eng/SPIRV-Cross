@@ -41,7 +41,7 @@ extern "C" {
 /* Bumped if ABI or API breaks backwards compatibility. */
 #define SPVC_C_API_VERSION_MAJOR 0
 /* Bumped if APIs or enumerations are added in a backwards compatible way. */
-#define SPVC_C_API_VERSION_MINOR 70
+#define SPVC_C_API_VERSION_MINOR 71
 /* Bumped if internal implementation details change. */
 #define SPVC_C_API_VERSION_PATCH 0
 
@@ -419,6 +419,7 @@ SPVC_PUBLIC_API void spvc_msl_resource_binding_init_2(spvc_msl_resource_binding_
 #define SPVC_MSL_SWIZZLE_BUFFER_BINDING (~(1u))
 #define SPVC_MSL_BUFFER_SIZE_BUFFER_BINDING (~(2u))
 #define SPVC_MSL_ARGUMENT_BUFFER_BINDING (~(3u))
+#define SPVC_MSL_SAMPLER_RECORDS_BUFFER_BINDING (~(4u))
 
 /* Obsolete. Sticks around for backwards compatibility. */
 #define SPVC_MSL_AUX_BUFFER_STRUCT_VERSION 1
@@ -756,6 +757,10 @@ typedef enum spvc_compiler_option
 
 	SPVC_COMPILER_OPTION_HLSL_USER_SEMANTIC = 94 | SPVC_COMPILER_OPTION_HLSL_BIT,
 
+	SPVC_COMPILER_OPTION_MSL_EMULATE_SAMPLER_REDUCTION = 95 | SPVC_COMPILER_OPTION_MSL_BIT,
+	SPVC_COMPILER_OPTION_MSL_SAMPLER_RECORDS_BUFFER_INDEX = 96 | SPVC_COMPILER_OPTION_MSL_BIT,
+	SPVC_COMPILER_OPTION_MSL_SAMPLER_RECORDS_PER_STAGE_BUFFER = 97 | SPVC_COMPILER_OPTION_MSL_BIT,
+	SPVC_COMPILER_OPTION_MSL_EMULATE_SAMPLER_LOD_BIAS = 98 | SPVC_COMPILER_OPTION_MSL_BIT,
 	SPVC_COMPILER_OPTION_MSL_ENABLE_PER_VERTEX_INPUTS = 99 | SPVC_COMPILER_OPTION_MSL_BIT,
 	SPVC_COMPILER_OPTION_MSL_AGX_SANITIZE_INFINITE_POSITION_W = 100 | SPVC_COMPILER_OPTION_MSL_BIT,
 	SPVC_COMPILER_OPTION_MSL_FORCE_POSITION_INVARIANT = 101 | SPVC_COMPILER_OPTION_MSL_BIT,
@@ -860,6 +865,7 @@ SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_is_rasterization_disabled(spvc_compi
 SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_aux_buffer(spvc_compiler compiler);
 SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_swizzle_buffer(spvc_compiler compiler);
 SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_buffer_size_buffer(spvc_compiler compiler);
+SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_sampler_records_buffer(spvc_compiler compiler);
 
 SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_output_buffer(spvc_compiler compiler);
 SPVC_PUBLIC_API spvc_bool spvc_compiler_msl_needs_patch_output_buffer(spvc_compiler compiler);
@@ -903,6 +909,10 @@ SPVC_PUBLIC_API unsigned spvc_compiler_msl_get_automatic_resource_binding(spvc_c
 SPVC_PUBLIC_API unsigned spvc_compiler_msl_get_automatic_resource_binding_secondary(spvc_compiler compiler, spvc_variable_id id);
 
 SPVC_PUBLIC_API spvc_result spvc_compiler_msl_add_dynamic_buffer(spvc_compiler compiler, unsigned desc_set, unsigned binding, unsigned index);
+
+/* See CompilerMSL::add_dynamic_sampler_record() in spirv_msl.hpp for the sampler reduction record layout. */
+SPVC_PUBLIC_API spvc_result spvc_compiler_msl_add_dynamic_sampler_record(spvc_compiler compiler, unsigned desc_set, unsigned binding, unsigned index);
+SPVC_PUBLIC_API spvc_result spvc_compiler_msl_add_constant_sampler_record(spvc_compiler compiler, unsigned desc_set, unsigned binding, unsigned word0, unsigned word1);
 
 SPVC_PUBLIC_API spvc_result spvc_compiler_msl_add_inline_uniform_block(spvc_compiler compiler, unsigned desc_set, unsigned binding);
 

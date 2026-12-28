@@ -602,6 +602,16 @@ struct Remap
 	unsigned components;
 };
 
+struct MSLSamplerRecordArg
+{
+	uint32_t desc_set = 0;
+	uint32_t binding = 0;
+	bool constant = false;
+	uint32_t index = 0;
+	uint32_t word0 = 0;
+	uint32_t word1 = 0;
+};
+
 struct VariableTypeRemap
 {
 	string variable_name;
@@ -735,10 +745,14 @@ struct CLIArguments
 	SmallVector<pair<uint32_t, uint32_t>> msl_inline_uniform_blocks;
 	SmallVector<pair<uint32_t, uint32_t>> msl_subpass_input_color_maps;
 	SmallVector<pair<uint32_t, uint32_t>> msl_frag_output_color_maps;
+	bool msl_emulate_sampler_reduction = false;
+	bool msl_emulate_sampler_lod_bias = false;
+	bool msl_sampler_records_per_stage_buffer = false;
 	bool msl_enable_per_vertex_inputs = false;
 	bool msl_device_robust_zero = false;
 	uint32_t msl_robust_zero_buffer_index = 15;
 	bool msl_subgroup_ballot_32bit = false;
+	SmallVector<MSLSamplerRecordArg> msl_sampler_records;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_inputs;
 	SmallVector<MSLShaderInterfaceVariable> msl_shader_outputs;
 	SmallVector<PLSArg> pls_in;
@@ -946,6 +960,18 @@ static void print_help_msl()
 	                "\t\tThe offset is applied in the shader with pointer arithmetic.\n"
 	                "\t\tUseful for argument buffers where it is non-trivial to apply dynamic offset otherwise.\n"
 	                "\t[--msl-inline-uniform-block <set index> <binding>]:\n\t\tIn argument buffers, mark an UBO as being an inline uniform block which is embedded into the argument buffer itself.\n"
+	                "\t[--msl-emulate-sampler-reduction]:\n\t\tEmulate sampler min/max reduction for bindings given by the two options below.\n"
+	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
+	                "\t[--msl-emulate-sampler-lod-bias]:\n\t\tEmulate VkSamplerCreateInfo::mipLodBias using sampler records.\n"
+	                "\t\tRequires MSL 2.2 on macOS and MSL 2.3 on iOS.\n"
+	                "\t[--msl-enable-per-vertex-inputs]:\n\t\tEnable PerVertexKHR fragment inputs lowered via Metal 4 vertex_value<T>.\n"
+	                "\t\tRequires MSL 4.0 and above.\n"
+	                "\t[--msl-device-robust-zero]:\n\t\tBind a 128B device zero buffer (spvRobustZeroBuf) for branchless SSBO robustBufferAccess loads <= 128B.\n"
+	                "\t[--msl-robust-zero-buffer-index <index>]:\n\t\tMetal buffer slot index for spvRobustZeroBuf (default 15).\n"
+	                "\t[--msl-subgroup-ballot-32bit]:\n\t\tNarrow local ballot variables and ballot helpers to 32-bit uint when subgroup width <= 32.\n"
+	                "\t[--msl-sampler-records-per-stage-buffer]:\n\t\tRead dynamic sampler reduction records from the per-stage spvSamplerRecords buffer even for argument buffer descriptor sets.\n"
+	                "\t[--msl-dynamic-sampler-record <set index> <binding> <index>]:\n\t\tThe binding's sampler reduction records are read at <index> of spvSamplerRecords.\n\t\tSee CompilerMSL::add_dynamic_sampler_record() in spirv_msl.hpp for the record layout.\n"
+	                "\t[--msl-constant-sampler-record <set index> <binding> <word0> <word1>]:\n\t\tThe binding's sampler reduction record is the constant (word0, word1).\n\t\tSee CompilerMSL::add_dynamic_sampler_record() in spirv_msl.hpp for the record layout.\n"
 	                "\t[--msl-decoration-binding]:\n\t\tUse SPIR-V bindings directly as MSL bindings.\n"
 	                "\t\tThis does not work in the general case as there is no descriptor set support, and combined image samplers are split up.\n"
 	                "\t\tHowever, if the shader author knows of binding limitations, this option will avoid the need for reflection on Metal side.\n"
@@ -1397,10 +1423,13 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		msl_opts.auto_disable_rasterization = args.msl_auto_disable_rasterization;
 		msl_opts.enable_point_size_default = args.msl_enable_point_size_default;
 		msl_opts.default_point_size = args.msl_default_point_size;
+		msl_opts.emulate_sampler_reduction = args.msl_emulate_sampler_reduction;
+		msl_opts.emulate_sampler_lod_bias = args.msl_emulate_sampler_lod_bias;
 		msl_opts.enable_per_vertex_inputs = args.msl_enable_per_vertex_inputs;
 		msl_opts.enable_device_robust_zero = args.msl_device_robust_zero;
 		msl_opts.robust_zero_buffer_index = args.msl_robust_zero_buffer_index;
 		msl_opts.subgroup_ballot_32bit = args.msl_subgroup_ballot_32bit;
+		msl_opts.sampler_records_per_stage_buffer = args.msl_sampler_records_per_stage_buffer;
 		msl_comp->set_msl_options(msl_opts);
 		for (auto &v : args.msl_discrete_descriptor_sets)
 			msl_comp->add_discrete_descriptor_set(v);
@@ -1415,6 +1444,13 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			msl_comp->add_msl_subpass_input_color_attachment_mapping(v.first, v.second);
 		for (auto &v : args.msl_frag_output_color_maps)
 			msl_comp->add_msl_fragment_output_color_attachment_mapping(v.first, v.second);
+		for (auto &v : args.msl_sampler_records)
+		{
+			if (v.constant)
+				msl_comp->add_constant_sampler_record(v.desc_set, v.binding, v.word0, v.word1);
+			else
+				msl_comp->add_dynamic_sampler_record(v.desc_set, v.binding, v.index);
+		}
 		for (auto &v : args.msl_shader_inputs)
 			msl_comp->add_msl_shader_input(v);
 		for (auto &v : args.msl_shader_outputs)
@@ -1899,11 +1935,37 @@ static int main_inner(int argc, char *argv[])
 		uint32_t binding = parser.next_uint();
 		args.msl_inline_uniform_blocks.push_back(make_pair(desc_set, binding));
 	});
+	cbs.add("--msl-emulate-sampler-reduction", [&args](CLIParser &) { args.msl_emulate_sampler_reduction = true; });
+	cbs.add("--msl-emulate-sampler-lod-bias", [&args](CLIParser &) { args.msl_emulate_sampler_lod_bias = true; });
 	cbs.add("--msl-enable-per-vertex-inputs", [&args](CLIParser &) { args.msl_enable_per_vertex_inputs = true; });
 	cbs.add("--msl-device-robust-zero", [&args](CLIParser &) { args.msl_device_robust_zero = true; });
 	cbs.add("--msl-robust-zero-buffer-index",
 	        [&args](CLIParser &parser) { args.msl_robust_zero_buffer_index = parser.next_uint(); });
 	cbs.add("--msl-subgroup-ballot-32bit", [&args](CLIParser &) { args.msl_subgroup_ballot_32bit = true; });
+	cbs.add("--msl-sampler-records-per-stage-buffer",
+	        [&args](CLIParser &) { args.msl_sampler_records_per_stage_buffer = true; });
+	cbs.add("--msl-dynamic-sampler-record",
+	        [&args](CLIParser &parser)
+	        {
+		        // Make sure next_uint() is called in-order.
+		        MSLSamplerRecordArg record;
+		        record.desc_set = parser.next_uint();
+		        record.binding = parser.next_uint();
+		        record.index = parser.next_uint();
+		        args.msl_sampler_records.push_back(record);
+	        });
+	cbs.add("--msl-constant-sampler-record",
+	        [&args](CLIParser &parser)
+	        {
+		        // Make sure next_uint() is called in-order.
+		        MSLSamplerRecordArg record;
+		        record.constant = true;
+		        record.desc_set = parser.next_uint();
+		        record.binding = parser.next_uint();
+		        record.word0 = parser.next_uint();
+		        record.word1 = parser.next_uint();
+		        args.msl_sampler_records.push_back(record);
+	        });
 	cbs.add("--msl-force-native-arrays", [&args](CLIParser &) { args.msl_force_native_arrays = true; });
 	cbs.add("--msl-disable-frag-depth-builtin", [&args](CLIParser &) { args.msl_enable_frag_depth_builtin = false; });
 	cbs.add("--msl-disable-frag-stencil-ref-builtin",

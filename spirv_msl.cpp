@@ -182,6 +182,23 @@ bool CompilerMSL::has_active_dynamic_buffer() const
 	}
 	return false;
 }
+
+void CompilerMSL::add_dynamic_sampler_record(uint32_t desc_set, uint32_t binding, uint32_t index)
+{
+	SamplerRecordSource source;
+	source.kind = SamplerRecordSource::Dynamic;
+	source.index = index;
+	sampler_record_sources[{ desc_set, binding }] = source;
+}
+
+void CompilerMSL::add_constant_sampler_record(uint32_t desc_set, uint32_t binding, uint32_t word0, uint32_t word1)
+{
+	SamplerRecordSource source;
+	source.kind = SamplerRecordSource::Constant;
+	source.word0 = word0;
+	source.word1 = word1;
+	sampler_record_sources[{ desc_set, binding }] = source;
+}
 void CompilerMSL::add_inline_uniform_block(uint32_t desc_set, uint32_t binding)
 {
 	SetBindingPair pair = { desc_set, binding };
@@ -1641,6 +1658,47 @@ uint32_t CompilerMSL::build_constant_uint4_array_pointer()
 	set<SPIRVariable>(var_id, type_ptr_ptr_id, StorageClassUniformConstant);
 	return var_id;
 }
+
+// Creates the type of a sampler records array: a pointer to uint2 elements with an 8 byte stride.
+uint32_t CompilerMSL::build_uint2_array_pointer_type()
+{
+	uint32_t offset = ir.increase_bound_by(2);
+	uint32_t type_id = offset;
+	uint32_t type_ptr_id = offset + 1;
+
+	SPIRType uint2_type = get_uint_type();
+	uint2_type.op = OpTypeVector;
+	uint2_type.vecsize = 2;
+	set<SPIRType>(type_id, uint2_type);
+
+	SPIRType uint2_type_pointer = uint2_type;
+	uint2_type_pointer.op = OpTypePointer;
+	uint2_type_pointer.pointer = true;
+	uint2_type_pointer.pointer_depth++;
+	uint2_type_pointer.parent_type = type_id;
+	uint2_type_pointer.storage = StorageClassUniform;
+	set<SPIRType>(type_ptr_id, uint2_type_pointer);
+	set_decoration(type_ptr_id, DecorationArrayStride, 8);
+	return type_ptr_id;
+}
+
+uint32_t CompilerMSL::build_constant_uint2_array_pointer()
+{
+	// Create a buffer to hold the sampler records.
+	uint32_t type_ptr_id = build_uint2_array_pointer_type();
+	uint32_t offset = ir.increase_bound_by(2);
+	uint32_t type_ptr_ptr_id = offset;
+	uint32_t var_id = offset + 1;
+
+	SPIRType uint2_type_pointer2 = get<SPIRType>(type_ptr_id);
+	uint2_type_pointer2.pointer_depth++;
+	uint2_type_pointer2.parent_type = type_ptr_id;
+	set<SPIRType>(type_ptr_ptr_id, uint2_type_pointer2);
+
+	set<SPIRVariable>(var_id, type_ptr_ptr_id, StorageClassUniformConstant);
+	return var_id;
+}
+
 static string create_sampler_address(const char *prefix, MSLSamplerAddress addr)
 {
 	switch (addr)
@@ -1762,6 +1820,8 @@ void CompilerMSL::emit_ray_tracing_stage_prologue()
 	// API-bound argument.
 	if (atomic64_lock_table_addr_id != 0)
 		statement("const ulong ", to_name(atomic64_lock_table_addr_id), " = spvCtx.atomic64LockTable;");
+	if (sampler_records_buffer_id != 0 && !rt_entry_point_invokes_trace())
+		statement("constant uint2* const spvSmpRecs = &reinterpret_cast<constant uint2*>(reinterpret_cast<device const spvSchedulerParams*>(spvCtx.schedulerParams)->samplerRecords)[0];");
 	if (robust_zero_buffer_id != 0 && used_robust_zero_buffer)
 	{
 		add_resource_name(robust_zero_buffer_id);
@@ -1961,6 +2021,8 @@ void CompilerMSL::emit_intersection_function_stage_prologue()
 	// emit_ray_tracing_stage_prologue, sourced from the scheduler-params block.
 	if (atomic64_lock_table_addr_id != 0)
 		statement("const ulong ", to_name(atomic64_lock_table_addr_id), " = spvParams.atomic64LockTable;");
+	if (sampler_records_buffer_id != 0 && !rt_entry_point_invokes_trace())
+		statement("constant uint2* const spvSmpRecs = &reinterpret_cast<constant uint2*>(spvParams.samplerRecords)[0];");
 	if (robust_zero_buffer_id != 0 && used_robust_zero_buffer)
 	{
 		add_resource_name(robust_zero_buffer_id);
@@ -2765,6 +2827,8 @@ string CompilerMSL::compile()
 	// The vertex-input bounds table is an entry-point argument.
 	if (vertex_bounds_buffer_id)
 		add_active_interface_variable(vertex_bounds_buffer_id);
+	if (sampler_records_buffer_id)
+		add_active_interface_variable(sampler_records_buffer_id);
 	if (robust_zero_buffer_id)
 		add_active_interface_variable(robust_zero_buffer_id);
 	if (view_mask_buffer_id)
@@ -2840,6 +2904,7 @@ string CompilerMSL::compile()
 	analyze_address_escaped_input_vars();
 	extract_global_variables_from_functions();
 	analyze_ray_query_scoping();
+	finalize_sampler_record_alias_params();
 
 	// Mark any non-stage-in structs to be tightly packed.
 	mark_packable_structs();
@@ -2855,6 +2920,14 @@ string CompilerMSL::compile()
 
 	// Analyze reachable image writes and (set, binding) aliases for spvImageFence elision.
 	analyze_image_write_and_alias_usage();
+
+	if (uses_sampler_records())
+	{
+		if (msl_options.is_ios() && !msl_options.supports_msl_version(2, 3))
+			SPIRV_CROSS_THROW("Sampler record emulation on iOS requires MSL 2.3.");
+		else if (msl_options.is_macos() && !msl_options.supports_msl_version(2, 2))
+			SPIRV_CROSS_THROW("Sampler record emulation on macOS requires MSL 2.2.");
+	}
 
 	analyze_occupancy_pointer_hoist_safety();
 
@@ -10961,6 +11034,8 @@ bool CompilerMSL::rt_entry_point_invokes_trace() const
 
 const char *CompilerMSL::rt_sampler_records_base_expr(bool preload_leaf) const
 {
+	if (preload_leaf && sampler_records_buffer_id != 0 && !rt_entry_point_invokes_trace())
+		return "spvSmpRecs";
 	return is_intersection_function_stage()
 	           ? "reinterpret_cast<constant uint2*>(spvParams.samplerRecords)"
 	           : "reinterpret_cast<constant uint2*>(reinterpret_cast<device const "
@@ -11842,6 +11917,22 @@ void CompilerMSL::emit_custom_functions()
 		spv_function_implementations.insert(SPVFuncImplGetSwizzle);
 	}
 
+	if (spv_function_implementations.count(SPVFuncImplSampleReduceCube) ||
+	    spv_function_implementations.count(SPVFuncImplSampleReduceLevel) ||
+	    spv_function_implementations.count(SPVFuncImplSampleReduceImplicit) ||
+	    spv_function_implementations.count(SPVFuncImplSampleReduceBias) ||
+	    spv_function_implementations.count(SPVFuncImplSampleReduceGrad))
+	{
+		spv_function_implementations.insert(SPVFuncImplSampleReduceCore);
+	}
+
+	if (spv_function_implementations.count(SPVFuncImplSampleReduceCube) &&
+	    spv_function_implementations.count(SPVFuncImplSampleReduceGrad) &&
+	    msl_options.agx_manual_cube_grad_fixup)
+	{
+		spv_function_implementations.insert(SPVFuncImplGradientCube);
+	}
+
 	for (const auto &spv_func : spv_function_implementations)
 	{
 		switch (spv_func)
@@ -12488,6 +12579,1005 @@ void CompilerMSL::emit_custom_functions()
 			end_scope();
 			statement("");
 			break;
+
+			// clang-format off
+		case SPVFuncImplSampleReduceCore:
+			statement("// Sampler min/max reduction, emulated with read() over the texels of each selected level");
+			statement("// whose filter weight is not zero. The argument rec is the sampler's two-word reduction");
+			statement("// record, laid out as documented with CompilerMSL::add_dynamic_sampler_record() in");
+			statement("// spirv_msl.hpp. Mode 0 returns the original sample.");
+			statement("// A sample on a depth texture, 2D or 1D taken as 2D, has its own scalar overloads.");
+			statement("");
+			statement("inline int spvSampleReduceWrap(int i, int n, uint m)");
+			statement("{");
+			statement("    if (uint(i) < uint(n))");
+			statement("        return i;");
+			statement("    if (m == 0u)");
+			statement("    {");
+			statement("        int r = i % n;");
+			statement("        return r < 0 ? r + n : r;");
+			statement("    }");
+			statement("    if (m == 1u)");
+			statement("    {");
+			statement("        int r = i % (2 * n);");
+			statement("        r = (r < 0 ? r + 2 * n : r) - n;");
+			statement("        return (n - 1) - (r >= 0 ? r : -(1 + r));");
+			statement("    }");
+			statement("    if (m == 3u)");
+			statement("        return (i < 0 || i >= n) ? -1 : i;");
+			statement("    if (m == 4u)");
+			statement("        i = i >= 0 ? i : -(1 + i);");
+			statement("    return clamp(i, 0, n - 1);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceTexel(texture2d<T> t, int3 c, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.read(uint2(c.xy), lod);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceTexel(texture2d_array<T> t, int3 c, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.read(uint2(c.xy), layer, lod);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceTexel(texture3d<T> t, int3 c, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.read(uint3(c), lod);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceTexel(depth2d<T> t, int3 c, uint layer, uint lod)");
+			statement("{");
+			statement("    return vec<T, 4>(t.read(uint2(c.xy), lod), T(0), T(0), T(1));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceTexel(depth2d_array<T> t, int3 c, uint layer, uint lod)");
+			statement("{");
+			statement("    return vec<T, 4>(t.read(uint2(c.xy), layer, lod), T(0), T(0), T(1));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceBorder(texture2d<T> t, sampler s, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.sample(s, float2(-2.0), level(float(lod)));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceBorder(texture2d_array<T> t, sampler s, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.sample(s, float2(-2.0), layer, level(float(lod)));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceBorder(texture3d<T> t, sampler s, uint layer, uint lod)");
+			statement("{");
+			statement("    return t.sample(s, float3(-2.0), level(float(lod)));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceBorder(depth2d<T> t, sampler s, uint layer, uint lod)");
+			statement("{");
+			statement("    return vec<T, 4>(t.sample(s, float2(-2.0), level(float(lod))), T(0), T(0), T(1));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline vec<T, 4> spvSampleReduceBorder(depth2d_array<T> t, sampler s, uint layer, uint lod)");
+			statement("{");
+			statement("    return vec<T, 4>(t.sample(s, float2(-2.0), layer, level(float(lod))), T(0), T(0), T(1));");
+			statement("}");
+			statement("");
+			statement("template<typename Tex>");
+			statement("inline int3 spvSampleReduceSize(Tex t, uint lod)");
+			statement("{");
+			statement("    return int3(int(t.get_width(lod)), int(t.get_height(lod)), 1);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline int3 spvSampleReduceSize(texture3d<T> t, uint lod)");
+			statement("{");
+			statement("    return int3(int(t.get_width(lod)), int(t.get_height(lod)), int(t.get_depth(lod)));");
+			statement("}");
+			statement("");
+			statement("// Scales p to texels as (p - k) * sz, where k is the whole-period part of p on a REPEAT or");
+			statement("// MIRRORED_REPEAT axis, but 0 on other axes and, if baseSize is a power of two, for |p| < 1.");
+			statement("// It rounds once to nearest, ties to even, except that a negative tie goes away from zero.");
+			statement("inline float3 spvSampleReduceScale(float3 p, int3 sz, int3 baseSize, uint y)");
+			statement("{");
+			statement("    uint3 addrMode = (uint3(y) >> uint3(6u, 9u, 12u)) & 7u;");
+			statement("    float3 w = float3(sz);");
+			statement("    bool3 withinOne = abs(p) < float3(1.0);");
+			statement("    float3 k = select(float3(0.0), floor(p), addrMode == uint3(0u));");
+			statement("    k = select(k, 2.0 * floor(p * 0.5), addrMode == uint3(1u));");
+			statement("    k = select(k, select(k, float3(0.0), (baseSize & (baseSize - 1)) == int3(0)), withinOne);");
+			statement("    float3 s = select((p - k) * w, fma(p, w, -k * w), withinOne);");
+			statement("    float3 awayFromZero = as_type<float3>(as_type<uint3>(s) + uint3(1u));");
+			statement("    return select(s, select(s, awayFromZero, fma(p, w, -s) == 0.5 * (awayFromZero - s)),");
+			statement("        s < float3(0.0));");
+			statement("}");
+			statement("");
+			statement("// A LINEAR mag or min filter rounds the texel coordinate to a multiple of 1/256, halves up.");
+			statement("template<typename T, typename Tex>");
+			statement("static inline vec<T, 4> spvSampleReduceQuad(Tex t, sampler smp, uint y, float3 p, int3 off,");
+			statement("    uint layer, int dims, uint lod, bool lin)");
+			statement("{");
+			statement("    int3 sz = spvSampleReduceSize(t, lod);");
+			statement("    float3 s = (y & 32u) != 0u ? p : spvSampleReduceScale(p, sz,");
+			statement("        lod == 0u ? sz : spvSampleReduceSize(t, 0u), y);");
+			statement("    float3 q = floor(s * 256.0 + 0.5) - 128.0;");
+			statement("    float3 f = lin ? floor(q * 0.00390625) : floor(s);");
+			statement("    int3 i0 = int3(f) + off;");
+			statement("    int3 n = lin ? select(int3(2), int3(1), q - f * 256.0 == float3(0.0)) : int3(1);");
+			statement("    int nx = n.x;");
+			statement("    int ny = dims > 1 ? n.y : 1;");
+			statement("    int nz = dims > 2 ? n.z : 1;");
+			statement("    bool isMin = (y & 3u) == 1u;");
+			statement("    vec<T, 4> r = vec<T, 4>(T(0));");
+			statement("    bool have = false;");
+			statement("    bool brd = false;");
+			statement("    for (int kz = 0; kz < nz; kz++)");
+			statement("    {");
+			statement("        int cz = dims > 2 ? spvSampleReduceWrap(i0.z + kz, sz.z, (y >> 12) & 7u) : 0;");
+			statement("        for (int ky = 0; ky < ny; ky++)");
+			statement("        {");
+			statement("            int cy = dims > 1 ? spvSampleReduceWrap(i0.y + ky, sz.y, (y >> 9) & 7u) : 0;");
+			statement("            for (int kx = 0; kx < nx; kx++)");
+			statement("            {");
+			statement("                int cx = spvSampleReduceWrap(i0.x + kx, sz.x, (y >> 6) & 7u);");
+			statement("                if (cx < 0 || cy < 0 || cz < 0)");
+			statement("                {");
+			statement("                    brd = true;");
+			statement("                }");
+			statement("                else");
+			statement("                {");
+			statement("                    vec<T, 4> v = spvSampleReduceTexel(t, int3(cx, cy, cz), layer, lod);");
+			statement("                    r = !have ? v : (isMin ? min(r, v) : max(r, v));");
+			statement("                    have = true;");
+			statement("                }");
+			statement("            }");
+			statement("        }");
+			statement("    }");
+			statement("    if (brd)");
+			statement("    {");
+			statement("        vec<T, 4> b = spvSampleReduceBorder(t, smp, layer, lod);");
+			statement("        r = !have ? b : (isMin ? min(r, b) : max(r, b));");
+			statement("    }");
+			statement("    return r;");
+			statement("}");
+			statement("");
+			statement("// An explicit level, after the sampler bias and the minLod/maxLod clamp, is rounded to");
+			statement("// nearest, ties to even, at 11 significant bits and then down to a multiple of 1/64; that");
+			statement("// value both picks the mag or min filter and selects the levels.");
+			statement("inline float spvSampleReduceLod(float lam)");
+			statement("{");
+			statement("    uint u = as_type<uint>(lam);");
+			statement("    float h = as_type<float>((u + 0x0FFFu + ((u >> 13) & 1u)) & 0xFFFFE000u);");
+			statement("    return floor(h * 64.0) * 0.015625;");
+			statement("}");
+			statement("");
+			statement("// With d = lambda clamped to the level range, mip NEAREST reads ceil(d - 0.5), which is");
+			statement("// ceil(d + 0.5) - 1 exactly, and mip LINEAR floor(d) and, unless d is whole, floor(d) + 1.");
+			statement("inline uint2 spvSampleReduceMipLevels(float lam, uint nl, bool mipLinear)");
+			statement("{");
+			statement("    float d = clamp(lam, 0.0, float(nl - 1u));");
+			statement("    uint l0 = mipLinear ? uint(floor(d)) : uint(ceil(d - 0.5));");
+			statement("    uint l1 = (mipLinear && d != floor(d)) ? min(l0 + 1u, nl - 1u) : l0;");
+			statement("    return uint2(l0, l1);");
+			statement("}");
+			statement("");
+			statement("// Floors a shader bias to 1/64 steps; a bias of magnitude less than half a step is no bias.");
+			statement("inline float spvSampleReduceBiasStep(float b)");
+			statement("{");
+			statement("    return abs(b) < 0.0078125 ? 0.0 : floor(b * 64.0) * 0.015625;");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				statement("// Cube face (0..5: +X, -X, +Y, -Y, +Z, -Z), face coordinates stc, and major-axis magnitude");
+				statement("// ma, breaking major-axis ties in (x, y, z) order.");
+				statement("inline uint spvSampleReduceCubeFace(float3 p, thread float2& stc, thread float& ma)");
+				statement("{");
+				statement("    float3 a = abs(p);");
+				statement("    if (a.x >= max(a.y, a.z))");
+				statement("    {");
+				statement("        ma = a.x;");
+				statement("        stc = float2(p.x < 0.0 ? p.z : -p.z, -p.y);");
+				statement("        return p.x < 0.0 ? 1u : 0u;");
+				statement("    }");
+				statement("    if (a.y >= a.z)");
+				statement("    {");
+				statement("        ma = a.y;");
+				statement("        stc = float2(p.x, p.y < 0.0 ? -p.z : p.z);");
+				statement("        return p.y < 0.0 ? 3u : 2u;");
+				statement("    }");
+				statement("    ma = a.z;");
+				statement("    stc = float2(p.z < 0.0 ? -p.x : p.x, -p.y);");
+				statement("    return p.z < 0.0 ? 5u : 4u;");
+				statement("}");
+				statement("");
+				statement("// Maps a texel coordinate c on face f with exactly one component in {-1, n} across the cube");
+				statement("// seam to int3(x, y, adjFace).");
+				statement("inline int3 spvSampleReduceCubeSeam(uint f, int2 c, int n)");
+				statement("{");
+				statement("    int2 d = 2 * c + 1 - n;");
+				statement("    int3 r;");
+				statement("    switch (f)");
+				statement("    {");
+				statement("        case 0u: r = int3(n, -d.y, -d.x); break;");
+				statement("        case 1u: r = int3(-n, -d.y, d.x); break;");
+				statement("        case 2u: r = int3(d.x, n, d.y); break;");
+				statement("        case 3u: r = int3(d.x, -n, -d.y); break;");
+				statement("        case 4u: r = int3(d.x, -d.y, n); break;");
+				statement("        default: r = int3(-d.x, -d.y, -n); break;");
+				statement("    }");
+				statement("    uint ax = f >> 1u;");
+				statement("    r[ax] = r[ax] < 0 ? -(n - 1) : (n - 1);");
+				statement("    int3 ar = abs(r);");
+				statement("    uint g;");
+				statement("    int2 e;");
+				statement("    if (ar.x > n) { g = r.x < 0 ? 1u : 0u; e = g == 0u ? int2(-r.z, -r.y) : int2(r.z, -r.y); }");
+				statement("    else if (ar.y > n) { g = r.y < 0 ? 3u : 2u; e = g == 2u ? int2(r.x, r.z) : int2(r.x, -r.z); }");
+				statement("    else { g = r.z < 0 ? 5u : 4u; e = g == 4u ? int2(r.x, -r.y) : int2(-r.x, -r.y); }");
+				statement("    return int3((e + n - 1) / 2, int(g));");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline vec<T, 4> spvSampleReduceTexel(texturecube<T> t, int3 c, uint layer, uint lod)");
+				statement("{");
+				statement("    return t.read(uint2(c.xy), uint(c.z), lod);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline vec<T, 4> spvSampleReduceTexel(texturecube_array<T> t, int3 c, uint layer, uint lod)");
+				statement("{");
+				statement("    return t.read(uint2(c.xy), uint(c.z), layer, lod);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline vec<T, 4> spvSampleReduceTexel(depthcube<T> t, int3 c, uint layer, uint lod)");
+				statement("{");
+				statement("    return vec<T, 4>(t.read(uint2(c.xy), uint(c.z), lod), T(0), T(0), T(1));");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline vec<T, 4> spvSampleReduceTexel(depthcube_array<T> t, int3 c, uint layer, uint lod)");
+				statement("{");
+				statement("    return vec<T, 4>(t.read(uint2(c.xy), uint(c.z), layer, lod), T(0), T(0), T(1));");
+				statement("}");
+				statement("");
+				statement("// Seamless cube reduction: address modes do not apply, an out-of-face tap on one axis crosses");
+				statement("// the edge seam, and at a cube corner where both axes leave the face the fourth tap is omitted.");
+				statement("template<typename T, typename Tex>");
+				statement("inline vec<T, 4> spvSampleReduceCubeQuad(Tex t, uint y, float3 p, uint layer, uint lod,");
+				statement("    bool lin)");
+				statement("{");
+				statement("    int n = int(t.get_width(lod));");
+				statement("    float2 stc;");
+				statement("    float ma;");
+				statement("    uint face = spvSampleReduceCubeFace(p, stc, ma);");
+				statement("    float2 s = ma > 0.0 ?");
+				statement("        saturate(fma(stc, float2(0.5 / ma), float2(0.5))) * float(n) : float2(0.5 * float(n));");
+				statement("    if (!lin)");
+				statement("    {");
+				statement("        int2 c = clamp(int2(floor(s)), int2(0), int2(n - 1));");
+				statement("        return spvSampleReduceTexel(t, int3(c, int(face)), layer, lod);");
+				statement("    }");
+				statement("    float2 q = floor(s * 256.0 + 0.5) - 128.0;");
+				statement("    float2 f = floor(q * 0.00390625);");
+				statement("    int2 i0 = int2(f);");
+				statement("    int2 cnt = select(int2(2), int2(1), q - f * 256.0 == float2(0.0));");
+				statement("    bool isMin = (y & 3u) == 1u;");
+				statement("    vec<T, 4> r = vec<T, 4>(T(0));");
+				statement("    bool have = false;");
+				statement("    for (int ky = 0; ky < cnt.y; ky++)");
+				statement("    {");
+				statement("        for (int kx = 0; kx < cnt.x; kx++)");
+				statement("        {");
+				statement("            int cx = clamp(i0.x + kx, -1, n);");
+				statement("            int cy = clamp(i0.y + ky, -1, n);");
+				statement("            bool outX = cx < 0 || cx >= n;");
+				statement("            bool outY = cy < 0 || cy >= n;");
+				statement("            if (outX && outY)");
+				statement("                continue;");
+				statement("            int3 tf = (outX || outY) ? spvSampleReduceCubeSeam(face, int2(cx, cy), n) :");
+				statement("                int3(cx, cy, int(face));");
+				statement("            vec<T, 4> v = spvSampleReduceTexel(t, tf, layer, lod);");
+				statement("            r = !have ? v : (isMin ? min(r, v) : max(r, v));");
+				statement("            have = true;");
+				statement("        }");
+				statement("    }");
+				statement("    return r;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("static inline vec<T, 4> spvSampleReduceQuad(texturecube<T> t, sampler smp, uint y, float3 p, int3 off,");
+				statement("    uint layer, int dims, uint lod, bool lin)");
+				statement("{");
+				statement("    return spvSampleReduceCubeQuad<T>(t, y, p, layer, lod, lin);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("static inline vec<T, 4> spvSampleReduceQuad(texturecube_array<T> t, sampler smp, uint y, float3 p,");
+				statement("    int3 off, uint layer, int dims, uint lod, bool lin)");
+				statement("{");
+				statement("    return spvSampleReduceCubeQuad<T>(t, y, p, layer, lod, lin);");
+				statement("}");
+				statement("");
+				statement("template<typename T, typename U>");
+				statement("static inline vec<T, 4> spvSampleReduceQuad(depthcube<U> t, sampler smp, uint y, float3 p, int3 off,");
+				statement("    uint layer, int dims, uint lod, bool lin)");
+				statement("{");
+				statement("    return spvSampleReduceCubeQuad<T>(t, y, p, layer, lod, lin);");
+				statement("}");
+				statement("");
+				statement("template<typename T, typename U>");
+				statement("static inline vec<T, 4> spvSampleReduceQuad(depthcube_array<U> t, sampler smp, uint y, float3 p,");
+				statement("    int3 off, uint layer, int dims, uint lod, bool lin)");
+				statement("{");
+				statement("    return spvSampleReduceCubeQuad<T>(t, y, p, layer, lod, lin);");
+				statement("}");
+				statement("");
+			}
+			statement("template<typename T, typename Tex>");
+			statement("static inline vec<T, 4> spvSampleReduceCore(Tex t, sampler smp, uint2 rec, float3 p, int3 off,");
+			statement("    uint layer, int dims, float baseLod, float shaderBias, bool explicitLod = false)");
+			statement("{");
+			statement("    uint y = rec.y;");
+			statement("    uint mn = rec.x & 0xFFFFu;");
+			statement("    if (baseLod <= 0.0 && shaderBias == 0.0 && ((mn | (y >> 16)) == 0u))");
+			statement("        return spvSampleReduceQuad<T>(t, smp, y, p, off, layer, dims, 0u, (y & 4u) != 0u);");
+			statement("    float bias = clamp(");
+			statement("        float(as_type<int>(y) >> 16) * 0.00390625 + spvSampleReduceBiasStep(shaderBias),");
+			statement("        -15.999, 15.999);");
+			statement("    float lam = clamp(max(baseLod, -128.0) + bias, float(mn) * 0.00390625,");
+			statement("        float(max(rec.x >> 16, mn)) * 0.00390625);");
+			statement("    if (explicitLod)");
+			statement("        lam = spvSampleReduceLod(lam);");
+			statement("    bool lin = lam <= 0.0 ? (y & 4u) != 0u : (y & 8u) != 0u;");
+			statement("    uint2 lv = spvSampleReduceMipLevels(lam, t.get_num_mip_levels(), (y & 16u) != 0u);");
+			statement("    vec<T, 4> r = spvSampleReduceQuad<T>(t, smp, y, p, off, layer, dims, lv.x, lin);");
+			statement("    if (lv.y != lv.x)");
+			statement("    {");
+			statement("        vec<T, 4> r1 = spvSampleReduceQuad<T>(t, smp, y, p, off, layer, dims, lv.y, lin);");
+			statement("        r = (y & 3u) == 1u ? min(r, r1) : max(r, r1);");
+			statement("    }");
+			statement("    return r;");
+			statement("}");
+			statement("");
+			statement("template<typename Tex>");
+			statement("inline float spvSampleReduceGradLod(Tex t, uint2 rec, float3 dx, float3 dy)");
+			statement("{");
+			statement("    float3 sz = (rec.y & 32u) != 0u ? float3(1.0) : float3(spvSampleReduceSize(t, 0u));");
+			statement("    return 0.5 * log2(max(max(dot(dx * sz, dx * sz), dot(dy * sz, dy * sz)), 1.0e-20));");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline uint spvSampleReduceLayer(texture2d_array<T> t, uint layer)");
+			statement("{");
+			statement("    return min(layer, uint(t.get_array_size()) - 1u);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline uint spvSampleReduceLayer(depth2d_array<T> t, uint layer)");
+			statement("{");
+			statement("    return min(layer, uint(t.get_array_size()) - 1u);");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				statement("template<typename Tex>");
+				statement("inline float spvSampleReduceCubeGradLod(Tex t, float3 p, float3 dx, float3 dy)");
+				statement("{");
+				statement("    float3 a = abs(p);");
+				statement("    bool xm = a.x >= max(a.y, a.z);");
+				statement("    bool ym = a.y >= a.z;");
+				statement("    float3 q = xm ? p.yzx : (ym ? p.xzy : p);");
+				statement("    if (!(abs(q.z) > 0.0))");
+				statement("        return 0.0;");
+				statement("    float3 qx = xm ? dx.yzx : (ym ? dx.xzy : dx);");
+				statement("    float3 qy = xm ? dy.yzx : (ym ? dy.xzy : dy);");
+				statement("    float scale = 0.5 * float(t.get_width(0u)) / q.z;");
+				statement("    float2 r = q.xy / q.z;");
+				statement("    float2 gx = (qx.xy - r * qx.z) * scale;");
+				statement("    float2 gy = (qy.xy - r * qy.z) * scale;");
+				statement("    return 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1.0e-20));");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline uint spvSampleReduceLayer(texturecube_array<T> t, uint layer)");
+				statement("{");
+				statement("    return min(layer, uint(t.get_array_size()) - 1u);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline uint spvSampleReduceLayer(depthcube_array<T> t, uint layer)");
+				statement("{");
+				statement("    return min(layer, uint(t.get_array_size()) - 1u);");
+				statement("}");
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSampleReduceCube:
+		case SPVFuncImplSampleReduceLevel:
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    float lod, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, lod, 0.0, true);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d<T> t, sampler s, uint2 rec, float p,");
+			statement("    float lod, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, lod, 0.0, true);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    uint layer, float lod, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("    uint layer, float lod, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texture3d<T> t, sampler s, uint2 rec, float3 p,");
+			statement("    float lod, int3 off = int3(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off, 0u, 3, lod, 0.0, true);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, float2 p, float lod,");
+			statement("    int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, lod, 0.0, true).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d<T> t, sampler s, uint2 rec, float p, float lod,");
+			statement("    int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, lod, 0.0, true).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
+			statement("    float lod, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, level(lod), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
+			statement("    float lod, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, level(lod), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, lod, 0.0, true).x;");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    float lod)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, level(lod));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceLevel(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    uint layer, float lod)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, level(lod));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube<T> t, sampler s, uint2 rec, float3 p, float lod)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, level(lod));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0), 0u, 2, lod, 0.0, true).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceLevel(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
+				statement("    float lod)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, level(lod));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, lod, 0.0, true).x;");
+				statement("}");
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSampleReduceImplicit:
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d<T> t, sampler s, uint2 rec, float p,");
+			statement("    int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    uint layer, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("    uint layer, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texture3d<T> t, sampler s, uint2 rec, float3 p,");
+			statement("    int3 off = int3(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
+			statement("        0u, 3, t.calculate_unclamped_lod(s, p), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d<T> t, sampler s, uint2 rec, float p, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    uint layer, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depth2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("    uint layer, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1,");
+			statement("        t.calculate_unclamped_lod(s, float2(p, 0.5)), 0.0).x;");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texturecube<T> t, sampler s, uint2 rec, float3 p)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p);");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceImplicit(texturecube_array<T> t, sampler s, uint2 rec,");
+				statement("    float3 p, uint layer)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer);");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube<T> t, sampler s, uint2 rec, float3 p)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p);");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceImplicit(depthcube_array<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    uint layer)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer);");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), 0.0).x;");
+				statement("}");
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSampleReduceBias:
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, float2 p, float b,");
+			statement("    int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d<T> t, sampler s, uint2 rec, float p, float b,");
+			statement("    int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    uint layer, float b, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("    uint layer, float b, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texture3d<T> t, sampler s, uint2 rec, float3 p, float b,");
+			statement("    int3 off = int3(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
+			statement("        0u, 3, t.calculate_unclamped_lod(s, p), b);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, float2 p, float b,");
+			statement("    int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, t.calculate_unclamped_lod(s, p), b).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d<T> t, sampler s, uint2 rec, float p, float b,");
+			statement("    int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
+			statement("    float b, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, bias(b), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
+			statement("    float b, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, bias(b), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1, t.calculate_unclamped_lod(s, float2(p, 0.5)), b).x;");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube<T> t, sampler s, uint2 rec, float3 p, float b)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, bias(b));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceBias(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    uint layer, float b)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, bias(b));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube<T> t, sampler s, uint2 rec, float3 p, float b)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, bias(b));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, t.calculate_unclamped_lod(s, p), b).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceBias(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
+				statement("    float b)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, bias(b));");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, t.calculate_unclamped_lod(s, p), b).x;");
+				statement("}");
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSampleReduceGrad:
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    float2 dx, float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, gradient2d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d<T> t, sampler s, uint2 rec, float p, float dx,");
+			statement("    float dy, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), gradient2d(float2(dx), float2(dy)), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, float2 p,");
+			statement("    uint layer, float2 dx, float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, gradient2d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture2d_array<T> t, sampler s, uint2 rec, float p,");
+			statement("    uint layer, float dx, float dy, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, gradient2d(float2(dx), float2(dy)),");
+			statement("            int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texture3d<T> t, sampler s, uint2 rec, float3 p,");
+			statement("    float3 dx, float3 dy, int3 off = int3(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, gradient3d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, p, off,");
+			statement("        0u, 3, spvSampleReduceGradLod(t, rec, dx, dy), 0.0);");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, float2 p, float2 dx,");
+			statement("    float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, gradient2d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        0u, 2, spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d<T> t, sampler s, uint2 rec, float p, float dx, float dy,");
+			statement("    int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), gradient2d(float2(dx), float2(dy)), int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        0u, 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, float2 p, uint layer,");
+			statement("    float2 dx, float2 dy, int2 off = int2(0))");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, p, layer, gradient2d(dx, dy), off);");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0), int3(off, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 2,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0), float3(dy, 0.0)), 0.0).x;");
+			statement("}");
+			statement("");
+			statement("template<typename T>");
+			statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depth2d_array<T> t, sampler s, uint2 rec, float p, uint layer,");
+			statement("    float dx, float dy, int off = 0)");
+			statement("{");
+			statement("    if ((rec.y & 3u) == 0u)");
+			statement("        return t.sample(s, float2(p, 0.5), layer, gradient2d(float2(dx), float2(dy)),");
+			statement("            int2(off, 0));");
+			statement("    return spvSampleReduceCore<T>(t, s, rec, float3(p, 0.0, 0.0), int3(off, 0, 0),");
+			statement("        spvSampleReduceLayer(t, layer), 1,");
+			statement("        spvSampleReduceGradLod(t, rec, float3(dx, 0.0, 0.0), float3(dy, 0.0, 0.0)), 0.0).x;");
+			statement("}");
+			statement("");
+			if (spv_function_implementations.count(SPVFuncImplSampleReduceCube))
+			{
+				const char *cube_grad =
+				    msl_options.agx_manual_cube_grad_fixup ? "spvGradientCube(p, dx, dy)" : "gradientcube(dx, dy)";
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    float3 dx, float3 dy)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) vec<T, 4> spvSampleReduceGrad(texturecube_array<T> t, sampler s, uint2 rec, float3 p,");
+				statement("    uint layer, float3 dx, float3 dy)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0);");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube<T> t, sampler s, uint2 rec, float3 p, float3 dx,");
+				statement("    float3 dy)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        0u, 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0).x;");
+				statement("}");
+				statement("");
+				statement("template<typename T>");
+				statement("inline __attribute__((always_inline)) T spvSampleReduceGrad(depthcube_array<T> t, sampler s, uint2 rec, float3 p, uint layer,");
+				statement("    float3 dx, float3 dy)");
+				statement("{");
+				statement("    if ((rec.y & 3u) == 0u)");
+				statement("        return t.sample(s, p, layer, ", cube_grad, ");");
+				statement("    return spvSampleReduceCore<T>(t, s, rec, p, int3(0),");
+				statement("        spvSampleReduceLayer(t, layer), 2, spvSampleReduceCubeGradLod(t, p, dx, dy), 0.0).x;");
+				statement("}");
+				statement("");
+			}
+			break;
+
+		case SPVFuncImplSampleReduceRecMinLod:
+			statement("// Raises the minLod field of a record to a shader MinLod operand, rounded down to a multiple of 1/64.");
+			statement("inline __attribute__((always_inline)) uint2 spvSampleReduceRecMinLod(uint2 rec, float ml)");
+			statement("{");
+			statement("    uint m = uint(clamp(floor(ml * 64.0), 0.0, 16383.0)) * 4u;");
+			statement("    return uint2((rec.x & 0xFFFF0000u) | max(rec.x & 0xFFFFu, m), rec.y);");
+			statement("}");
+			statement("");
+			break;
+
+		case SPVFuncImplQueryLodBias:
+			statement("template<typename Tex, typename Coord>");
+			statement("inline __attribute__((always_inline)) float2 spvQueryLodBias(Tex t, sampler s, uint2 rec, Coord coord)");
+			statement("{");
+			statement("    float y = t.calculate_unclamped_lod(s, coord);");
+			statement("    int rawBias = as_type<int>(rec.y) >> 16;");
+			statement("    if (rawBias == 0)");
+			statement("        return float2(t.calculate_clamped_lod(s, coord), y);");
+			statement("    y += float(rawBias) * 0.00390625;");
+			statement("    uint mn = rec.x & 0xFFFFu;");
+			statement("    float minLod = float(mn) * 0.00390625;");
+			statement("    float maxLod = float(max(rec.x >> 16, mn)) * 0.00390625;");
+			statement("    float maxMip = float(max(t.get_num_mip_levels(), 1u) - 1u);");
+			statement("    float d = clamp(clamp(y, minLod, maxLod), 0.0, maxMip);");
+			statement("    float x = ((rec.y & 16u) != 0u) ? d : max(ceil(d - 0.5), 0.0);");
+			statement("    return float2(x, y);");
+			statement("}");
+			statement("");
+			break;
+			// clang-format on
 
 		case SPVFuncImplGatherReturn:
 			statement("template<typename Tex, typename... Tp>");
@@ -17102,6 +18192,27 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 		          " [[maybe_unused]] = uint3(", dim_expr(execution.workgroup_size.id_x), ", ",
 		          dim_expr(execution.workgroup_size.id_y), ", ", dim_expr(execution.workgroup_size.id_z), ");");
 		emitted = true;
+	}
+
+	if (uses_sampler_records() && !sampler_const_array_vars_needing_ptr.empty())
+	{
+		SmallVector<uint32_t> sorted_ids;
+		for (uint32_t vid : sampler_const_array_vars_needing_ptr)
+			sorted_ids.push_back(vid);
+		sort(begin(sorted_ids), end(sorted_ids));
+		for (uint32_t vid : sorted_ids)
+		{
+			auto *var = maybe_get<SPIRVariable>(vid);
+			if (!var)
+				continue;
+			auto source = get_sampler_record_source(vid);
+			if (source.kind != SamplerRecordSource::Constant)
+				continue;
+			string cname = join("spvConstSamplerRec_", to_name(vid));
+			sampler_const_array_record_names[vid] = cname;
+			statement("static constant uint2 ", cname, "[1] = { uint2(", source.word0, "u, ", source.word1, "u) };");
+			emitted = true;
+		}
 	}
 	if (emitted)
 		statement("");
@@ -22369,6 +23480,11 @@ bool CompilerMSL::check_physical_type_cast(std::string &expr, const SPIRType *ty
 	return false;
 }
 
+static inline bool sampling_type_needs_f32_conversion(const SPIRType &type)
+{
+	// Double is not supported to begin with, but doesn't hurt to check for completion.
+	return type.basetype == SPIRType::Half || type.basetype == SPIRType::Double;
+}
 
 static bool type_has_sampler_record(const SPIRType &type);
 
@@ -22477,6 +23593,40 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			robust_buffer_store_pointer_bound(ops[0], ops[1]);
 	}
 
+	if (uses_sampler_records())
+	{
+		if (opcode == OpSelect && instruction.length >= 5 && active_sampler_record_ids.count(ops[1]))
+		{
+			const auto &sel_type = get<SPIRType>(ops[0]);
+			if (sel_type.array.empty() && type_has_sampler_record(sel_type))
+			{
+				string t_rec = to_sampler_record_value_expression(ops[3]);
+				string f_rec = to_sampler_record_value_expression(ops[4]);
+				if (t_rec == f_rec)
+					sampler_record_expr_overrides[ops[1]] = std::move(t_rec);
+				else
+				{
+					string rec_name = join(to_name(ops[1]), "_spvSamplerRec");
+					statement("uint2 ", rec_name, " = (", to_enclosed_expression(ops[2]), " ? ", t_rec, " : ", f_rec,
+					          ");");
+					sampler_record_expr_overrides[ops[1]] = std::move(rec_name);
+				}
+			}
+		}
+		else if (opcode == OpCopyObject && instruction.length >= 3 && active_sampler_record_ids.count(ops[1]))
+		{
+			auto ov_itr = sampler_record_expr_overrides.find(ops[2]);
+			if (ov_itr != end(sampler_record_expr_overrides))
+				sampler_record_expr_overrides[ops[1]] = ov_itr->second;
+		}
+		else if (opcode == OpStore && instruction.length >= 2)
+		{
+			auto sv_itr = sampler_record_var_overrides.find(ops[0]);
+			if (sv_itr != end(sampler_record_var_overrides))
+				statement(sv_itr->second, " = ", to_sampler_record_value_expression(ops[1]), ";");
+		}
+	}
+
 	if ((opcode == OpCopyObject && instruction.length >= 3) ||
 	    (opcode == OpCompositeExtract && instruction.length >= 4))
 	{
@@ -22567,6 +23717,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 				seed_robust_pointer_bound_strides(get<SPIRType>(ops[0]), bound);
 				robust_buffer_bounds[id] = std::move(bound);
 			}
+		}
+		if (uses_sampler_records())
+		{
+			auto sv_itr = sampler_record_var_overrides.find(ptr);
+			if (sv_itr != end(sampler_record_var_overrides))
+				sampler_record_expr_overrides[id] = sv_itr->second;
 		}
 		// robustBufferAccess2 reads zero per component from outside the descriptor's
 		// bound range.  A ternary, not a clamp: the untaken arm of `?:` is not evaluated, so the
@@ -23898,6 +25054,48 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 			break;
 		default:
 			SPIRV_CROSS_THROW("Bad image type given to OpImageQueryLod");
+		}
+
+		bool is_dynamic_img_sampler = false;
+		if (auto *backing_var = maybe_get_backing_variable(image_id))
+			is_dynamic_img_sampler = has_extended_decoration(backing_var->self, SPIRVCrossDecorationDynamicImageSampler);
+
+		SamplerRecordSource bias_source;
+		if (msl_options.emulate_sampler_lod_bias && !is_dynamic_img_sampler)
+			bias_source = get_sampler_record_source(image_id);
+		bool use_lod_bias_query =
+		    (bias_source.kind == SamplerRecordSource::Constant && int16_t(uint16_t(bias_source.word1 >> 16)) != 0) ||
+		    bias_source.kind == SamplerRecordSource::Dynamic ||
+		    bias_source.kind == SamplerRecordSource::Parameter;
+
+		if (use_lod_bias_query)
+		{
+			add_spv_func_and_recompile(SPVFuncImplQueryLodBias);
+			std::string query_coord_expr = to_expression(coord_id);
+			if (image_type.image.dim == Dim1D)
+			{
+				if (coord_type.vecsize > 1)
+					query_coord_expr = enclose_expression(query_coord_expr) + ".x";
+				if (sampling_type_needs_f32_conversion(coord_type))
+					query_coord_expr = convert_to_f32(query_coord_expr, 1);
+				query_coord_expr = join("float2(", query_coord_expr, ", 0.5)");
+			}
+			else
+			{
+				query_coord_expr = coord_expr;
+				if (sampling_type_needs_f32_conversion(coord_type))
+					query_coord_expr = convert_to_f32(query_coord_expr, image_type.image.dim == Dim2D ? 2 : 3);
+			}
+			std::string rec_expr = (bias_source.kind == SamplerRecordSource::Constant)
+			                           ? join("uint2(", bias_source.word0, "u, ", bias_source.word1, "u)")
+			                           : to_sampler_record_expression(image_id);
+			std::string q_call = join("spvQueryLodBias(", image_expr, ", ", sampler_expr, ", ", rec_expr, ", ",
+			                          query_coord_expr, ")");
+			if (get<SPIRType>(result_type).basetype != SPIRType::Float)
+				q_call = join(type_to_glsl(get<SPIRType>(result_type)), "(", q_call, ")");
+			statement(to_expression(id), " = ", q_call, ";");
+			register_control_dependent_expression(id);
+			break;
 		}
 
 		// TODO: It is unclear if calculcate_clamped_lod also conditionally rounds
@@ -28634,6 +29832,13 @@ void CompilerMSL::emit_interface_block(uint32_t ib_var_id)
 	}
 }
 
+// Samplers and combined image samplers carry a sampler reduction record.
+static bool type_has_sampler_record(const SPIRType &type)
+{
+	return type.basetype == SPIRType::Sampler ||
+	       (type.basetype == SPIRType::SampledImage && type.image.dim != DimBuffer);
+}
+
 // Emits the declaration signature of the specified function.
 // If this is the entry point function, Metal-specific return value and function arguments are added.
 void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
@@ -28862,6 +30067,21 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 			decl += join(", constant uint", arg_is_array ? "* " : "& ", to_swizzle_expression(name_id));
 		}
 
+		// Manufacture automatic sampler record arg.
+		if (uses_sampler_records() && !is_dynamic_img_sampler && type_has_sampler_record(arg_type))
+		{
+			bool param_active = active_sampler_record_params.count(arg.id) != 0;
+			if (param_active)
+			{
+				auto kind = get_sampler_record_source(arg.id, func.self).kind;
+				if (kind == SamplerRecordSource::Dynamic || kind == SamplerRecordSource::Parameter)
+				{
+					bool arg_is_array = !arg_type.array.empty();
+					decl += join(", ", arg_is_array ? "constant uint2* " : "uint2 ", to_sampler_record_param_name(name_id));
+				}
+			}
+		}
+
 		if (buffer_requires_array_length(name_id))
 		{
 			bool arg_is_array = !arg_type.array.empty();
@@ -28924,6 +30144,13 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		has_emitted_args = true;
 	}
 
+	if (uses_sampler_records() && func.self != ir.default_entry_point &&
+	    active_sampler_record_return_funcs.count(func.self) != 0 && is_array(type) && type_has_sampler_record(type))
+	{
+		SPIRV_CROSS_THROW("Functions returning arrays of samplers or sampled images are not supported with sampler "
+		                  "record emulation.");
+	}
+
 	if (sampler_function_returns_record(func))
 	{
 		if (has_emitted_args)
@@ -28961,6 +30188,20 @@ static bool needs_chroma_reconstruction(const MSLConstexprSampler *constexpr_sam
 // Returns the texture sampling function string for the specified image and sampling characteristics.
 string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
 {
+	switch (sampler_reduce_site.family)
+	{
+	case SPVFuncImplSampleReduceLevel:
+		return "spvSampleReduceLevel";
+	case SPVFuncImplSampleReduceImplicit:
+		return "spvSampleReduceImplicit";
+	case SPVFuncImplSampleReduceBias:
+		return "spvSampleReduceBias";
+	case SPVFuncImplSampleReduceGrad:
+		return "spvSampleReduceGrad";
+	default:
+		break;
+	}
+
 	VariableID img = args.base.img;
 	const MSLConstexprSampler *constexpr_sampler = nullptr;
 	bool is_dynamic_img_sampler = false;
@@ -29124,12 +30365,6 @@ string CompilerMSL::convert_to_f32(const string &expr, uint32_t components)
 	return join(type_to_glsl_constructor(t), "(", expr, ")");
 }
 
-static inline bool sampling_type_needs_f32_conversion(const SPIRType &type)
-{
-	// Double is not supported to begin with, but doesn't hurt to check for completion.
-	return type.basetype == SPIRType::Half || type.basetype == SPIRType::Double;
-}
-
 // Returns the function args for a texture sampling function for the specified image and sampling characteristics.
 string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool *p_forward)
 {
@@ -29151,6 +30386,33 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 	string farg_str;
 	bool forward = true;
 
+	// A sample lowered to a sampler reduction helper passes its operands raw.
+	bool reduce = sampler_reduce_site.family != SPVFuncImplNone;
+
+	string sampler_lod_bias_expr;
+	if (!reduce && msl_options.emulate_sampler_lod_bias && !args.base.is_fetch && !args.base.is_gather &&
+	    !args.dref && !args.sparse_texel && !is_dynamic_img_sampler && !imgtype.image.ms &&
+	    imgtype.image.dim != DimBuffer && imgtype.image.dim != DimSubpassData &&
+	    (imgtype.image.dim != Dim1D || msl_options.texture_1D_as_2D))
+	{
+		auto source = get_sampler_record_source(img);
+		if (source.kind == SamplerRecordSource::Constant)
+		{
+			int16_t raw_bias = int16_t(uint16_t(source.word1 >> 16));
+			if (raw_bias != 0)
+			{
+				float bias_val = float(raw_bias) * 0.00390625f;
+				string bias_lit = format_float(bias_val);
+				sampler_lod_bias_expr = (bias_val < 0.0f) ? join("(", bias_lit, ")") : bias_lit;
+			}
+		}
+		else if (source.kind == SamplerRecordSource::Dynamic || source.kind == SamplerRecordSource::Parameter)
+		{
+			sampler_lod_bias_expr =
+			    join("(float(as_type<int>(", to_sampler_record_expression(img), ".y) >> 16) * 0.00390625)");
+		}
+	}
+
 	if (!is_dynamic_img_sampler)
 	{
 		// Texture reference (for some cases)
@@ -29160,6 +30422,12 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			farg_str += to_expression(img);
 			for (uint32_t i = 1; i < constexpr_sampler->planes; i++)
 				farg_str += join(", ", to_expression(img), plane_name_suffix, i);
+		}
+		else if (reduce)
+		{
+			// The sampler reduction helpers take the texture, the sampler and the sampler's record.
+			auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
+			farg_str += to_expression(combined ? combined->image : img);
 		}
 		else if ((!constexpr_sampler || !constexpr_sampler->ycbcr_conversion_enable) &&
 		         msl_options.swizzle_texture_samples && args.base.is_gather)
@@ -29178,6 +30446,19 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			if (!farg_str.empty())
 				farg_str += ", ";
 			farg_str += to_sampler_expression(img);
+		}
+
+		if (reduce)
+		{
+			string record = sampler_reduce_site.record;
+			if (args.min_lod)
+			{
+				// The shader's minimum LOD raises the record's own.
+				add_spv_func_and_recompile(SPVFuncImplSampleReduceRecMinLod);
+				forward = forward && should_forward(args.min_lod);
+				record = join("spvSampleReduceRecMinLod(", record, ", ", to_unpacked_expression(args.min_lod), ")");
+			}
+			farg_str += ", " + record;
 		}
 
 		if ((!constexpr_sampler || !constexpr_sampler->ycbcr_conversion_enable) &&
@@ -29225,7 +30506,8 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 		else if (sampling_type_needs_f32_conversion(coord_type))
 			tex_coords = convert_to_f32(tex_coords, 1);
 
-		if (msl_options.texture_1D_as_2D)
+		// The sampler reduction helpers take a 1D coordinate as a scalar.
+		if (msl_options.texture_1D_as_2D && !reduce)
 		{
 			if (args.base.is_fetch)
 				tex_coords = "uint2(" + tex_coords + ", 0)";
@@ -29477,7 +30759,17 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 	if (bias && (imgtype.image.dim != Dim1D || msl_options.texture_1D_as_2D))
 	{
 		forward = forward && should_forward(bias);
-		farg_str += ", bias(" + to_unpacked_expression(bias) + ")";
+		if (reduce)
+			farg_str += ", " + to_unpacked_expression(bias);
+		else if (!sampler_lod_bias_expr.empty())
+		{
+			string bias_expr = to_enclosed_unpacked_expression(bias);
+			if (sampling_type_needs_f32_conversion(expression_type(bias)))
+				bias_expr = convert_to_f32(bias_expr, 1);
+			farg_str += join(", bias(clamp(", bias_expr, " + ", sampler_lod_bias_expr, ", -15.999, 15.999))");
+		}
+		else
+			farg_str += ", bias(" + to_unpacked_expression(bias) + ")";
 	}
 
 	// Metal does not support LOD for 1D textures.
@@ -29546,6 +30838,17 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			farg_str += join(", ", grad_opt, "(", grad_coord, "exp2(", to_unpacked_expression(lod), " - 0.5) / ", extent,
 			                 ", exp2(", to_unpacked_expression(lod), " - 0.5) / ", extent, ")");
 		}
+		else if (reduce)
+		{
+			farg_str += ", " + to_unpacked_expression(lod);
+		}
+		else if (!sampler_lod_bias_expr.empty())
+		{
+			string lod_expr = to_enclosed_unpacked_expression(lod);
+			if (sampling_type_needs_f32_conversion(expression_type(lod)))
+				lod_expr = convert_to_f32(lod_expr, 1);
+			farg_str += join(", level(", lod_expr, " + ", sampler_lod_bias_expr, ")");
+		}
 		else
 		{
 			farg_str += ", level(" + to_unpacked_expression(lod) + ")";
@@ -29557,6 +30860,12 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 		// Lod argument is optional in OpImageFetch, but we require a LOD value, pick 0 as the default.
 		// Check for sampled type as well, because is_fetch is also used for OpImageRead in MSL.
 		farg_str += ", 0";
+	}
+
+	if (!sampler_lod_bias_expr.empty() && !bias && !lod && !grad_x && !grad_y &&
+	    get_execution_model() == ExecutionModelFragment)
+	{
+		farg_str += join(", bias(", sampler_lod_bias_expr, ")");
 	}
 
 	// Metal does not support LOD for 1D textures.
@@ -29594,10 +30903,28 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			grad_opt = "unsupported_gradient_dimension";
 			break;
 		}
-		farg_str += join(", ", grad_opt, "(", grad_coord, to_unpacked_expression(grad_x), ", ", to_unpacked_expression(grad_y), ")");
+		if (reduce)
+			farg_str += join(", ", to_unpacked_expression(grad_x), ", ", to_unpacked_expression(grad_y));
+		else if (!sampler_lod_bias_expr.empty())
+		{
+			string gx_expr = to_enclosed_unpacked_expression(grad_x);
+			string gy_expr = to_enclosed_unpacked_expression(grad_y);
+			const auto &gx_type = expression_type(grad_x);
+			const auto &gy_type = expression_type(grad_y);
+			if (sampling_type_needs_f32_conversion(gx_type))
+				gx_expr = convert_to_f32(gx_expr, gx_type.vecsize);
+			if (sampling_type_needs_f32_conversion(gy_type))
+				gy_expr = convert_to_f32(gy_expr, gy_type.vecsize);
+			string scale = join("exp2(", sampler_lod_bias_expr, ")");
+			farg_str += join(", ", grad_opt, "(", grad_coord, gx_expr, " * ", scale, ", ",
+			                 gy_expr, " * ", scale, ")");
+		}
+		else
+			farg_str += join(", ", grad_opt, "(", grad_coord, to_unpacked_expression(grad_x), ", ",
+			                 to_unpacked_expression(grad_y), ")");
 	}
 
-	if (args.min_lod)
+	if (args.min_lod && !reduce)
 	{
 		if (!msl_options.supports_msl_version(2, 2))
 			SPIRV_CROSS_THROW("min_lod_clamp() is only supported in MSL 2.2+ and up.");
@@ -29626,7 +30953,10 @@ string CompilerMSL::to_function_args(const TextureFunctionArguments &args, bool 
 			if (offset_type->vecsize > 1)
 				offset_expr = enclose_expression(offset_expr) + ".x";
 
-			farg_str += join(", int2(", offset_expr, ", 0)");
+			if (reduce)
+				farg_str += ", " + offset_expr;
+			else
+				farg_str += join(", int2(", offset_expr, ", 0)");
 			break;
 
 		case Dim2D:
@@ -29793,7 +31123,15 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 		expr += "spvTextureSwizzle(";
 	}
 
-	string inner_expr = CompilerGLSL::to_texture_op(i, sparse, forward, inherited_expressions);
+	SamplerReduceSite reduce_site;
+	if (msl_options.emulate_sampler_reduction && !is_dynamic_img_sampler)
+		reduce_site = get_sampler_reduce_site(i);
+
+	string inner_expr;
+	if (reduce_site.family != SPVFuncImplNone)
+		inner_expr = to_sampler_reduce_texture_op(i, sparse, forward, inherited_expressions, reduce_site);
+	else
+		inner_expr = CompilerGLSL::to_texture_op(i, sparse, forward, inherited_expressions);
 
 	if (constexpr_sampler && constexpr_sampler->ycbcr_conversion_enable && !is_dynamic_img_sampler)
 	{
@@ -29893,6 +31231,96 @@ string CompilerMSL::to_texture_op(const Instruction &i, bool sparse, bool *forwa
 			expr += ", " + to_swizzle_expression(img) + ")";
 			used_swizzle_buffer = true;
 		}
+	}
+
+	return expr;
+}
+
+
+// Returns the sampler reduction lowering of a sample, or a site whose family is SPVFuncImplNone.
+CompilerMSL::SamplerReduceSite CompilerMSL::get_sampler_reduce_site(const Instruction &i)
+{
+	SamplerReduceSite site;
+
+	auto op = static_cast<Op>(i.op);
+	switch (op)
+	{
+	case OpImageSampleImplicitLod:
+	case OpImageSampleExplicitLod:
+	case OpImageSampleProjImplicitLod:
+	case OpImageSampleProjExplicitLod:
+		break;
+	default:
+		return site;
+	}
+
+	auto *ops = stream(i);
+	uint32_t img = ops[2];
+	auto &imgtype = get<SPIRType>(expression_type(img).self);
+	bool is_proj = op == OpImageSampleProjImplicitLod || op == OpImageSampleProjExplicitLod;
+	bool dim_is_lowered = imgtype.image.dim == Dim2D || imgtype.image.dim == Dim3D ||
+	                      (imgtype.image.dim == DimCube && !is_proj &&
+	                       !(imgtype.image.arrayed && msl_options.emulate_cube_array)) ||
+	                      (imgtype.image.dim == Dim1D && msl_options.texture_1D_as_2D);
+	if (!dim_is_lowered || imgtype.image.ms)
+		return site;
+
+	auto source = get_sampler_record_source(img);
+	if (source.kind == SamplerRecordSource::None ||
+	    (source.kind == SamplerRecordSource::Constant && (source.word1 & 3u) == 0))
+		return site;
+
+	uint32_t flags = i.length > 4 ? ops[4] : 0;
+	if (flags & ImageOperandsGradMask)
+		site.family = SPVFuncImplSampleReduceGrad;
+	else if (flags & ImageOperandsLodMask)
+		site.family = SPVFuncImplSampleReduceLevel;
+	else if (flags & ImageOperandsBiasMask)
+		site.family = SPVFuncImplSampleReduceBias;
+	else
+		site.family = SPVFuncImplSampleReduceImplicit;
+	site.has_min_lod = (flags & ImageOperandsMinLodMask) != 0;
+
+	if (source.kind == SamplerRecordSource::Constant)
+	{
+		site.record = join("uint2(", source.word0, "u, ", source.word1, "u)");
+		site.record_is_constant = true;
+	}
+	else
+		site.record = to_sampler_record_expression(img);
+
+	return site;
+}
+
+string CompilerMSL::to_sampler_reduce_texture_op(const Instruction &i, bool sparse, bool *forward,
+                                                 SmallVector<uint32_t> &inherited_expressions,
+                                                 const SamplerReduceSite &site)
+{
+	add_spv_func_and_recompile(site.family);
+	if (get<SPIRType>(expression_type(stream(i)[2]).self).image.dim == DimCube)
+		add_spv_func_and_recompile(SPVFuncImplSampleReduceCube);
+
+	// The MinLod form (or dynamic lod-bias emulation alongside reduction) below is a
+	// short-circuiting ternary, so control dependent expressions must not be forwarded into its arms.
+	if ((site.has_min_lod || msl_options.emulate_sampler_lod_bias) && !site.record_is_constant)
+	{
+		assert(current_emitting_block);
+		flush_control_dependent_expressions(current_emitting_block->self);
+	}
+
+	sampler_reduce_site = site;
+	string expr = CompilerGLSL::to_texture_op(i, sparse, forward, inherited_expressions);
+	sampler_reduce_site = {};
+
+	// With a MinLod operand or sampler lod-bias emulation, a record known only at run time to
+	// have no reduction mode keeps the original sample (with any emulated bias folded).
+	if ((site.has_min_lod || msl_options.emulate_sampler_lod_bias) && !site.record_is_constant)
+	{
+		bool native_forward = true;
+		SmallVector<uint32_t> native_inherited_expressions;
+		auto native_expr = CompilerGLSL::to_texture_op(i, sparse, &native_forward, native_inherited_expressions);
+		*forward = *forward && native_forward;
+		expr = join("((", site.record, ".y & 3u) == 0u ? ", native_expr, " : ", expr, ")");
 	}
 
 	return expr;
@@ -30082,8 +31510,55 @@ string CompilerMSL::to_func_call_arg(const SPIRFunction::Parameter &arg, uint32_
 		else if (msl_options.swizzle_texture_samples && has_sampled_images && is_sampled_image_type(type))
 			arg_str += ", " + to_swizzle_expression(var_id ? var_id : id);
 
+		// Manufacture automatic sampler record arg.
+		if (uses_sampler_records() && !is_dynamic_img_sampler && type_has_sampler_record(type))
+		{
+			bool callee_wants_record = active_sampler_record_params.count(arg.id) != 0;
+			if (callee_wants_record)
+			{
+				uint32_t record_id = var_id ? var_id : id;
+				auto source = get_sampler_record_source(record_id);
+				if (source.kind == SamplerRecordSource::Dynamic || source.kind == SamplerRecordSource::Parameter)
+					arg_str += ", " + to_sampler_record_expression(record_id);
+				else if (!arg.alias_global_variable)
+				{
+					// A function's own active sampler parameter always takes a record.
+					if (!type.array.empty())
+					{
+						bool single_const_elem =
+						    type.array.size() == 1 && type.array_size_literal[0] && type.array[0] == 1;
+						uint32_t root_id = single_const_elem ? resolve_sampler_backing_id(record_id) : 0;
+						if (single_const_elem && root_id)
+						{
+							if (sampler_const_array_vars_needing_ptr.insert(root_id).second)
+								force_recompile_guarantee_forward_progress();
+							auto cname_itr = sampler_const_array_record_names.find(root_id);
+							string cname = (cname_itr != end(sampler_const_array_record_names))
+							                   ? cname_itr->second
+							                   : join("spvConstSamplerRec_", to_name(root_id));
+							arg_str += ", " + cname;
+						}
+						else
+						{
+							SPIRV_CROSS_THROW("Passing a sampler array without dynamic sampler records to a function is not "
+							                  "supported with sampler reduction emulation.");
+						}
+					}
+					else
+						arg_str += join(", uint2(", source.word0, "u, ", source.word1, "u)");
+				}
+			}
+		}
+
 		if (buffer_requires_array_length(var_id))
-			arg_str += ", " + to_buffer_size_expression(var_id ? var_id : id);
+		{
+			uint32_t callee_param_id = arg.alias_global_variable ? uint32_t(var_id ? var_id : id) : uint32_t(arg.id);
+			bool callee_scalar = type.array.empty() && should_scalarize_buffer_size(callee_param_id);
+			bool prev_in_callee = in_callee_arg_buffer_size;
+			in_callee_arg_buffer_size = true;
+			arg_str += ", " + to_buffer_size_expression(var_id ? var_id : id, callee_scalar);
+			in_callee_arg_buffer_size = prev_in_callee;
+		}
 
 		if (is_dynamic_img_sampler)
 			arg_str += ")";
@@ -30281,6 +31756,1000 @@ string CompilerMSL::to_swizzle_expression(uint32_t id)
 		auto array_expr = expr.substr(index);
 		return image_expr + swizzle_name_suffix + array_expr;
 	}
+}
+
+string CompilerMSL::to_sampler_record_param_name(uint32_t id)
+{
+	auto expr = expression_type(id).basetype == SPIRType::Sampler ? to_expression(id) : to_sampler_expression(id);
+	auto index = expr.find_first_of('[');
+
+	// If a sampler is part of an argument buffer translate this to a legal identifier.
+	string::size_type period = 0;
+	while ((period = expr.find_first_of('.', period)) != string::npos && period < index)
+		expr[period] = '_';
+
+	if (index == string::npos)
+		return expr + sampler_record_name_suffix;
+	else
+		return expr.substr(0, index) + sampler_record_name_suffix + expr.substr(index);
+}
+
+uint32_t CompilerMSL::unwrap_sampler_id(uint32_t id) const
+{
+	uint32_t cur = id;
+	for (int step = 0; step < 64 && cur != 0; step++)
+	{
+		if (auto *combined = maybe_get<SPIRCombinedImageSampler>(cur))
+		{
+			cur = combined->sampler ? uint32_t(combined->sampler) : uint32_t(combined->image);
+			continue;
+		}
+		auto cobj_itr = sampler_copy_object_sources.find(cur);
+		if (cobj_itr != end(sampler_copy_object_sources))
+		{
+			cur = cobj_itr->second;
+			continue;
+		}
+		auto ext_itr = sampler_composite_extracts.find(cur);
+		if (ext_itr != end(sampler_composite_extracts))
+		{
+			uint32_t base = ext_itr->second.first;
+			const auto &indices = ext_itr->second.second;
+			uint32_t walk = base;
+			for (int k = 0; k < 32 && walk != 0; k++)
+			{
+				auto cp_itr = sampler_copy_sources.find(walk);
+				if (cp_itr == end(sampler_copy_sources))
+					break;
+				walk = cp_itr->second;
+			}
+			uint32_t cur_elem = walk;
+			bool resolved_construct = false;
+			for (size_t di = 0; di < indices.size(); di++)
+			{
+				auto cc_itr = sampler_composite_constructs.find(cur_elem);
+				if (cc_itr == end(sampler_composite_constructs) || indices[di] >= cc_itr->second.size())
+				{
+					resolved_construct = false;
+					break;
+				}
+				cur_elem = cc_itr->second[indices[di]];
+				resolved_construct = true;
+			}
+			if (resolved_construct && cur_elem != cur)
+			{
+				cur = cur_elem;
+				continue;
+			}
+		}
+		break;
+	}
+	return cur;
+}
+
+uint32_t CompilerMSL::resolve_sampler_backing_id(uint32_t id)
+{
+	uint32_t cur = unwrap_sampler_id(id);
+	for (int step = 0; step < 64 && cur != 0; step++)
+	{
+		if (auto *combined = maybe_get<SPIRCombinedImageSampler>(cur))
+		{
+			cur = combined->sampler ? uint32_t(combined->sampler) : uint32_t(combined->image);
+			continue;
+		}
+		if (auto *var = maybe_get_backing_variable(cur))
+		{
+			uint32_t root_id = var->basevariable ? uint32_t(var->basevariable) : uint32_t(var->self);
+			if (var->storage != StorageClassFunction || var->parameter || explicit_sampler_param_ids.count(root_id))
+				return root_id;
+		}
+		if (explicit_sampler_param_ids.count(cur))
+			return cur;
+		auto cp_itr = sampler_copy_sources.find(cur);
+		if (cp_itr != end(sampler_copy_sources))
+		{
+			cur = cp_itr->second;
+			continue;
+		}
+		auto ext_itr = sampler_composite_extracts.find(cur);
+		if (ext_itr != end(sampler_composite_extracts))
+		{
+			uint32_t next = unwrap_sampler_id(cur);
+			if (next != cur)
+			{
+				cur = next;
+				continue;
+			}
+			cur = ext_itr->second.first;
+			continue;
+		}
+		break;
+	}
+	return 0;
+}
+
+bool CompilerMSL::sampler_function_returns_record(const SPIRFunction &func) const
+{
+	if (!uses_sampler_records() || func.self == ir.default_entry_point)
+		return false;
+	if (active_sampler_record_return_funcs.count(func.self) == 0)
+		return false;
+	auto &type = get<SPIRType>(func.return_type);
+	return type.array.empty() && type_has_sampler_record(type);
+}
+
+string CompilerMSL::to_sampler_record_value_expression(uint32_t id)
+{
+	auto source = get_sampler_record_source(id);
+	if (source.kind == SamplerRecordSource::Constant)
+		return join("uint2(", source.word0, "u, ", source.word1, "u)");
+	if (source.kind == SamplerRecordSource::None)
+		return "uint2(0u)";
+	return to_sampler_record_expression(id);
+}
+
+string CompilerMSL::to_sampler_record_expression(uint32_t id)
+{
+	auto ov_itr = sampler_record_expr_overrides.find(id);
+	if (ov_itr != end(sampler_record_expr_overrides))
+		return ov_itr->second;
+
+	uint32_t samp_id = id;
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(id))
+		samp_id = combined->sampler ? uint32_t(combined->sampler) : uint32_t(combined->image);
+
+	if (samp_id != id)
+	{
+		auto ov_samp_itr = sampler_record_expr_overrides.find(samp_id);
+		if (ov_samp_itr != end(sampler_record_expr_overrides))
+			return ov_samp_itr->second;
+	}
+
+	uint32_t unwrapped = unwrap_sampler_id(samp_id);
+	if (unwrapped != samp_id)
+	{
+		auto ov_unw_itr = sampler_record_expr_overrides.find(unwrapped);
+		if (ov_unw_itr != end(sampler_record_expr_overrides))
+			return ov_unw_itr->second;
+		auto source = get_sampler_record_source(unwrapped);
+		if (source.kind == SamplerRecordSource::Constant)
+			return join("uint2(", source.word0, "u, ", source.word1, "u)");
+		samp_id = unwrapped;
+	}
+
+	auto ext_itr = sampler_composite_extracts.find(samp_id);
+	if (ext_itr != end(sampler_composite_extracts))
+	{
+		uint32_t root_id = resolve_sampler_backing_id(ext_itr->second.first);
+		if (root_id != 0)
+		{
+			string sub_expr;
+			for (uint32_t idx : ext_itr->second.second)
+				sub_expr += join("[", idx, "]");
+			if (auto *root = maybe_get<SPIRVariable>(root_id))
+			{
+				if (root->storage == StorageClassUniformConstant)
+				{
+					auto source = get_sampler_record_source(root_id);
+					if (source.kind == SamplerRecordSource::Constant)
+						return join("uint2(", source.word0, "u, ", source.word1, "u)");
+					if (is_ray_tracing_stage() && current_function &&
+					    current_function->self == ir.default_entry_point &&
+					    source.kind == SamplerRecordSource::Dynamic)
+					{
+						const char *base_records = rt_sampler_records_base_expr(/*preload_leaf=*/true);
+						return join("(&", base_records, "[", source.index, "])", sub_expr);
+					}
+				}
+			}
+			return to_sampler_record_param_name(root_id) + sub_expr;
+		}
+	}
+
+	// Rematerialize dynamic sampler-record lookups at each RT entry-point use site instead of
+	// hoisting `constant uint2*` / `constant uint2&` aliases across spvTraceRay(spvCtx), which passes
+	// mutable `spvCtx` indirectly and otherwise forces LLVM/AGX to spill those pointers across
+	// call-stack frames.
+	if (is_ray_tracing_stage() && current_function && current_function->self == ir.default_entry_point)
+	{
+		uint32_t root_id = resolve_sampler_backing_id(samp_id);
+		auto *root = root_id ? maybe_get<SPIRVariable>(root_id) : nullptr;
+		if (root && root->storage == StorageClassUniformConstant)
+		{
+			auto source = get_sampler_record_source(samp_id);
+			if (source.kind == SamplerRecordSource::Dynamic)
+			{
+				const char *base_records = rt_sampler_records_base_expr(/*preload_leaf=*/true);
+				auto expr = expression_type(samp_id).basetype == SPIRType::Sampler ? to_expression(samp_id)
+				                                                                   : to_sampler_expression(samp_id);
+				auto index_pos = expr.find_first_of('[');
+				if (index_pos != string::npos)
+					return join("(&", base_records, "[", source.index, "])", expr.substr(index_pos));
+				if (!get_variable_data_type(*root).array.empty())
+					return join("(&", base_records, "[", source.index, "])");
+				return join(base_records, "[", source.index, "]");
+			}
+		}
+	}
+	return to_sampler_record_param_name(samp_id);
+}
+
+uint32_t CompilerMSL::instruction_sampler_record_usage_flags(const Instruction &i, const SPIRType &imgtype) const
+{
+	auto op = static_cast<Op>(i.op);
+	auto *ops = stream(i);
+
+	if (op == OpImageQueryLod)
+	{
+		if (!msl_options.emulate_sampler_lod_bias)
+			return 0u;
+		bool supported = imgtype.image.dim == Dim2D || imgtype.image.dim == DimCube || imgtype.image.dim == Dim3D ||
+		                 (imgtype.image.dim == Dim1D && msl_options.texture_1D_as_2D);
+		return supported ? kSamplerRecordUsageQueryLod : 0u;
+	}
+
+	switch (op)
+	{
+	case OpImageSampleImplicitLod:
+	case OpImageSampleExplicitLod:
+	case OpImageSampleProjImplicitLod:
+	case OpImageSampleProjExplicitLod:
+		break;
+	default:
+		return 0u;
+	}
+
+	if (imgtype.image.ms)
+		return 0u;
+
+	uint32_t flags = i.length > 4 ? ops[4] : 0;
+	uint32_t usage = 0u;
+
+	if (msl_options.emulate_sampler_reduction)
+	{
+		bool is_proj = op == OpImageSampleProjImplicitLod || op == OpImageSampleProjExplicitLod;
+		bool dim_is_lowered = imgtype.image.dim == Dim2D || imgtype.image.dim == Dim3D ||
+		                      (imgtype.image.dim == DimCube && !is_proj &&
+		                       !(imgtype.image.arrayed && msl_options.emulate_cube_array)) ||
+		                      (imgtype.image.dim == Dim1D && msl_options.texture_1D_as_2D);
+		bool is_implicit_or_bias = !(flags & (ImageOperandsGradMask | ImageOperandsLodMask));
+		if (dim_is_lowered &&
+		    !(is_implicit_or_bias && (is_ray_tracing_stage() || is_intersection_function_stage())))
+		{
+			usage |= kSamplerRecordUsageReduction;
+		}
+	}
+
+	if (msl_options.emulate_sampler_lod_bias && imgtype.image.dim != DimBuffer &&
+	    imgtype.image.dim != DimSubpassData && (imgtype.image.dim != Dim1D || msl_options.texture_1D_as_2D))
+	{
+		if ((flags & (ImageOperandsBiasMask | ImageOperandsLodMask | ImageOperandsGradMask)) != 0 ||
+		    get_execution_model() == ExecutionModelFragment)
+		{
+			usage |= kSamplerRecordUsageLodBias;
+		}
+	}
+
+	return usage;
+}
+
+bool CompilerMSL::instruction_uses_sampler_record(const Instruction &i, const SPIRType &imgtype) const
+{
+	return instruction_sampler_record_usage_flags(i, imgtype) != 0u;
+}
+
+void CompilerMSL::analyze_sampler_record_usage()
+{
+	active_sampler_record_vars.clear();
+	active_sampler_record_func_globals.clear();
+	active_sampler_record_params.clear();
+	active_sampler_record_ids.clear();
+	active_sampler_record_return_funcs.clear();
+	active_sampler_record_var_usage_flags.clear();
+	explicit_sampler_param_ids.clear();
+	sampler_explicit_param_types.clear();
+	sampler_composite_extracts.clear();
+	sampler_composite_constructs.clear();
+	sampler_copy_sources.clear();
+	sampler_copy_object_sources.clear();
+	sampler_select_operands.clear();
+	sampler_const_array_vars_needing_ptr.clear();
+	sampler_const_array_record_names.clear();
+
+	struct CallSite
+	{
+		uint32_t caller_id = 0;
+		uint32_t res_id = 0;
+		uint32_t callee_id = 0;
+		SmallVector<uint32_t> args;
+	};
+	struct ParamInfo
+	{
+		uint32_t func_id;
+		uint32_t index;
+		bool is_array;
+	};
+
+	SmallVector<uint32_t> func_queue;
+	std::unordered_set<uint32_t> visited_funcs;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> intra_deps;
+	std::unordered_map<uint32_t, uint32_t> id_types;
+	std::unordered_map<uint32_t, uint32_t> id_owner_func;
+	std::unordered_set<uint32_t> explicit_param_ids;
+	std::unordered_map<uint32_t, ParamInfo> param_info;
+	SmallVector<CallSite> all_call_sites;
+	std::unordered_map<uint32_t, SmallVector<size_t>> func_calls;
+	std::unordered_map<uint32_t, SmallVector<size_t>> call_sites_by_callee;
+	std::unordered_map<uint32_t, size_t> call_site_by_res;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> func_returns;
+
+	auto get_type_of_id = [&](uint32_t id) -> const SPIRType *
+	{
+		auto itr = id_types.find(id);
+		if (itr != id_types.end())
+			return &get<SPIRType>(itr->second);
+		if (auto *var = maybe_get<SPIRVariable>(id))
+			return &get<SPIRType>(var->basetype);
+		if (auto *undef = maybe_get<SPIRUndef>(id))
+			return &get<SPIRType>(undef->basetype);
+		return nullptr;
+	};
+
+	ir.for_each_typed_id<SPIRVariable>([&](uint32_t self, const SPIRVariable &var) {
+		id_types[self] = var.basetype;
+		if (var.basevariable)
+			intra_deps[self].push_back(var.basevariable);
+	});
+
+	if (visited_funcs.insert(ir.default_entry_point).second)
+		func_queue.push_back(ir.default_entry_point);
+
+	for (size_t fi = 0; fi < func_queue.size(); fi++)
+	{
+		auto *func = maybe_get<SPIRFunction>(func_queue[fi]);
+		if (!func)
+			continue;
+
+		for (uint32_t v : func->local_variables)
+			id_owner_func[v] = func->self;
+
+		for (uint32_t k = 0; k < uint32_t(func->arguments.size()); k++)
+		{
+			const auto &arg = func->arguments[k];
+			id_types[arg.id] = arg.type;
+			id_owner_func[arg.id] = func->self;
+			if (!arg.alias_global_variable)
+			{
+				explicit_param_ids.insert(arg.id);
+				explicit_sampler_param_ids.insert(arg.id);
+				sampler_explicit_param_types[arg.id] = arg.type;
+				bool is_arr = !get<SPIRType>(arg.type).array.empty();
+				param_info[arg.id] = { func->self, k, is_arr };
+			}
+		}
+
+		for (auto block_id : func->blocks)
+		{
+			auto &block = get<SPIRBlock>(block_id);
+			if (block.terminator == SPIRBlock::Return && block.return_value)
+				func_returns[func->self].push_back(block.return_value);
+			for (const auto &phi : block.phi_variables)
+			{
+				id_owner_func[phi.function_variable] = func->self;
+				intra_deps[phi.function_variable].push_back(phi.local_variable);
+			}
+			for (const auto &i : block.ops)
+			{
+				auto op = static_cast<Op>(i.op);
+				const auto *ops = stream(i);
+				switch (op)
+				{
+				case OpLoad:
+				case OpAccessChain:
+				case OpInBoundsAccessChain:
+				case OpPtrAccessChain:
+				case OpInBoundsPtrAccessChain:
+					if (i.length >= 3)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						intra_deps[ops[1]].push_back(ops[2]);
+						sampler_copy_sources[ops[1]] = ops[2];
+					}
+					break;
+				case OpCopyObject:
+					if (i.length >= 3)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						intra_deps[ops[1]].push_back(ops[2]);
+						sampler_copy_sources[ops[1]] = ops[2];
+						sampler_copy_object_sources[ops[1]] = ops[2];
+					}
+					break;
+				case OpCompositeExtract:
+					if (i.length >= 4)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						intra_deps[ops[1]].push_back(ops[2]);
+						SmallVector<uint32_t> indices;
+						for (uint32_t k = 3; k < i.length; k++)
+							indices.push_back(ops[k]);
+						sampler_composite_extracts[ops[1]] = { ops[2], std::move(indices) };
+					}
+					break;
+				case OpCompositeConstruct:
+					if (i.length >= 3)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						SmallVector<uint32_t> elems;
+						for (uint32_t k = 2; k < i.length; k++)
+						{
+							intra_deps[ops[1]].push_back(ops[k]);
+							elems.push_back(ops[k]);
+						}
+						sampler_composite_constructs[ops[1]] = std::move(elems);
+					}
+					break;
+				case OpSampledImage:
+					if (i.length >= 4)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						// Sampler records belong solely to the sampler operand, never the image operand.
+						intra_deps[ops[1]].push_back(ops[3]);
+						sampler_copy_sources[ops[1]] = ops[3];
+					}
+					break;
+				case OpSelect:
+					if (i.length >= 5)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						intra_deps[ops[1]].push_back(ops[3]);
+						intra_deps[ops[1]].push_back(ops[4]);
+						sampler_select_operands[ops[1]] = { ops[3], ops[4] };
+					}
+					break;
+				case OpStore:
+					if (i.length >= 2)
+						intra_deps[ops[0]].push_back(ops[1]);
+					break;
+				case OpFunctionCall:
+					if (i.length >= 3)
+					{
+						id_types[ops[1]] = ops[0];
+						id_owner_func[ops[1]] = func->self;
+						uint32_t callee_id = ops[2];
+						if (visited_funcs.insert(callee_id).second)
+							func_queue.push_back(callee_id);
+						CallSite cs;
+						cs.caller_id = func->self;
+						cs.res_id = ops[1];
+						cs.callee_id = callee_id;
+						for (uint32_t k = 3; k < i.length; k++)
+							cs.args.push_back(ops[k]);
+						size_t cs_idx = all_call_sites.size();
+						all_call_sites.push_back(std::move(cs));
+						func_calls[func->self].push_back(cs_idx);
+						call_sites_by_callee[callee_id].push_back(cs_idx);
+						call_site_by_res[ops[1]] = cs_idx;
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+	}
+
+	// Phase 2: monotone per-function return summaries.
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> ret_scalar_params;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> ret_array_params;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> ret_global_vars;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> ret_internal_ids;
+
+	bool summary_changed = true;
+	while (summary_changed)
+	{
+		summary_changed = false;
+		for (uint32_t f_id : func_queue)
+		{
+			auto ret_itr = func_returns.find(f_id);
+			if (ret_itr == end(func_returns))
+				continue;
+
+			SmallVector<uint32_t> sq;
+			std::unordered_set<uint32_t> seen;
+			for (uint32_t rv : ret_itr->second)
+				if (rv && seen.insert(rv).second)
+					sq.push_back(rv);
+
+			for (size_t si = 0; si < sq.size(); si++)
+			{
+				uint32_t u = sq[si];
+				if (ret_internal_ids[f_id].insert(u).second)
+					summary_changed = true;
+
+				auto p_itr = param_info.find(u);
+				if (p_itr != end(param_info) && p_itr->second.func_id == f_id)
+				{
+					auto &target_set = p_itr->second.is_array ? ret_array_params[f_id] : ret_scalar_params[f_id];
+					if (target_set.insert(p_itr->second.index).second)
+						summary_changed = true;
+				}
+				else if (auto *var = maybe_get<SPIRVariable>(u))
+				{
+					if (!var->basevariable && var->storage == StorageClassUniformConstant &&
+					    type_has_sampler_record(get_variable_data_type(*var)))
+					{
+						if (ret_global_vars[f_id].insert(var->self).second)
+							summary_changed = true;
+					}
+				}
+
+				auto dep_itr = intra_deps.find(u);
+				if (dep_itr != end(intra_deps))
+					for (uint32_t src_id : dep_itr->second)
+						if (src_id && seen.insert(src_id).second)
+							sq.push_back(src_id);
+
+				auto cs_itr = call_site_by_res.find(u);
+				if (cs_itr != end(call_site_by_res))
+				{
+					const auto &cs = all_call_sites[cs_itr->second];
+					uint32_t g = cs.callee_id;
+					auto rg_itr = ret_global_vars.find(g);
+					if (rg_itr != end(ret_global_vars))
+						for (uint32_t gv : rg_itr->second)
+							if (ret_global_vars[f_id].insert(gv).second)
+								summary_changed = true;
+					auto rs_itr = ret_scalar_params.find(g);
+					if (rs_itr != end(ret_scalar_params))
+						for (uint32_t k : rs_itr->second)
+							if (k < cs.args.size() && cs.args[k] && seen.insert(cs.args[k]).second)
+								sq.push_back(cs.args[k]);
+					auto ra_itr = ret_array_params.find(g);
+					if (ra_itr != end(ret_array_params))
+						for (uint32_t k : ra_itr->second)
+							if (k < cs.args.size() && cs.args[k] && seen.insert(cs.args[k]).second)
+								sq.push_back(cs.args[k]);
+				}
+			}
+		}
+	}
+
+	// Phase 3: demand propagation (call-site-sensitive for scalar returns, conservative for array returns).
+	SmallVector<std::pair<uint32_t, uint32_t>> uq;
+	std::unordered_set<uint32_t> visited_ids;
+	std::unordered_set<uint32_t> unconditional_visited;
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> func_uses_global;
+
+	auto push_unconditional = [&](uint32_t id, uint32_t fn_id)
+	{
+		if (!id)
+			return;
+		visited_ids.insert(id);
+		if (auto *var = maybe_get<SPIRVariable>(id))
+		{
+			if (!var->basevariable && var->storage == StorageClassUniformConstant &&
+			    type_has_sampler_record(get_variable_data_type(*var)))
+			{
+				active_sampler_record_vars.insert(var->self);
+				if (fn_id)
+					func_uses_global[fn_id].insert(var->self);
+			}
+		}
+		if (unconditional_visited.insert(id).second)
+			uq.push_back({ id, fn_id });
+	};
+
+	std::function<void(uint32_t)> activate_return_callee = [&](uint32_t callee_id)
+	{
+		if (callee_id == ir.default_entry_point)
+			return;
+		auto *callee = maybe_get<SPIRFunction>(callee_id);
+		if (!callee)
+			return;
+		const auto &rtype = get<SPIRType>(callee->return_type);
+		if (!type_has_sampler_record(rtype))
+			return;
+		if (!rtype.array.empty())
+			SPIRV_CROSS_THROW("Functions returning arrays of samplers or sampled images are not supported with "
+			                  "sampler record emulation.");
+		if (!active_sampler_record_return_funcs.insert(callee_id).second)
+			return;
+
+		auto ri_itr = ret_internal_ids.find(callee_id);
+		if (ri_itr != end(ret_internal_ids))
+			for (uint32_t rid : ri_itr->second)
+				visited_ids.insert(rid);
+
+		auto rs_itr = ret_scalar_params.find(callee_id);
+		if (rs_itr != end(ret_scalar_params))
+		{
+			for (uint32_t k : rs_itr->second)
+			{
+				if (k < callee->arguments.size() &&
+				    type_has_sampler_record(get<SPIRType>(callee->arguments[k].type)))
+				{
+					uint32_t pid = callee->arguments[k].id;
+					active_sampler_record_params.insert(pid);
+					visited_ids.insert(pid);
+				}
+			}
+		}
+
+		auto ra_itr = ret_array_params.find(callee_id);
+		if (ra_itr != end(ret_array_params))
+			for (uint32_t k : ra_itr->second)
+				if (k < callee->arguments.size())
+					push_unconditional(callee->arguments[k].id, callee_id);
+
+		auto rg_itr = ret_global_vars.find(callee_id);
+		if (rg_itr != end(ret_global_vars))
+		{
+			for (uint32_t gv : rg_itr->second)
+			{
+				active_sampler_record_vars.insert(gv);
+				func_uses_global[callee_id].insert(gv);
+				visited_ids.insert(gv);
+			}
+		}
+
+		auto fc_itr = func_calls.find(callee_id);
+		if (fc_itr != end(func_calls) && ri_itr != end(ret_internal_ids))
+		{
+			for (size_t cs_idx : fc_itr->second)
+			{
+				const auto &sub_cs = all_call_sites[cs_idx];
+				if (ri_itr->second.count(sub_cs.res_id))
+					activate_return_callee(sub_cs.callee_id);
+			}
+		}
+	};
+
+	std::unordered_map<uint32_t, uint32_t> id_usage_flags;
+	SmallVector<std::pair<uint32_t, uint32_t>> flag_uq;
+	auto propagate_usage = [&](uint32_t id, uint32_t fn_id, uint32_t bits)
+	{
+		if (!id || bits == 0u)
+			return;
+		uint32_t &cur = id_usage_flags[id];
+		uint32_t next = cur | bits;
+		if (next == cur)
+			return;
+		cur = next;
+		if (auto *var = maybe_get<SPIRVariable>(id))
+		{
+			if (!var->basevariable && var->storage == StorageClassUniformConstant &&
+			    type_has_sampler_record(get_variable_data_type(*var)))
+			{
+				active_sampler_record_var_usage_flags[var->self] |= bits;
+			}
+		}
+		flag_uq.push_back({ id, fn_id });
+	};
+
+	for (uint32_t func_id : func_queue)
+	{
+		auto *func = maybe_get<SPIRFunction>(func_id);
+		if (!func)
+			continue;
+
+		for (auto block_id : func->blocks)
+		{
+			auto &block = get<SPIRBlock>(block_id);
+			for (const auto &i : block.ops)
+			{
+				auto op = static_cast<Op>(i.op);
+				if (op != OpImageQueryLod && op != OpImageSampleImplicitLod && op != OpImageSampleExplicitLod &&
+				    op != OpImageSampleProjImplicitLod && op != OpImageSampleProjExplicitLod)
+					continue;
+				if (i.length < 3)
+					continue;
+
+				uint32_t img_id = stream(i)[2];
+				const SPIRType *type = get_type_of_id(img_id);
+				if (!type)
+					continue;
+				const auto &imgtype = get<SPIRType>(type->self);
+				uint32_t uflags = instruction_sampler_record_usage_flags(i, imgtype);
+				if (uflags != 0u)
+				{
+					push_unconditional(img_id, func_id);
+					propagate_usage(img_id, func_id, uflags);
+				}
+			}
+		}
+	}
+
+	for (size_t fi = 0; fi < flag_uq.size(); fi++)
+	{
+		uint32_t id = flag_uq[fi].first;
+		uint32_t fn_id = flag_uq[fi].second;
+		uint32_t bits = id_usage_flags[id];
+
+		if (explicit_param_ids.count(id))
+		{
+			auto p_itr = param_info.find(id);
+			if (p_itr != end(param_info))
+			{
+				auto cs_list_itr = call_sites_by_callee.find(p_itr->second.func_id);
+				if (cs_list_itr != end(call_sites_by_callee))
+				{
+					for (size_t cs_idx : cs_list_itr->second)
+					{
+						const auto &cs = all_call_sites[cs_idx];
+						if (p_itr->second.index < cs.args.size())
+							propagate_usage(cs.args[p_itr->second.index], cs.caller_id, bits);
+					}
+				}
+			}
+		}
+
+		auto cs_itr = call_site_by_res.find(id);
+		if (cs_itr != end(call_site_by_res))
+		{
+			const auto &cs = all_call_sites[cs_itr->second];
+			auto rg_itr = ret_global_vars.find(cs.callee_id);
+			if (rg_itr != end(ret_global_vars))
+				for (uint32_t gv : rg_itr->second)
+					propagate_usage(gv, cs.callee_id, bits);
+			auto rs_itr = ret_scalar_params.find(cs.callee_id);
+			if (rs_itr != end(ret_scalar_params))
+				for (uint32_t k : rs_itr->second)
+					if (k < cs.args.size())
+						propagate_usage(cs.args[k], cs.caller_id, bits);
+			auto ra_itr = ret_array_params.find(cs.callee_id);
+			if (ra_itr != end(ret_array_params))
+			{
+				if (auto *callee = maybe_get<SPIRFunction>(cs.callee_id))
+				{
+					for (uint32_t k : ra_itr->second)
+						if (k < callee->arguments.size())
+							propagate_usage(callee->arguments[k].id, cs.callee_id, bits);
+				}
+			}
+		}
+
+		auto dep_itr = intra_deps.find(id);
+		if (dep_itr != end(intra_deps))
+		{
+			for (uint32_t src_id : dep_itr->second)
+			{
+				auto own_itr = id_owner_func.find(src_id);
+				uint32_t next_fn = (own_itr != end(id_owner_func)) ? own_itr->second : fn_id;
+				propagate_usage(src_id, next_fn, bits);
+			}
+		}
+	}
+
+	for (size_t ui = 0; ui < uq.size(); ui++)
+	{
+		uint32_t id = uq[ui].first;
+		uint32_t fn_id = uq[ui].second;
+
+		if (explicit_param_ids.count(id))
+		{
+			if (const SPIRType *type = get_type_of_id(id))
+				if (type_has_sampler_record(get<SPIRType>(type->self)))
+					active_sampler_record_params.insert(id);
+
+			auto p_itr = param_info.find(id);
+			if (p_itr != end(param_info))
+			{
+				auto cs_list_itr = call_sites_by_callee.find(p_itr->second.func_id);
+				if (cs_list_itr != end(call_sites_by_callee))
+				{
+					for (size_t cs_idx : cs_list_itr->second)
+					{
+						const auto &cs = all_call_sites[cs_idx];
+						if (p_itr->second.index < cs.args.size())
+							push_unconditional(cs.args[p_itr->second.index], cs.caller_id);
+					}
+				}
+			}
+		}
+
+		auto cs_itr = call_site_by_res.find(id);
+		if (cs_itr != end(call_site_by_res))
+		{
+			const auto &cs = all_call_sites[cs_itr->second];
+			activate_return_callee(cs.callee_id);
+			auto rs_itr = ret_scalar_params.find(cs.callee_id);
+			if (rs_itr != end(ret_scalar_params))
+				for (uint32_t k : rs_itr->second)
+					if (k < cs.args.size())
+						push_unconditional(cs.args[k], cs.caller_id);
+		}
+
+		auto dep_itr = intra_deps.find(id);
+		if (dep_itr != end(intra_deps))
+		{
+			for (uint32_t src_id : dep_itr->second)
+			{
+				auto own_itr = id_owner_func.find(src_id);
+				uint32_t next_fn = (own_itr != end(id_owner_func)) ? own_itr->second : fn_id;
+				push_unconditional(src_id, next_fn);
+			}
+		}
+	}
+
+	active_sampler_record_ids = visited_ids;
+
+	// Phase 4: bottom-up per-function global alias reachability across the call graph.
+	for (uint32_t f_id : func_queue)
+	{
+		auto ug_itr = func_uses_global.find(f_id);
+		if (ug_itr == end(func_uses_global))
+			continue;
+		for (uint32_t gv : ug_itr->second)
+			if (active_sampler_record_vars.count(gv))
+				active_sampler_record_func_globals[f_id].insert(gv);
+	}
+
+	bool fg_changed = true;
+	while (fg_changed)
+	{
+		fg_changed = false;
+		for (uint32_t f_id : func_queue)
+		{
+			auto fc_itr = func_calls.find(f_id);
+			if (fc_itr == end(func_calls))
+				continue;
+			auto &caller_globals = active_sampler_record_func_globals[f_id];
+			for (size_t cs_idx : fc_itr->second)
+			{
+				uint32_t callee_id = all_call_sites[cs_idx].callee_id;
+				auto cg_itr = active_sampler_record_func_globals.find(callee_id);
+				if (cg_itr == end(active_sampler_record_func_globals))
+					continue;
+				for (uint32_t gv : cg_itr->second)
+					if (caller_globals.insert(gv).second)
+						fg_changed = true;
+			}
+		}
+	}
+}
+
+void CompilerMSL::finalize_sampler_record_alias_params()
+{
+	if (!uses_sampler_records())
+		return;
+
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, SPIRFunction &func) {
+		if (func.self == ir.default_entry_point)
+			return;
+		auto fg_itr = active_sampler_record_func_globals.find(func.self);
+		if (fg_itr == end(active_sampler_record_func_globals))
+			return;
+		for (const auto &arg : func.arguments)
+		{
+			if (!arg.alias_global_variable)
+				continue;
+			auto *var = maybe_get<SPIRVariable>(arg.id);
+			uint32_t base_var_id = (var && var->basevariable) ? uint32_t(var->basevariable) : uint32_t(arg.id);
+			if (active_sampler_record_vars.count(base_var_id) && fg_itr->second.count(base_var_id))
+				active_sampler_record_params.insert(arg.id);
+		}
+	});
+}
+
+// Resolves the sampler reduction record of a sampler, a combined image sampler or an OpSampledImage result.
+// An implicit global parameter takes its global's source, a function's own parameter takes a record parameter.
+CompilerMSL::SamplerRecordSource CompilerMSL::get_sampler_record_source(uint32_t id, uint32_t func_id)
+{
+	if (auto *combined = maybe_get<SPIRCombinedImageSampler>(id))
+		id = combined->sampler ? uint32_t(combined->sampler) : uint32_t(combined->image);
+
+	uint32_t unwrapped = unwrap_sampler_id(id);
+	if (unwrapped != id)
+		id = unwrapped;
+
+	SamplerRecordSource source;
+	if (sampler_record_expr_overrides.count(id) || sampler_select_operands.count(id))
+	{
+		if (active_sampler_record_ids.count(id))
+			source.kind = SamplerRecordSource::Parameter;
+		return source;
+	}
+
+	if (auto *direct_var = maybe_get<SPIRVariable>(id))
+	{
+		if (direct_var->storage == StorageClassFunction && !direct_var->parameter && !direct_var->basevariable)
+		{
+			if (active_sampler_record_ids.count(direct_var->self))
+				source.kind = SamplerRecordSource::Parameter;
+			return source;
+		}
+	}
+
+	uint32_t root_id = resolve_sampler_backing_id(id);
+	if (!root_id)
+	{
+		if (maybe_get<SPIRUndef>(id))
+			return source;
+		if (active_sampler_record_ids.count(id))
+		{
+			source.kind = SamplerRecordSource::Parameter;
+			return source;
+		}
+		if (const auto *tp = maybe_get<SPIRExpression>(id))
+		{
+			if (type_has_sampler_record(get<SPIRType>(tp->expression_type)))
+				return source;
+		}
+		SPIRV_CROSS_THROW("Cannot find the variable of a sampler for sampler reduction emulation.");
+	}
+
+	if (explicit_sampler_param_ids.count(root_id))
+	{
+		if (find_constexpr_sampler(root_id) != nullptr || constexpr_sampler_callee_params.count(root_id) != 0)
+			return source;
+		if (!active_sampler_record_params.count(root_id))
+			return source;
+		source.kind = SamplerRecordSource::Parameter;
+		return source;
+	}
+
+	auto *root = maybe_get<SPIRVariable>(root_id);
+	if (!root)
+		SPIRV_CROSS_THROW("Cannot find the variable of a sampler for sampler reduction emulation.");
+
+	auto &type = get_variable_data_type(*root);
+	if (!type_has_sampler_record(type))
+		return source;
+
+	if (root->storage != StorageClassUniformConstant)
+	{
+		if (root->basevariable || !root->parameter)
+			SPIRV_CROSS_THROW("Cannot find the variable of a sampler for sampler reduction emulation.");
+		if (!active_sampler_record_params.count(root->self))
+			return source;
+		source.kind = SamplerRecordSource::Parameter;
+		return source;
+	}
+
+	if (!active_sampler_record_vars.count(root->self))
+		return source;
+
+	uint32_t check_func = func_id ? func_id : (current_function ? uint32_t(current_function->self) : 0u);
+	if (check_func && check_func != ir.default_entry_point)
+	{
+		auto fg_itr = active_sampler_record_func_globals.find(check_func);
+		if (fg_itr == end(active_sampler_record_func_globals) || fg_itr->second.count(root->self) == 0)
+			return source;
+	}
+
+	if (find_constexpr_sampler(root->self))
+		return source;
+
+	auto itr = sampler_record_sources.find(
+	    { get_decoration(root->self, DecorationDescriptorSet), get_decoration(root->self, DecorationBinding) });
+	if (itr == end(sampler_record_sources))
+		return source;
+
+	if (!type.array.empty() && itr->second.kind == SamplerRecordSource::Constant)
+	{
+		bool single_const_elem = type.array.size() == 1 && type.array_size_literal[0] && type.array[0] == 1;
+		if (!single_const_elem)
+			SPIRV_CROSS_THROW("A constant sampler record cannot be used for an array of samplers.");
+	}
+	if (type.array.size() > 1)
+		SPIRV_CROSS_THROW("Arrays of arrays of samplers are not supported with sampler reduction emulation.");
+
+	return itr->second;
+}
+
+// An active sampler or combined image sampler whose records are read from a records array.
+bool CompilerMSL::is_dynamic_sampler_record_variable(const SPIRVariable &var)
+{
+	return uses_sampler_records() && var.storage == StorageClassUniformConstant &&
+	       !is_hidden_variable(var) && active_sampler_record_vars.count(var.self) != 0 &&
+	       get_sampler_record_source(var.self).kind == SamplerRecordSource::Dynamic;
 }
 
 string CompilerMSL::to_buffer_size_expression(uint32_t id, bool as_scalar)
@@ -31420,7 +33889,7 @@ void CompilerMSL::emit_local_variable_side_declarations(SPIRFunction &func)
 			statement("alignas(16) uchar spvLocalHitAttrs[32];");
 	}
 
-	if (false)
+	if (uses_sampler_records())
 	{
 		for (auto &v : func.local_variables)
 		{
@@ -31494,7 +33963,7 @@ void CompilerMSL::emit_local_variable_side_declarations(SPIRFunction &func)
 
 void CompilerMSL::emit_phi_side_assignment(const SPIRBlock::Phi &phi)
 {
-	if (false)
+	if (uses_sampler_records())
 	{
 		auto *var = maybe_get<SPIRVariable>(phi.function_variable);
 		if (var && var->phi_variable && type_has_sampler_record(get_variable_data_type(*var)) &&
@@ -31684,7 +34153,7 @@ void CompilerMSL::emit_return_value_side_assignment(uint32_t value_id)
 		}
 	}
 
-	if (false && current_function && sampler_function_returns_record(*current_function))
+	if (uses_sampler_records() && current_function && sampler_function_returns_record(*current_function))
 		statement("spvReturnSamplerRec = ", to_sampler_record_value_expression(value_id), ";");
 
 	if (!msl_options.robust_buffer_access || !current_function)
@@ -31806,11 +34275,6 @@ string CompilerMSL::robust_buffer_call_bound_expression(uint32_t id)
 		return join("(", sz_ul, " >= ", off, " ? uint(", sz_ul, " - ", off, ") : 0u)");
 	}
 }
-bool CompilerMSL::sampler_function_returns_record(const SPIRFunction &) const
-{
-	return false;
-}
-
 
 void CompilerMSL::reset(uint32_t iteration_count)
 {
@@ -52824,32 +55288,57 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 					}
 				});
 			}
-		}
-		else if ((var.storage == StorageClassStorageBuffer || (var.storage == StorageClassUniform && ssbo)) &&
-		         !is_hidden_variable(var))
-		{
-			if (buffer_requires_array_length(var.self))
-			{
-				entry_func.fixup_hooks_in.push_back(
-				    [this, &type, &var, var_id]()
-				    {
-					    bool is_array_type = !type.array.empty() && !is_var_runtime_size_array(var);
 
+			if (!is_ray_tracing_stage() && is_dynamic_sampler_record_variable(var))
+			{
+				uint32_t record_index = get_sampler_record_source(var_id).index;
+				entry_func.fixup_hooks_in.push_back(
+				    [this, &type, var_id, record_index]()
+				    {
+					    bool is_array_type = !type.array.empty();
+
+					    string records;
 					    uint32_t desc_set = get_decoration(var_id, DecorationDescriptorSet);
-					    if (descriptor_set_is_argument_buffer(desc_set))
+					    if (!msl_options.sampler_records_per_stage_buffer && !is_ray_tracing_stage() &&
+					        descriptor_set_is_argument_buffer(desc_set))
+						    records = join(to_name(argument_buffer_ids[desc_set]), ".spvSamplerRecords");
+					    else if (sampler_records_buffer_id)
+						    records = to_name(sampler_records_buffer_id);
+					    else
+						    SPIRV_CROSS_THROW("The sampler records buffer was not declared.");
+
+					    if (is_array_type)
 					    {
-						    statement("constant uint", is_array_type ? "* " : "& ", to_buffer_size_expression(var_id),
-						              is_array_type ? " = &" : " = ", to_name(argument_buffer_ids[desc_set]),
-						              ".spvBufferSizeConstants", "[",
-						              convert_to_string(get_metal_resource_index(var, SPIRType::UInt)), "];");
+						    statement("constant uint2* ", to_sampler_record_expression(var_id),
+						              " = &", records, "[", convert_to_string(record_index), "];");
 					    }
 					    else
 					    {
-						    // If we have an array of images, we need to be able to index into it, so take a pointer instead.
-						    statement("constant uint", is_array_type ? "* " : "& ", to_buffer_size_expression(var_id),
-						              is_array_type ? " = &" : " = ", to_name(buffer_size_buffer_id), "[",
-						              convert_to_string(get_metal_resource_index(var, type.basetype)), "];");
+						    statement("constant uint2& ", to_sampler_record_expression(var_id),
+						              " = ", records, "[", convert_to_string(record_index), "];");
 					    }
+				    });
+			}
+		}
+		// A plain UNIFORM buffer also needs its metadata alias once
+		// robust_buffer_access is on — OpArrayLength only ever reaches storage buffers, so the
+		// `ssbo` term alone would leave `<name>BufferSize` referenced and undeclared.
+		else if ((var.storage == StorageClassStorageBuffer || (var.storage == StorageClassUniform && ssbo) ||
+		          (var.storage == StorageClassUniform && msl_options.robust_buffer_access)) &&
+		         !is_hidden_variable(var))
+		{
+			if (buffer_requires_array_length(var.self) && !(is_sized_buffer_descriptor_var(var) && !type.array.empty()))
+			{
+				entry_func.fixup_hooks_in.push_back(
+				    [this, var_id]()
+				    {
+					    if (post_guard_buffer_size_block.count(var_id))
+					    {
+						    if (inlined_buffer_size_var_ids.count(var_id))
+							    emit_scalar_buffer_size_decl_or_inline(var_id);
+						    return;
+					    }
+					    emit_scalar_buffer_size_decl_or_inline(var_id);
 				    });
 			}
 		}
@@ -65390,7 +67879,9 @@ void CompilerMSL::analyze_argument_buffers()
 
 	bool set_needs_swizzle_buffer[kMaxArgumentBuffers] = {};
 	bool set_needs_buffer_sizes[kMaxArgumentBuffers] = {};
+	bool set_needs_sampler_records[kMaxArgumentBuffers] = {};
 	bool needs_buffer_sizes = false;
+	bool needs_sampler_records = false;
 
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t self, SPIRVariable &var) {
 		if ((var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
@@ -65481,20 +67972,22 @@ void CompilerMSL::analyze_argument_buffers()
 		}
 	});
 
-	if (needs_swizzle_buffer_def || needs_buffer_sizes)
+	if (needs_swizzle_buffer_def || needs_buffer_sizes || needs_sampler_records)
 	{
 		uint32_t uint_ptr_type_id = 0;
 		// The metadata array's element is the 8-byte `spvDescMeta` record, so it
 		// needs its own pointer type; the swizzle array stays a 4-byte `uint` array.
 		uint32_t meta_ptr_type_id = 0;
+		uint32_t uint2_ptr_type_id = 0;
 
 		// We might have to add a swizzle buffer resource to the set.
 		for (uint32_t desc_set = 0; desc_set < kMaxArgumentBuffers; desc_set++)
 		{
-			if (!set_needs_swizzle_buffer[desc_set] && !set_needs_buffer_sizes[desc_set])
+			if (!set_needs_swizzle_buffer[desc_set] && !set_needs_buffer_sizes[desc_set] &&
+			    !set_needs_sampler_records[desc_set])
 				continue;
 
-			if (uint_ptr_type_id == 0)
+			if (uint_ptr_type_id == 0 && (set_needs_swizzle_buffer[desc_set] || set_needs_buffer_sizes[desc_set]))
 			{
 				uint_ptr_type_id = ir.increase_bound_by(1);
 
@@ -65601,6 +68094,19 @@ void CompilerMSL::analyze_argument_buffers()
 
 				resources_in_set[desc_set].push_back(
 				    { &var, to_name(var_id), SPIRType::UInt, meta_index, 1, 0, 0 });
+			}
+
+			if (set_needs_sampler_records[desc_set])
+			{
+				// Create a buffer to hold the sampler records.
+				if (uint2_ptr_type_id == 0)
+					uint2_ptr_type_id = build_uint2_array_pointer_type();
+
+				uint32_t var_id = ir.increase_bound_by(1);
+				auto &var = set<SPIRVariable>(var_id, uint2_ptr_type_id, StorageClassUniformConstant);
+				set_name(var_id, "spvSamplerRecords");
+				set_decoration(var_id, DecorationDescriptorSet, desc_set);
+				set_decoration(var_id, DecorationBinding, kSamplerRecordsBufferBinding);
 				resources_in_set[desc_set].push_back(
 				    { &var, to_name(var_id), SPIRType::UInt, get_metal_resource_index(var, SPIRType::UInt), 1, 0, 0 });
 			}
